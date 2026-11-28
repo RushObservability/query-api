@@ -1932,7 +1932,7 @@ mod auth_storage_tests {
         assert_eq!(stored_value["channel"], "alerts");
         assert_eq!(stored_value["token"], "");
 
-        // Encrypting again (e.g. on delete) leaves ciphertext as is.
+        // Encrypting again (e.g. in the startup migration) leaves ciphertext as is.
         assert_eq!(
             encrypt_channel_config_with_key(&stored, &key, "tenant-a", "ch-1").unwrap(),
             stored
@@ -1956,6 +1956,38 @@ mod auth_storage_tests {
         assert_eq!(
             decrypt_channel_config(&plain, "tenant-a", "ch-1").unwrap(),
             plain
+        );
+    }
+
+    #[test]
+    fn channel_secrets_are_refused_without_a_key_and_legacy_rows_are_found() {
+        // Tests run without RUSH_CONFIG_ENCRYPTION_KEY, like an unconfigured install.
+        let webhook = r#"{"url":"https://hooks.example.test/x","channel":"alerts"}"#;
+        assert!(encrypt_channel_config(webhook, "tenant-a", "ch-1").is_err());
+        let email = r#"{"recipients":"oncall@example.test","token":""}"#;
+        assert_eq!(
+            encrypt_channel_config(email, "tenant-a", "ch-1").unwrap(),
+            email
+        );
+
+        assert!(channel_config_has_plaintext_secret(webhook));
+        assert!(!channel_config_has_plaintext_secret(email));
+        let key = config_encryption_key_from_secret(
+            "0123456789abcdef0123456789abcdef-extra-key-material",
+        )
+        .unwrap();
+        let stored = encrypt_channel_config_with_key(webhook, &key, "tenant-a", "ch-1").unwrap();
+        assert!(!channel_config_has_plaintext_secret(&stored));
+        let mixed = r#"{"url":"enc:v1:not-ours","token":"fake-token"}"#;
+        assert!(channel_config_has_plaintext_secret(mixed));
+    }
+
+    #[test]
+    fn only_secret_fields_with_the_prefix_need_the_key() {
+        let config = r#"{"url":"https://hooks.example.test/x","channel":"enc:v1:general"}"#;
+        assert_eq!(
+            decrypt_channel_config(config, "tenant-a", "ch-1").unwrap(),
+            config
         );
     }
 
@@ -2140,7 +2172,7 @@ fn verify_password(password: &str, hash: &str) -> bool {
         .is_ok()
 }
 
-const ENCRYPTED_SECRET_PREFIX: &str = "enc:v1:";
+pub(crate) const ENCRYPTED_SECRET_PREFIX: &str = "enc:v1:";
 const CONFIG_ENCRYPTION_CONTEXT: &[u8] = b"rush-config-encryption-v1\0";
 const SSO_SECRET_AAD: &[u8] = b"rush-sso-client-secret-v1";
 const LLM_PROVIDER_SECRET_AAD: &[u8] = b"rush-llm-provider-secret-v1\0";
@@ -2319,19 +2351,45 @@ fn notification_channel_secret_aad(tenant_id: &str, channel_id: &str, field: &st
     aad
 }
 
+/// The secret fields of a stored channel config.
+fn channel_secret_values(config: &str) -> Vec<serde_json::Value> {
+    let Ok(serde_json::Value::Object(mut object)) = serde_json::from_str(config) else {
+        return Vec::new();
+    };
+    crate::models::alert::SECRET_CONFIG_KEYS
+        .iter()
+        .filter_map(|field| object.remove(*field))
+        .collect()
+}
+
+fn is_encrypted_secret(value: &serde_json::Value) -> bool {
+    value
+        .as_str()
+        .is_some_and(|text| text.starts_with(ENCRYPTED_SECRET_PREFIX))
+}
+
+fn is_plaintext_secret(value: &serde_json::Value) -> bool {
+    !value.is_null() && value.as_str() != Some("") && !is_encrypted_secret(value)
+}
+
+fn channel_config_has_plaintext_secret(config: &str) -> bool {
+    channel_secret_values(config)
+        .iter()
+        .any(is_plaintext_secret)
+}
+
 /// Encrypt each secret field of a channel config (as its JSON text) so tokens
-/// never reach storage or the ClickHouse query log in plaintext. Without
-/// `RUSH_CONFIG_ENCRYPTION_KEY` the config is stored unchanged, as before.
+/// never reach storage or the ClickHouse query log in plaintext. Like SSO and
+/// LLM provider secrets, they are refused when `RUSH_CONFIG_ENCRYPTION_KEY` is unset.
 fn encrypt_channel_config(
     config: &str,
     tenant_id: &str,
     channel_id: &str,
 ) -> anyhow::Result<String> {
-    if std::env::var("RUSH_CONFIG_ENCRYPTION_KEY").is_ok_and(|value| !value.is_empty()) {
-        encrypt_channel_config_with_key(config, &config_encryption_key()?, tenant_id, channel_id)
-    } else {
-        Ok(config.to_string())
+    if !channel_config_has_plaintext_secret(config) {
+        return Ok(config.to_string());
     }
+    encrypt_channel_config_with_key(config, &config_encryption_key()?, tenant_id, channel_id)
 }
 
 fn encrypt_channel_config_with_key(
@@ -2350,11 +2408,7 @@ fn encrypt_channel_config_with_key(
         let Some(secret) = object.get_mut(*field) else {
             continue;
         };
-        if secret.is_null()
-            || secret
-                .as_str()
-                .is_some_and(|text| text.is_empty() || text.starts_with(ENCRYPTED_SECRET_PREFIX))
-        {
+        if !is_plaintext_secret(secret) {
             continue;
         }
         let aad = notification_channel_secret_aad(tenant_id, channel_id, field);
@@ -2374,7 +2428,11 @@ fn decrypt_channel_config(
     tenant_id: &str,
     channel_id: &str,
 ) -> anyhow::Result<String> {
-    if !config.contains(ENCRYPTED_SECRET_PREFIX) {
+    // Only secret fields are ever encrypted; the prefix elsewhere is plain text.
+    if !channel_secret_values(config)
+        .iter()
+        .any(is_encrypted_secret)
+    {
         return Ok(config.to_string());
     }
     decrypt_channel_config_with_key(config, &config_encryption_key()?, tenant_id, channel_id)
@@ -8936,6 +8994,19 @@ impl ConfigDb {
         id: &str,
         tenant_id: &str,
     ) -> anyhow::Result<Option<crate::models::alert::NotificationChannel>> {
+        let Some(mut channel) = self.stored_channel(id, tenant_id).await? else {
+            return Ok(None);
+        };
+        channel.config = decrypt_channel_config(&channel.config, &channel.tenant_id, &channel.id)?;
+        Ok(Some(channel))
+    }
+
+    /// A channel row as stored, with its secret fields still encrypted.
+    async fn stored_channel(
+        &self,
+        id: &str,
+        tenant_id: &str,
+    ) -> anyhow::Result<Option<crate::models::alert::NotificationChannel>> {
         #[derive(clickhouse::Row, serde::Deserialize)]
         struct Row {
             id: String,
@@ -8953,7 +9024,7 @@ impl ConfigDb {
             .await;
         match result {
             Ok(r) => Ok(Some(crate::models::alert::NotificationChannel {
-                config: decrypt_channel_config(&r.config, &r.tenant_id, &r.id)?,
+                config: r.config,
                 id: r.id,
                 tenant_id: r.tenant_id,
                 name: r.name,
@@ -9042,18 +9113,65 @@ impl ConfigDb {
     }
 
     pub async fn delete_channel(&self, id: &str, tenant_id: &str) -> anyhow::Result<bool> {
-        let existing = self.get_channel(id, tenant_id).await?;
-        let row = match existing {
-            Some(r) => r,
-            None => return Ok(false),
+        // Deleting needs no decryption, so a channel whose secrets cannot be
+        // read can still be removed. The tombstone keeps no config at all.
+        let Some(row) = self.stored_channel(id, tenant_id).await? else {
+            return Ok(false);
         };
         let now = Self::now_str();
         let ver = Self::next_version();
-        let config = encrypt_channel_config(&row.config, tenant_id, id)?;
         self.client
             .query("INSERT INTO config_notification_channels (id, tenant_id, name, channel_type, config, enabled, created_at, version, is_deleted) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)")
-            .bind(id).bind(tenant_id).bind(&row.name).bind(&row.channel_type).bind(&config)
+            .bind(id).bind(tenant_id).bind(&row.name).bind(&row.channel_type).bind("{}")
             .bind(if row.enabled { 1u8 } else { 0u8 }).bind(&now).bind(ver)
+            .execute().await?;
+        Ok(true)
+    }
+
+    /// Channels that still hold a plaintext secret field, as (tenant_id, id).
+    /// Empty until `RUSH_CONFIG_ENCRYPTION_KEY` is set.
+    pub async fn legacy_plaintext_channel_ids(&self) -> anyhow::Result<Vec<(String, String)>> {
+        if !std::env::var("RUSH_CONFIG_ENCRYPTION_KEY").is_ok_and(|value| !value.is_empty()) {
+            return Ok(Vec::new());
+        }
+        #[derive(clickhouse::Row, serde::Deserialize)]
+        struct Row {
+            id: String,
+            tenant_id: String,
+            config: String,
+        }
+        let rows = self
+            .client
+            .query("SELECT id, tenant_id, config FROM config_notification_channels FINAL WHERE is_deleted = 0")
+            .fetch_all::<Row>()
+            .await?;
+        Ok(rows
+            .into_iter()
+            .filter(|row| channel_config_has_plaintext_secret(&row.config))
+            .map(|row| (row.tenant_id, row.id))
+            .collect())
+    }
+
+    /// Encrypt the plaintext secret fields of one stored channel. Fields that are
+    /// already encrypted stay as stored, so nothing is decrypted here. Startup
+    /// calls this one row at a time and appends the audit event afterward.
+    pub async fn encrypt_legacy_channel_secrets(
+        &self,
+        id: &str,
+        tenant_id: &str,
+    ) -> anyhow::Result<bool> {
+        let Some(row) = self.stored_channel(id, tenant_id).await? else {
+            return Ok(false);
+        };
+        if !channel_config_has_plaintext_secret(&row.config) {
+            return Ok(false);
+        }
+        let config = encrypt_channel_config(&row.config, tenant_id, id)?;
+        let ver = Self::next_version();
+        self.client
+            .query("INSERT INTO config_notification_channels (id, tenant_id, name, channel_type, config, enabled, created_at, version, is_deleted) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)")
+            .bind(id).bind(tenant_id).bind(&row.name).bind(&row.channel_type).bind(&config)
+            .bind(if row.enabled { 1u8 } else { 0u8 }).bind(&row.created_at).bind(ver)
             .execute().await?;
         Ok(true)
     }
@@ -12743,6 +12861,26 @@ pub(crate) mod session_tenant_regressions {
             );
             assert!(insert.query().await.contains("'bootstrap-admin'"));
         }
+    }
+
+    #[tokio::test]
+    async fn channel_with_undecryptable_secret_can_still_be_deleted() {
+        let mock = Mock::new();
+        let db = config(&mock);
+        mock.add(handlers::provide([(
+            String::from("ch-1"),
+            String::from("tenant-a"),
+            String::from("hook"),
+            String::from("pagerduty"),
+            String::from(r#"{"routing_key":"enc:v1:not.real.ciphertext"}"#),
+            1_u8,
+            String::from("2026-01-01 00:00:00"),
+        )]));
+        let tombstone = mock.add(handlers::record_ddl());
+        assert!(db.delete_channel("ch-1", "tenant-a").await.unwrap());
+        let query = tombstone.query().await;
+        assert!(query.contains("'{}'"), "{query}");
+        assert!(!query.contains("enc:v1:"), "{query}");
     }
 
     #[tokio::test]
