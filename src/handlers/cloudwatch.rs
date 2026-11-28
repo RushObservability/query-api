@@ -135,14 +135,49 @@ async fn cloudwatch_enabled(state: &AppState) -> bool {
     std::env::var("CLOUDWATCH_ENABLED")
         .map(|v| v == "true" || v == "1")
         .unwrap_or(false)
-        || state
-            .config_db
-            .get_setting("cloudwatch_enabled")
-            .await
-            .ok()
-            .flatten()
-            .map(|v| v == "true")
-            .unwrap_or(false)
+        || cloudwatch_setting_enabled(state).await
+}
+
+/// The `cloudwatch_enabled` setting, cached like `rum_enabled`.
+async fn cloudwatch_setting_enabled(state: &AppState) -> bool {
+    let now = std::time::Instant::now();
+    if let Some(enabled) = cached_cloudwatch_enabled(now) {
+        return enabled;
+    }
+    remember_cloudwatch_enabled(state.config_db.get_setting("cloudwatch_enabled").await, now)
+}
+
+/// Cache a read of the setting. A failed read keeps the last known value so
+/// deliveries still spool through a ClickHouse outage; with none it is off.
+fn remember_cloudwatch_enabled(
+    read: anyhow::Result<Option<String>>,
+    now: std::time::Instant,
+) -> bool {
+    let mut cached = CLOUDWATCH_ENABLED.lock().unwrap_or_else(|e| e.into_inner());
+    let enabled = match (read, *cached) {
+        (Ok(value), _) => value.is_some_and(|v| v == "true"),
+        (Err(_), Some((enabled, _))) => enabled,
+        (Err(_), None) => return false,
+    };
+    *cached = Some((enabled, now));
+    enabled
+}
+
+/// A toggle on this replica applies at once; on other replicas within this TTL.
+const CLOUDWATCH_ENABLED_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+static CLOUDWATCH_ENABLED: std::sync::Mutex<Option<(bool, std::time::Instant)>> =
+    std::sync::Mutex::new(None);
+
+fn cached_cloudwatch_enabled(now: std::time::Instant) -> Option<bool> {
+    CLOUDWATCH_ENABLED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .filter(|(_, at)| now.saturating_duration_since(*at) < CLOUDWATCH_ENABLED_TTL)
+        .map(|(enabled, _)| enabled)
+}
+
+pub(crate) fn forget_cloudwatch_enabled() {
+    *CLOUDWATCH_ENABLED.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 /// Build the Firehose JSON response body. Firehose REQUIRES a JSON body with the
@@ -474,6 +509,21 @@ mod tests {
                 data: base64::engine::general_purpose::STANDARD.encode(gz.finish().unwrap()),
             }],
         }
+    }
+
+    #[test]
+    fn cloudwatch_setting_is_cached_and_survives_a_failed_read() {
+        let now = std::time::Instant::now();
+        let down = || Err(anyhow::anyhow!("clickhouse unavailable"));
+        forget_cloudwatch_enabled();
+        assert!(!remember_cloudwatch_enabled(down(), now));
+        assert!(remember_cloudwatch_enabled(Ok(Some("true".into())), now));
+        let later = now + CLOUDWATCH_ENABLED_TTL;
+        assert_eq!(cached_cloudwatch_enabled(later), None);
+        assert!(remember_cloudwatch_enabled(down(), later));
+        assert_eq!(cached_cloudwatch_enabled(later), Some(true));
+        forget_cloudwatch_enabled();
+        assert_eq!(cached_cloudwatch_enabled(later), None);
     }
 
     #[test]

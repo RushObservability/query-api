@@ -744,6 +744,7 @@ pub async fn set_cloudwatch_setting(
                 "failed to save setting".to_string(),
             )
         })?;
+    super::cloudwatch::forget_cloudwatch_enabled();
 
     // AUDIT: CloudWatch integration toggle.
     state
