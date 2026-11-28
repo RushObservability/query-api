@@ -7,6 +7,7 @@ use axum::{
 };
 use prost::Message;
 use serde::Deserialize;
+use serde::de::DeserializeSeed;
 use std::collections::HashMap;
 
 use super::dd_common::{decode_body, validate_api_key};
@@ -14,7 +15,7 @@ use crate::AppState;
 use crate::TenantContext;
 use crate::ch_writer::{SpoolBatch, WriteError};
 use crate::ingest_limits::{
-    IngestError, IngestLimits, ProtoField, count_proto_entities, counted, nested,
+    Capped, IngestError, IngestLimits, ProtoField, count_proto_entities, counted, nested,
 };
 use crate::models::ingest::TraceInsertRow;
 use crate::models::trace::WideEvent;
@@ -241,7 +242,8 @@ pub async fn ingest_v04(
     let tenant_arc: std::sync::Arc<str> = tenant_id.as_str().into();
     let (built, raw_len) = decode_body(&state.ingest_limits, &headers, body, move |limits, raw| {
         // Decode msgpack: Vec<Vec<DdSpan>> (array of traces, each trace is array of spans)
-        let traces: Vec<Vec<DdSpan>> = rmp_serde::from_slice(&raw)
+        let traces = limits
+            .decode_capped("datadog", || decode_msgpack_traces(&raw))?
             .map_err(|_| limits.malformed("datadog", "invalid Datadog traces payload"))?;
         Ok((msgpack_spans(limits, &tenant_arc, &traces)?, raw.len()))
     })
@@ -514,7 +516,7 @@ fn decode_agent_payload(
     }
 
     // Fallback: try msgpack decode (Vec<Vec<DdSpan>> format)
-    match rmp_serde::from_slice::<Vec<Vec<DdSpan>>>(raw) {
+    match limits.decode_capped("datadog", || decode_msgpack_traces(raw))? {
         Ok(traces) => {
             let (spans, span_count, traces_count) = msgpack_spans(limits, tenant_arc, &traces)?;
             Ok(AgentTraces::Spans {
@@ -526,6 +528,13 @@ fn decode_agent_payload(
         }
         Err(e) => Ok(AgentTraces::Undecodable(e.to_string())),
     }
+}
+
+/// msgpack traces with every trace and span counted against the entity limit
+/// as it is decoded (run inside `decode_capped`).
+fn decode_msgpack_traces(raw: &[u8]) -> Result<Vec<Vec<DdSpan>>, rmp_serde::decode::Error> {
+    Capped(Capped(std::marker::PhantomData))
+        .deserialize(&mut rmp_serde::Deserializer::from_read_ref(raw))
 }
 
 /// Limit-check msgpack traces and convert them to span rows. Returns the

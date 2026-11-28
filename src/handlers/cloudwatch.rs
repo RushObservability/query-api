@@ -21,7 +21,7 @@ struct FirehoseRequest {
     request_id: String,
     #[serde(default)]
     timestamp: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::ingest_limits::capped")]
     records: Vec<FirehoseRecord>,
 }
 
@@ -43,7 +43,11 @@ struct CwlPayload {
     log_stream: String,
     #[serde(default, rename = "messageType")]
     message_type: String,
-    #[serde(default, rename = "logEvents")]
+    #[serde(
+        default,
+        rename = "logEvents",
+        deserialize_with = "crate::ingest_limits::capped"
+    )]
     log_events: Vec<CwlEvent>,
 }
 
@@ -308,18 +312,20 @@ fn build_firehose_rows(
     };
 
     // Parse the outer Firehose envelope.
-    let req: FirehoseRequest = match serde_json::from_slice(&outer) {
-        Ok(r) => r,
-        Err(_) => {
-            return (
-                String::new(),
-                Err((
-                    StatusCode::BAD_REQUEST,
-                    "invalid Firehose JSON payload".to_string(),
-                )),
-            );
-        }
-    };
+    let req: FirehoseRequest =
+        match limits.decode_capped("cloudwatch", || serde_json::from_slice(&outer)) {
+            Err(error) => return (String::new(), Err(error)),
+            Ok(Ok(r)) => r,
+            Ok(Err(_)) => {
+                return (
+                    String::new(),
+                    Err((
+                        StatusCode::BAD_REQUEST,
+                        "invalid Firehose JSON payload".to_string(),
+                    )),
+                );
+            }
+        };
     let rows = firehose_record_rows(limits, tenant_id, &req, outer.len());
     (req.request_id, rows)
 }
@@ -361,15 +367,17 @@ fn firehose_record_rows(
         let inflated = gunzip_capped_sync(limits, &decoded)?;
         decompressed_total = decompressed_total.saturating_add(inflated.len());
         limits.check_decompressed("cloudwatch", decompressed_total)?;
-        let payload: CwlPayload = match serde_json::from_slice(&inflated) {
-            Ok(p) => p,
-            Err(_) => {
-                return Err((
-                    StatusCode::BAD_REQUEST,
-                    "invalid CloudWatch Logs JSON payload".to_string(),
-                ));
-            }
-        };
+        // The cumulative entity check below still applies across records.
+        let payload: CwlPayload =
+            match limits.decode_capped("cloudwatch", || serde_json::from_slice(&inflated))? {
+                Ok(p) => p,
+                Err(_) => {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        "invalid CloudWatch Logs JSON payload".to_string(),
+                    ));
+                }
+            };
         decoded_entities = decoded_entities.saturating_add(payload.log_events.len());
         limits.check_entities("cloudwatch", decoded_entities)?;
 

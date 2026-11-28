@@ -11,7 +11,7 @@ use super::dd_common::{decode_body, validate_api_key};
 use crate::AppState;
 use crate::TenantContext;
 use crate::ch_writer::{SpoolBatch, WriteError};
-use crate::ingest_limits::{IngestError, IngestLimits};
+use crate::ingest_limits::{IngestError, IngestLimits, capped, capped_json};
 use crate::models::ingest::{GaugeRow, SumRow};
 
 /// Gauge rows, sum rows and the number of series they came from.
@@ -19,8 +19,11 @@ type SeriesRows = (Vec<GaugeRow>, Vec<SumRow>, usize);
 
 // ═══ V1 Series payload ═══
 
+// Series, points and tags are the entities counted by the limit; `capped`
+// stops the decode at the first one past it.
 #[derive(Debug, Deserialize)]
 struct V1SeriesPayload {
+    #[serde(deserialize_with = "capped")]
     series: Vec<V1Series>,
 }
 
@@ -29,12 +32,13 @@ struct V1SeriesPayload {
 struct V1Series {
     metric: String,
     /// [[timestamp, value], ...]
+    #[serde(deserialize_with = "capped")]
     points: Vec<Vec<f64>>,
     #[serde(default)]
     r#type: String,
     #[serde(default)]
     host: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "capped")]
     tags: Vec<String>,
     #[serde(default)]
     interval: Option<i64>,
@@ -44,6 +48,7 @@ struct V1Series {
 
 #[derive(Debug, Deserialize)]
 struct V2SeriesPayload {
+    #[serde(deserialize_with = "capped")]
     series: Vec<V2Series>,
 }
 
@@ -53,10 +58,11 @@ struct V2Series {
     metric: String,
     #[serde(default)]
     r#type: Option<serde_json::Value>, // can be int (3) or string ("gauge")
+    #[serde(deserialize_with = "capped")]
     points: Vec<V2Point>,
     #[serde(default)]
     resources: Vec<V2Resource>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "capped")]
     tags: Vec<String>,
     #[serde(default)]
     unit: String,
@@ -396,7 +402,8 @@ fn build_v1_rows(
     tenant_arc: &std::sync::Arc<str>,
     raw: &[u8],
 ) -> Result<SeriesRows, IngestError> {
-    let payload: V1SeriesPayload = serde_json::from_slice(raw)
+    let payload: V1SeriesPayload = limits
+        .decode_capped("datadog", || serde_json::from_slice(raw))?
         .map_err(|_| limits.malformed("datadog", "invalid Datadog metrics payload"))?;
 
     if payload.series.is_empty() {
@@ -470,10 +477,11 @@ fn build_v2_rows(
 ) -> Result<Option<SeriesRows>, IngestError> {
     // DD agent v7 sends protobuf by default for v2/series.
     // Try JSON first; if it fails, accept gracefully (protobuf support TODO).
-    let payload: V2SeriesPayload = match serde_json::from_slice(raw) {
-        Ok(p) => p,
-        Err(_) => return Ok(None),
-    };
+    let payload: V2SeriesPayload =
+        match limits.decode_capped("datadog", || serde_json::from_slice(raw))? {
+            Ok(p) => p,
+            Err(_) => return Ok(None),
+        };
 
     if payload.series.is_empty() {
         return Ok(Some((Vec::new(), Vec::new(), 0)));
@@ -560,7 +568,7 @@ fn build_check_rows(
     raw: &[u8],
 ) -> Result<Vec<GaugeRow>, IngestError> {
     // Agent may send null or non-array — handle gracefully
-    let checks: Vec<ServiceCheck> = match serde_json::from_slice(raw) {
+    let checks: Vec<ServiceCheck> = match limits.decode_capped("datadog", || capped_json(raw))? {
         Ok(c) => c,
         Err(_) => {
             // Try to parse as single check, or return empty

@@ -58,6 +58,7 @@ fn map_write_err(e: WriteError) -> (StatusCode, String) {
 /// unsupported Content-Encoding and 400 for other decode failures. Honors
 /// gzip, deflate and zstd `Content-Encoding` (the OTel Collector's otlphttp
 /// exporter compresses by default), bounded by the decompressed-bytes limit.
+#[cfg(test)]
 pub(crate) async fn decode_proto<T: Message + Default + Send + 'static>(
     limits: &crate::ingest_limits::IngestLimits,
     headers: &HeaderMap,
@@ -69,7 +70,7 @@ pub(crate) async fn decode_proto<T: Message + Default + Send + 'static>(
 /// `decode_proto` with the entity limit for `entities` checked before the
 /// decode, then `build` (row building) in the same blocking task and decode
 /// permit, so none of it runs on a tokio worker.
-async fn decode_proto_with<T, R, F>(
+pub(crate) async fn decode_proto_with<T, R, F>(
     limits: &crate::ingest_limits::IngestLimits,
     headers: &HeaderMap,
     body: Bytes,

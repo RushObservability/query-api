@@ -125,6 +125,7 @@ pub(crate) fn rum_filter_condition(filter: &Filter) -> String {
 #[derive(Debug, serde::Deserialize, serde::Serialize)]
 pub struct RumIngestPayload {
     pub meta: RumIngestMeta,
+    #[serde(deserialize_with = "crate::ingest_limits::capped")]
     pub events: Vec<RumIngestEvent>,
 }
 
@@ -359,7 +360,8 @@ pub async fn ingest(
     let payload: RumIngestPayload = state
         .ingest_limits
         .spawn_decode("rum", move |limits| {
-            serde_json::from_slice(&body)
+            limits
+                .decode_capped("rum", || serde_json::from_slice(&body))?
                 .map_err(|_| limits.malformed("rum", "invalid RUM payload"))
         })
         .await?;
