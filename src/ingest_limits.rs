@@ -6,6 +6,9 @@
 
 use axum::http::StatusCode;
 use bytes::Bytes;
+use serde::de::{Deserialize, DeserializeSeed, Deserializer, SeqAccess, Visitor};
+use std::cell::Cell;
+use std::marker::PhantomData;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -218,6 +221,21 @@ impl IngestLimits {
         self.check_entities(source, count)
     }
 
+    /// Run a JSON or msgpack decode with `max_entities` as the budget for the
+    /// [`Capped`] sequences in it, so an oversized body stops at the first
+    /// element past the limit instead of after every element is built. The
+    /// outer error is the entity limit; the inner one is the decoder's own.
+    pub fn decode_capped<T, E>(
+        &self,
+        source: &'static str,
+        decode: impl FnOnce() -> Result<T, E>,
+    ) -> Result<Result<T, E>, IngestError> {
+        let _scope = BudgetScope(ENTITY_BUDGET.replace(Some((0, self.max_entities))));
+        let result = decode();
+        let (used, _) = ENTITY_BUDGET.get().unwrap_or_default();
+        self.check_entities(source, used).map(|()| result)
+    }
+
     /// Run CPU-heavy ingest work (decompress, parse, build rows) on the
     /// blocking pool while holding a decode permit, so it never stalls a tokio
     /// worker and stays within the process-wide decode budget.
@@ -283,6 +301,7 @@ pub struct ProtoField {
     pub number: u32,
     /// Whether each occurrence counts toward the entity limit.
     pub counted: bool,
+    /// Fields walked into. A leaf is not parsed, so it may be a string.
     pub children: &'static [ProtoField],
 }
 
@@ -323,15 +342,92 @@ pub fn count_proto_entities(mut buf: &[u8], schema: &[ProtoField]) -> Option<usi
                 let field = buf.get(..len)?;
                 buf = &buf[len..];
                 if let Some(f) = schema.iter().find(|f| u64::from(f.number) == key >> 3) {
+                    let nested = match f.children {
+                        [] => 0,
+                        children => count_proto_entities(field, children)?,
+                    };
                     count = count
                         .checked_add(usize::from(f.counted))?
-                        .checked_add(count_proto_entities(field, f.children)?)?;
+                        .checked_add(nested)?;
                 }
             }
             _ => return None,
         }
     }
     Some(count)
+}
+
+thread_local! {
+    /// (elements seen, limit) for the `decode_capped` call on this thread.
+    /// Derived structs cannot hand a seed to their fields, so the budget is
+    /// scoped to the synchronous decode instead of carried by the seed.
+    static ENTITY_BUDGET: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
+}
+
+/// Restores the enclosing budget, also when a decode panics.
+struct BudgetScope(Option<(usize, usize)>);
+
+impl Drop for BudgetScope {
+    fn drop(&mut self) {
+        ENTITY_BUDGET.set(self.0);
+    }
+}
+
+/// A sequence of `S` values whose every element counts against the budget of
+/// the enclosing [`IngestLimits::decode_capped`]; outside one it is a plain
+/// sequence. Nest it (`Capped(Capped(PhantomData::<T>))`) for `Vec<Vec<T>>`.
+#[derive(Clone, Copy)]
+pub struct Capped<S>(pub S);
+
+impl<'de, S: DeserializeSeed<'de> + Copy> DeserializeSeed<'de> for Capped<S> {
+    type Value = Vec<S::Value>;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_seq(self)
+    }
+}
+
+impl<'de, S: DeserializeSeed<'de> + Copy> Visitor<'de> for Capped<S> {
+    type Value = Vec<S::Value>;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a sequence")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        // Serde's own preallocation bound for a declared length.
+        let cautious = 1024 * 1024 / std::mem::size_of::<S::Value>().max(1);
+        let mut values = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(cautious));
+        while let Some(value) = seq.next_element_seed(self.0)? {
+            let over = ENTITY_BUDGET.with(|budget| {
+                let Some((used, max)) = budget.get() else {
+                    return false;
+                };
+                budget.set(Some((used + 1, max)));
+                used >= max
+            });
+            if over {
+                return Err(serde::de::Error::custom(
+                    "ingest payload contains too many entities",
+                ));
+            }
+            values.push(value);
+        }
+        Ok(values)
+    }
+}
+
+/// `#[serde(deserialize_with)]` form of [`Capped`] for a `Vec<T>` field.
+pub fn capped<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Vec<T>, D::Error> {
+    Capped(PhantomData).deserialize(deserializer)
+}
+
+/// `serde_json::from_slice` of a top-level array through [`capped`].
+pub fn capped_json<'de, T: Deserialize<'de>>(raw: &'de [u8]) -> serde_json::Result<Vec<T>> {
+    let mut de = serde_json::Deserializer::from_slice(raw);
+    capped(&mut de).and_then(|values| de.end().map(|()| values))
 }
 
 /// Bytes of an attribute list's keys and values.
@@ -406,6 +502,40 @@ mod tests {
         assert_eq!(count_proto_entities(&body, &[nested(1, &[])]), Some(0));
         assert_eq!(count_proto_entities(&body[..3], SCHEMA), None);
         assert_eq!(count_proto_entities(&[0x0b], SCHEMA), None);
+    }
+
+    #[test]
+    fn capped_sequences_stop_at_the_first_element_past_the_limit() {
+        let limits = IngestLimits::for_test(Arc::new(SelfMetrics::new()));
+        // 101 elements, then a body that never ends: only the cap can reject
+        // it as too large rather than malformed.
+        let json = format!("[{}", "{},".repeat(101));
+        let error = limits
+            .decode_capped("datadog", || {
+                capped_json::<serde::de::IgnoredAny>(json.as_bytes())
+            })
+            .unwrap_err();
+        assert_eq!(error.0, StatusCode::PAYLOAD_TOO_LARGE);
+
+        // msgpack [[nil; 60], [nil; 40] ...] is 60 + 1 + 40 = 101 entities;
+        // the outer and second arrays declare more than are sent.
+        let mut msgpack = vec![0xdc, 0xff, 0xff, 0xdc, 0, 60];
+        msgpack.extend([0xc0; 60]);
+        msgpack.extend([0xdc, 0, 0xff]);
+        msgpack.extend([0xc0; 40]);
+        let nested = Capped(Capped(PhantomData::<()>));
+        let decode = |body: &[u8]| {
+            limits.decode_capped("datadog", || {
+                nested.deserialize(&mut rmp_serde::Deserializer::from_read_ref(body))
+            })
+        };
+        assert_eq!(
+            decode(&msgpack).unwrap_err().0,
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        // 100 entities fit, and a short body is still the decoder's own error.
+        msgpack.truncate(msgpack.len() - 1);
+        assert!(decode(&msgpack).unwrap().is_err());
     }
 
     #[tokio::test]

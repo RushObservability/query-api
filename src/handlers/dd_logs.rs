@@ -117,7 +117,8 @@ fn build_log_rows(
 ) -> Result<Vec<LogInsertRow>, (StatusCode, String)> {
     // The DD agent sends either a JSON array or a single object
     let entries: Vec<DdLogEntry> = if raw.first() == Some(&b'[') {
-        serde_json::from_slice(raw)
+        limits
+            .decode_capped("datadog", || crate::ingest_limits::capped_json(raw))?
             .map_err(|_| limits.malformed("datadog", "invalid Datadog logs payload"))?
     } else {
         let single: DdLogEntry = serde_json::from_slice(raw)

@@ -125,6 +125,7 @@ pub(crate) fn rum_filter_condition(filter: &Filter) -> String {
 #[derive(Debug, serde::Deserialize, serde::Serialize)]
 pub struct RumIngestPayload {
     pub meta: RumIngestMeta,
+    #[serde(deserialize_with = "crate::ingest_limits::capped")]
     pub events: Vec<RumIngestEvent>,
 }
 
@@ -335,6 +336,26 @@ mod rum_enabled_cache_tests {
     }
 
     #[test]
+    fn rows_and_synthetic_spans_are_built_together() {
+        let limits = crate::ingest_limits::IngestLimits::for_test(std::sync::Arc::new(
+            crate::self_metrics::SelfMetrics::new(),
+        ));
+        let payload: RumIngestPayload = serde_json::from_value(serde_json::json!({
+            "meta": {"app_name": "web", "page_path": "/home"},
+            "events": [
+                {"event_type": "view", "trace_id": "t1", "span_id": "s1"},
+                {"event_type": "click", "trace_id": "t2"},
+            ],
+        }))
+        .unwrap();
+        let rows = build_rum_rows(&limits, "tenant-a", &payload).unwrap();
+        assert_eq!((rows.events, rows.app_name.as_str()), (2, "web"));
+        assert!(rows.rum.iter().all(|r| r.tenant_id == "tenant-a"));
+        assert_eq!(rows.spans.len(), 1);
+        assert_eq!(rows.spans[0].span_name, "pageview /home");
+    }
+
+    #[test]
     fn rum_enabled_is_cached_briefly_and_forgotten_on_toggle() {
         let now = std::time::Instant::now();
         *RUM_ENABLED.lock().unwrap() = Some((false, now));
@@ -356,14 +377,17 @@ pub async fn ingest(
     state.ingest_limits.check_body("rum", &body)?;
     state.ingest_limits.check_decompressed("rum", body.len())?;
     let wire_bytes = body.len();
-    let payload: RumIngestPayload = state
+    let tenant_id = tenant.tenant_id.clone();
+    let rows = state
         .ingest_limits
         .spawn_decode("rum", move |limits| {
-            serde_json::from_slice(&body)
-                .map_err(|_| limits.malformed("rum", "invalid RUM payload"))
+            let payload: RumIngestPayload = limits
+                .decode_capped("rum", || serde_json::from_slice(&body))?
+                .map_err(|_| limits.malformed("rum", "invalid RUM payload"))?;
+            build_rum_rows(limits, &tenant_id, &payload)
         })
         .await?;
-    ingest_events(state, tenant, payload, wire_bytes).await
+    write_rum_rows(&state, &tenant.tenant_id, rows, wire_bytes).await
 }
 
 /// The meta strings are copied into every event's row, and again into the
@@ -412,20 +436,36 @@ pub(super) async fn ingest_events(
     payload: RumIngestPayload,
     wire_bytes: usize,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
-    state
-        .ingest_limits
-        .check_entities("rum", payload.events.len())?;
-    check_meta_fan_out(&state.ingest_limits, &payload)?;
-    let tenant_id = &tenant.tenant_id;
+    let rows = build_rum_rows(&state.ingest_limits, &tenant.tenant_id, &payload)?;
+    write_rum_rows(&state, &tenant.tenant_id, rows, wire_bytes).await
+}
+
+/// A RUM payload's rows and the synthetic spans of its events with a trace id.
+struct RumRows {
+    rum: Vec<RumRecord>,
+    spans: Vec<WideEvent>,
+    events: usize,
+    app_name: String,
+}
+
+/// Limit-check a RUM payload and build its rows. Copying the meta into every
+/// row is CPU work, so the SDK route runs this on the blocking pool.
+fn build_rum_rows(
+    limits: &crate::ingest_limits::IngestLimits,
+    tenant_id: &str,
+    payload: &RumIngestPayload,
+) -> Result<RumRows, (StatusCode, String)> {
+    limits.check_entities("rum", payload.events.len())?;
+    check_meta_fan_out(limits, payload)?;
     let meta = &payload.meta;
     let now_ns = time::OffsetDateTime::now_utc().unix_nanos().unwrap_or(0);
 
-    // Build all rum rows and write via the durable writer.
-    let rum_rows: Vec<RumRecord> = payload
+    // Build all rum rows for the durable writer.
+    let rum: Vec<RumRecord> = payload
         .events
         .iter()
         .map(|evt| RumRecord {
-            tenant_id: tenant_id.clone(),
+            tenant_id: tenant_id.to_string(),
             timestamp: evt.timestamp.unwrap_or(now_ns),
             app_name: meta.app_name.clone(),
             app_version: meta.app_version.clone(),
@@ -460,7 +500,69 @@ pub(super) async fn ingest_events(
         })
         .collect();
 
-    crate::handlers::ingest_gate::write_gated(&state, tenant_id, SpoolBatch::Rum(rum_rows))
+    // Synthetic spans for RUM events with trace IDs.
+    // This allows clicking "View trace" on pageview events in the RUM dashboard.
+    let spans: Vec<WideEvent> = payload
+        .events
+        .iter()
+        .filter(|e| !e.trace_id.is_empty() && !e.span_id.is_empty())
+        .map(|evt| {
+            let ts = evt.timestamp.unwrap_or(now_ns);
+            let duration_ns = (evt.duration_ms * 1_000_000.0) as u64;
+            let attrs = serde_json::json!({
+                "rum.session_id": meta.session_id,
+                "rum.event_type": evt.event_type,
+                "browser.name": meta.browser_name,
+                "browser.version": meta.browser_version,
+                "os.name": meta.os_name,
+                "os.version": meta.os_version,
+                "device.type": meta.device_type,
+                "screen.width": meta.screen_width,
+                "screen.height": meta.screen_height,
+                "referrer": meta.referrer,
+            });
+            WideEvent {
+                tenant_id: tenant_id.to_string(),
+                timestamp: ts,
+                trace_id: evt.trace_id.clone(),
+                span_id: evt.span_id.clone(),
+                parent_span_id: String::new(),
+                service_name: meta.app_name.clone(),
+                span_name: format!("pageview {}", meta.page_path),
+                kind: "CLIENT".to_string(),
+                status: "OK".to_string(),
+                duration_ns,
+                http_method: "GET".to_string(),
+                http_path: meta.page_path.clone(),
+                http_status_code: 200,
+                attributes: attrs.to_string(),
+                event_names: vec![],
+                event_timestamps: vec![],
+                event_attributes: vec![],
+                link_trace_ids: vec![],
+                link_span_ids: vec![],
+                // Synthetic RUM spans have no original OTLP resource.
+                resource_attributes: "".into(),
+            }
+        })
+        .collect();
+
+    Ok(RumRows {
+        rum,
+        spans,
+        events: payload.events.len(),
+        app_name: meta.app_name.clone(),
+    })
+}
+
+/// Write built RUM rows, then their synthetic spans, and meter the request.
+async fn write_rum_rows(
+    state: &AppState,
+    tenant_id: &str,
+    rows: RumRows,
+    wire_bytes: usize,
+) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, String)> {
+    crate::handlers::ingest_gate::write_gated(state, tenant_id, SpoolBatch::Rum(rows.rum))
         .await
         .map_err(|e| match e {
             WriteError::Backpressure => (
@@ -471,67 +573,18 @@ pub(super) async fn ingest_events(
         })?;
 
     // Insert synthetic spans into spans for RUM events with trace IDs.
-    // This allows clicking "View trace" on pageview events in the RUM dashboard.
-    let trace_events: Vec<&RumIngestEvent> = payload
-        .events
-        .iter()
-        .filter(|e| !e.trace_id.is_empty() && !e.span_id.is_empty())
-        .collect();
-
-    if !trace_events.is_empty() {
+    let synthetic_spans = rows.spans.len();
+    if synthetic_spans > 0 {
         tracing::debug!(
             signal = "rum",
             tenant_id = %tenant_id,
-            synthetic_spans = trace_events.len(),
+            synthetic_spans = synthetic_spans,
             "creating synthetic spans in spans"
         );
-        let span_rows: Vec<WideEvent> = trace_events
-            .iter()
-            .map(|evt| {
-                let ts = evt.timestamp.unwrap_or(now_ns);
-                let duration_ns = (evt.duration_ms * 1_000_000.0) as u64;
-                let attrs = serde_json::json!({
-                    "rum.session_id": meta.session_id,
-                    "rum.event_type": evt.event_type,
-                    "browser.name": meta.browser_name,
-                    "browser.version": meta.browser_version,
-                    "os.name": meta.os_name,
-                    "os.version": meta.os_version,
-                    "device.type": meta.device_type,
-                    "screen.width": meta.screen_width,
-                    "screen.height": meta.screen_height,
-                    "referrer": meta.referrer,
-                });
-                WideEvent {
-                    tenant_id: tenant_id.clone(),
-                    timestamp: ts,
-                    trace_id: evt.trace_id.clone(),
-                    span_id: evt.span_id.clone(),
-                    parent_span_id: String::new(),
-                    service_name: meta.app_name.clone(),
-                    span_name: format!("pageview {}", meta.page_path),
-                    kind: "CLIENT".to_string(),
-                    status: "OK".to_string(),
-                    duration_ns,
-                    http_method: "GET".to_string(),
-                    http_path: meta.page_path.clone(),
-                    http_status_code: 200,
-                    attributes: attrs.to_string(),
-                    event_names: vec![],
-                    event_timestamps: vec![],
-                    event_attributes: vec![],
-                    link_trace_ids: vec![],
-                    link_span_ids: vec![],
-                    // Synthetic RUM spans have no original OTLP resource.
-                    resource_attributes: "".into(),
-                }
-            })
-            .collect();
-
         if let Err(e) = crate::handlers::ingest_gate::write_gated(
-            &state,
+            state,
             tenant_id,
-            SpoolBatch::Spans(span_rows),
+            SpoolBatch::Spans(rows.spans),
         )
         .await
         {
@@ -539,32 +592,29 @@ pub(super) async fn ingest_events(
         } else {
             tracing::debug!(
                 signal = "rum",
-                synthetic_spans = trace_events.len(),
+                synthetic_spans = synthetic_spans,
                 "synthetic spans committed"
             );
         }
     }
 
     // Record usage for per-tenant ingest metering — exact wire bytes received.
-    state.usage_accumulator.record(
-        tenant_id,
-        "rum",
-        payload.events.len() as u64,
-        wire_bytes as u64,
-    );
+    state
+        .usage_accumulator
+        .record(tenant_id, "rum", rows.events as u64, wire_bytes as u64);
 
     tracing::info!(
         signal = "rum",
         tenant_id = %tenant_id,
-        events = payload.events.len(),
-        app = %meta.app_name,
+        events = rows.events,
+        app = %rows.app_name,
         source = "rum_sdk",
         "ingested RUM events"
     );
 
     Ok((
         StatusCode::OK,
-        Json(serde_json::json!({ "accepted": payload.events.len() })),
+        Json(serde_json::json!({ "accepted": rows.events })),
     ))
 }
 

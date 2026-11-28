@@ -3,7 +3,7 @@ use crate::timestamps::{TimestampExt, parse_rfc3339};
 use crate::{
     AppState, TenantContext,
     ch_writer::{SpoolBatch, WriteError},
-    ingest_limits::IngestLimits,
+    ingest_limits::{IngestLimits, ProtoField, counted, nested},
     models::profile::{ProfileRow, wire::*},
 };
 use axum::{
@@ -289,23 +289,45 @@ pub(crate) fn decode_rows(
     Ok(rows)
 }
 
+// Entities counted before decoding: resources with their attributes, scopes,
+// profiles, samples, and every dictionary table entry (location lines too).
+const PROFILE_ENTITIES: &[ProtoField] = &[
+    counted(
+        1,
+        &[
+            nested(1, &[counted(1, &[])]),
+            counted(2, &[counted(2, &[counted(2, &[])])]),
+        ],
+    ),
+    nested(
+        2,
+        &[
+            counted(1, &[]),
+            counted(2, &[counted(3, &[])]),
+            counted(3, &[]),
+            counted(4, &[]),
+            counted(5, &[]),
+            counted(6, &[]),
+            counted(7, &[]),
+        ],
+    ),
+];
+
 pub async fn ingest(
     State(state): State<AppState>,
     Extension(tenant): Extension<TenantContext>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<impl IntoResponse, Error> {
-    let req: ExportProfilesServiceRequest =
-        super::otlp::decode_proto(&state.ingest_limits, &headers, body.clone()).await?;
-    let permit = state.ingest_limits.acquire_decode("profiles").await?;
-    let limits = state.ingest_limits.clone();
     let tenant_id = tenant.tenant_id.clone();
-    let rows = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        decode_rows(&req, &tenant_id, &limits)
-    })
-    .await
-    .map_err(|e| crate::api_error::internal_legacy("profiles.decode", e))??;
+    let rows = super::otlp::decode_proto_with(
+        &state.ingest_limits,
+        &headers,
+        body.clone(),
+        PROFILE_ENTITIES,
+        move |limits, req: ExportProfilesServiceRequest| decode_rows(&req, &tenant_id, limits),
+    )
+    .await?;
     let count = rows.len();
     super::ingest_gate::write_gated(&state, &tenant.tenant_id, SpoolBatch::Profiles(rows))
         .await
@@ -646,6 +668,31 @@ mod tests {
     }
     fn limits() -> IngestLimits {
         IngestLimits::for_test(std::sync::Arc::new(crate::self_metrics::SelfMetrics::new()))
+    }
+    #[tokio::test]
+    async fn samples_and_dictionary_entries_are_counted_before_decoding() {
+        use prost::Message;
+        // Resource, attribute, scope, profile and sample, plus 15 dictionary entries.
+        assert_eq!(
+            crate::ingest_limits::count_proto_entities(
+                &fixture().encode_to_vec(),
+                PROFILE_ENTITIES
+            ),
+            Some(20)
+        );
+        // 4 + 82 + 15 is over the 100-entity test limit: rejected before prost runs.
+        let mut f = fixture();
+        f.resource_profiles[0].scope_profiles[0].profiles[0].samples = vec![Sample::default(); 82];
+        let error = super::super::otlp::decode_proto_with(
+            &limits(),
+            &HeaderMap::new(),
+            Bytes::from(f.encode_to_vec()),
+            PROFILE_ENTITIES,
+            |_, _: ExportProfilesServiceRequest| Ok(()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.0, StatusCode::PAYLOAD_TOO_LARGE);
     }
     #[test]
     fn decodes_root_first_with_authenticated_tenant_and_stable_id() {
