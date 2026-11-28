@@ -2047,7 +2047,11 @@ mod auth_storage_tests {
     fn channel_secrets_are_refused_without_a_key_and_legacy_rows_are_found() {
         // Tests run without RUSH_CONFIG_ENCRYPTION_KEY, like an unconfigured install.
         let webhook = r#"{"url":"https://hooks.example.test/x","channel":"alerts"}"#;
-        assert!(encrypt_channel_config(webhook, "tenant-a", "ch-1").is_err());
+        assert!(
+            encrypt_channel_config(webhook, "tenant-a", "ch-1")
+                .unwrap_err()
+                .is::<ConfigEncryptionKeyMissing>()
+        );
         let email = r#"{"recipients":"oncall@example.test","token":""}"#;
         assert_eq!(
             encrypt_channel_config(email, "tenant-a", "ch-1").unwrap(),
@@ -2298,12 +2302,14 @@ fn config_encryption_key_from_secret(secret: &str) -> anyhow::Result<[u8; 32]> {
     Ok(digest.finalize().into())
 }
 
+/// `RUSH_CONFIG_ENCRYPTION_KEY` is unset, so a secret can be neither stored nor read.
+#[derive(Debug, thiserror::Error)]
+#[error("RUSH_CONFIG_ENCRYPTION_KEY is required to store or read sensitive configuration")]
+pub struct ConfigEncryptionKeyMissing;
+
 fn config_encryption_key() -> anyhow::Result<[u8; 32]> {
-    let secret = std::env::var("RUSH_CONFIG_ENCRYPTION_KEY").map_err(|_| {
-        anyhow::anyhow!(
-            "RUSH_CONFIG_ENCRYPTION_KEY is required to store or read sensitive configuration"
-        )
-    })?;
+    let secret =
+        std::env::var("RUSH_CONFIG_ENCRYPTION_KEY").map_err(|_| ConfigEncryptionKeyMissing)?;
     config_encryption_key_from_secret(&secret)
 }
 
