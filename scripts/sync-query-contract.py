@@ -10,6 +10,7 @@ No network, dependencies, or runtime paths to sibling repositories.
 import argparse
 import json
 from pathlib import Path
+from string import Template
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -66,6 +67,28 @@ def schema(registry):
         }, "oneOf": variants}
 
 
+def rust_client(repo):
+    template = Template((ROOT / "contracts/client.rs").read_text())
+    if repo == "sre-agent":
+        return template.substitute(
+            timestamp_import="use jiff::Timestamp;\n",
+            now_millis="Timestamp::now().as_millisecond()",
+            format_millis=(
+                "Timestamp::from_millisecond((seconds * 1000.0) as i64)\n"
+                "            .ok()\n"
+                '            .map(|t| t.strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string())'
+            ),
+        ).encode()
+    return template.substitute(
+        timestamp_import="",
+        now_millis="chrono::Utc::now().timestamp_millis()",
+        format_millis=(
+            "chrono::DateTime::from_timestamp_millis((seconds * 1000.0) as i64)\n"
+            "            .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))"
+        ),
+    ).encode()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--workspace", type=Path, help="directory containing app checkouts")
@@ -81,9 +104,10 @@ def main():
                 parser.error(f"not a checkout: {checkout}")
             for name in ("query-v1.json", "query-v1.fixtures.json"):
                 outputs[checkout / "contracts" / name] = (ROOT / "contracts" / name).read_bytes()
-            target = "src/lib/queryContract.ts" if repo == "frontend" else "src/query_contract.rs"
-            template = "client.ts" if repo == "frontend" else "client.rs"
-            outputs[checkout / target] = (ROOT / "contracts" / template).read_bytes()
+            if repo == "frontend":
+                outputs[checkout / "src/lib/queryContract.ts"] = (ROOT / "contracts/client.ts").read_bytes()
+            else:
+                outputs[checkout / "src/query_contract.rs"] = rust_client(repo)
     stale = []
     for path, data in outputs.items():
         if path.exists() and path.read_bytes() == data: continue
