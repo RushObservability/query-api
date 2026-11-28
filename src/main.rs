@@ -194,6 +194,11 @@ async fn security_headers_middleware(req: Request, next: Next) -> Response {
              object-src 'none'; frame-ancestors 'none'; base-uri 'self'",
         ),
     );
+    // Keep session, user, audit and query JSON out of the browser's disk cache
+    // after logout. Handlers that choose their own policy (exports, SSE) keep it.
+    headers
+        .entry(header::CACHE_CONTROL)
+        .or_insert(HeaderValue::from_static("no-store"));
     resp
 }
 
@@ -6762,6 +6767,39 @@ mod tenant_auth_tests {
             assert!(!allowed(&Method::POST, "/api/v1/query", admin));
             assert!(!allowed(&Method::POST, "/api/v1/logs", admin));
             assert!(!allowed(&Method::POST, "/v1/traces", admin));
+        }
+    }
+
+    #[tokio::test]
+    async fn responses_default_to_no_store_and_keep_a_handler_cache_policy() {
+        use axum::routing::get;
+        use tower::ServiceExt;
+
+        let app = axum::Router::new()
+            .route("/api/v1/auth/me", get(|| async { "{}" }))
+            .route(
+                "/api/v1/stream",
+                get(|| async { ([(header::CACHE_CONTROL, "no-cache")], "data") }),
+            )
+            .layer(axum::middleware::from_fn(
+                super::security_headers_middleware,
+            ));
+        for (uri, expected) in [
+            ("/api/v1/auth/me", "no-store"),
+            ("/api/v1/stream", "no-cache"),
+            ("/api/v1/missing", "no-store"),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let values: Vec<_> = response
+                .headers()
+                .get_all(header::CACHE_CONTROL)
+                .iter()
+                .collect();
+            assert_eq!(values, [expected], "{uri}");
         }
     }
 }
