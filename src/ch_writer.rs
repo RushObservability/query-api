@@ -300,6 +300,24 @@ fn decode_spool(payload: &[u8]) -> anyhow::Result<SpoolBatch> {
     }
 }
 
+/// `encode_spool` on the blocking pool, so a large batch's msgpack + zstd work
+/// never stalls a tokio worker. The batch comes back for the caller.
+async fn encode_spool_blocking(batch: SpoolBatch) -> (SpoolBatch, Result<Vec<u8>, WriteError>) {
+    tokio::task::spawn_blocking(move || {
+        let payload = encode_spool(&batch);
+        (batch, payload)
+    })
+    .await
+    .unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()))
+}
+
+/// `decode_spool` on the blocking pool.
+async fn decode_spool_blocking(payload: Vec<u8>) -> anyhow::Result<SpoolBatch> {
+    tokio::task::spawn_blocking(move || decode_spool(&payload))
+        .await
+        .unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()))
+}
+
 /// Estimated size of a batch for the per-table byte budget: string lengths,
 /// field names and fixed widths for numbers, summed by walking the rows through
 /// serde without producing any output. It tracks the JSON size this budget was
@@ -847,7 +865,7 @@ impl ChWriter {
 
         if self.batcher.cfg.disabled() {
             // Batching off: preserve today's synchronous insert→spool→429 path.
-            return self.write_now(&batch).await;
+            return self.write_now(batch).await.map_err(|(error, _)| error);
         }
 
         let bytes = batch_estimated_size(&batch);
@@ -869,7 +887,7 @@ impl ChWriter {
         // request has not entered the accumulator and is safe to retry.
         self.flush_slot(index, lane).await?;
         if oversized {
-            return self.write_now(&batch).await;
+            return self.write_now(batch).await.map_err(|(error, _)| error);
         }
         // Requests admitted while the insert ran may have refilled the slot.
         self.admit(index, batch, bytes)
@@ -935,8 +953,8 @@ impl ChWriter {
     }
 
     async fn deliver(&self, index: usize) -> Result<(), WriteError> {
-        let taken = std::mem::take(&mut *self.batcher.slots[index].lock().await);
-        let Some(batch) = &taken.batch else {
+        let mut taken = std::mem::take(&mut *self.batcher.slots[index].lock().await);
+        let Some(batch) = taken.batch.take() else {
             return Ok(());
         };
         let health = &self.batcher.health[index];
@@ -961,9 +979,10 @@ impl ChWriter {
                 self.record_pending(index);
                 Ok(())
             }
-            Err(error) => {
+            Err((error, batch)) => {
                 // Put the acknowledged rows back ahead of any admitted since,
                 // and make new writes retry this flush before entering.
+                taken.batch = Some(batch);
                 let newer = std::mem::replace(&mut *slot, taken);
                 if let (Some(restored), Some(rows)) = (slot.batch.as_mut(), newer.batch) {
                     restored.extend_from(rows);
@@ -978,8 +997,9 @@ impl ChWriter {
     /// Perform the actual insert for a (firewall-already-applied) batch, spooling
     /// on CH failure. This is the single durable write path shared by the inline
     /// `write` (batching-disabled), the row-threshold inline flush, the
-    /// background flusher, and graceful shutdown.
-    async fn write_now(&self, batch: &SpoolBatch) -> Result<(), WriteError> {
+    /// background flusher, and graceful shutdown. A failure hands the batch
+    /// back so a flush can keep its rows.
+    async fn write_now(&self, batch: SpoolBatch) -> Result<(), (WriteError, SpoolBatch)> {
         if batch.is_empty() {
             return Ok(());
         }
@@ -993,7 +1013,7 @@ impl ChWriter {
             started: Instant::now(),
             outcome: "cancelled",
         };
-        match try_insert(&self.ch, batch).await {
+        match try_insert(&self.ch, &batch).await {
             Ok(()) => {
                 observation.outcome = "inserted";
                 Ok(())
@@ -1012,9 +1032,14 @@ impl ChWriter {
                 );
 
                 // Serialise for the spool (zstd-compressed MessagePack).
-                let payload = encode_spool(batch).inspect_err(|_| {
-                    observation.outcome = "encode_error";
-                })?;
+                let (batch, payload) = encode_spool_blocking(batch).await;
+                let payload = match payload {
+                    Ok(payload) => payload,
+                    Err(error) => {
+                        observation.outcome = "encode_error";
+                        return Err((error, batch));
+                    }
+                };
 
                 match self.buffer.append(table, payload).await {
                     Ok(()) => {
@@ -1023,7 +1048,7 @@ impl ChWriter {
                     }
                     Err(SpoolFull) => {
                         observation.outcome = "backpressure";
-                        Err(WriteError::Backpressure)
+                        Err((WriteError::Backpressure, batch))
                     }
                 }
             }
@@ -1333,7 +1358,7 @@ impl ChWriter {
             };
         }
         for (table, payload) in drain.records.iter().skip(progress.next) {
-            let batch: SpoolBatch = match decode_spool(payload) {
+            let batch: SpoolBatch = match decode_spool_blocking(payload.clone()).await {
                 Ok(b) => b,
                 Err(e) => {
                     progress.discarded_records += 1;
@@ -1672,6 +1697,34 @@ mod batch_tests {
         payload
             .extend_from_slice(&zstd::encode_all(future_mp.as_slice(), SPOOL_ZSTD_LEVEL).unwrap());
         assert!(same_batch(&batch, &decode_spool(&payload).unwrap()));
+    }
+
+    #[test]
+    fn spool_encode_and_decode_wait_for_the_blocking_pool() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let payload = encode_spool(&gauge(3)).unwrap();
+            // The only blocking thread is busy until released, so work sent
+            // there waits while work run inline on this worker would finish.
+            let (release, busy) = std::sync::mpsc::channel::<()>();
+            let held = tokio::task::spawn_blocking(move || busy.recv());
+            let encode = tokio::spawn(encode_spool_blocking(gauge(3)));
+            let decode = tokio::spawn(decode_spool_blocking(payload));
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(!encode.is_finished() && !decode.is_finished());
+            release.send(()).unwrap();
+            held.await.unwrap().unwrap();
+            let (batch, encoded) = encode.await.unwrap();
+            assert!(same_batch(
+                &batch,
+                &decode_spool(&encoded.unwrap()).unwrap()
+            ));
+            assert!(same_batch(&batch, &decode.await.unwrap().unwrap()));
+        });
     }
 
     #[test]
