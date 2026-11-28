@@ -323,16 +323,37 @@ pub fn is_traces_only(filters: &[Filter]) -> bool {
     })
 }
 
-/// `trace_id IN (...)` over the traces that have a span matching `condition` in
-/// the tenant's `from`..`to` window. Used to describe a root span's whole trace.
-pub fn trace_contains_sql(tenant_id: &str, from: &str, to: &str, condition: &str) -> String {
+/// `FROM spans WHERE ...` over the tenant's `from`..`to` window, for subqueries
+/// that describe a root span's whole trace.
+fn trace_window_sql(tenant_id: &str, from: &str, to: &str) -> String {
     let tenant = escape_string_literal(tenant_id);
     let from = sanitize_datetime(from);
     let to = sanitize_datetime(to);
     format!(
-        "trace_id IN (SELECT trace_id FROM spans WHERE tenant_id = '{tenant}' \
+        "FROM spans WHERE tenant_id = '{tenant}' \
          AND timestamp >= parseDateTimeBestEffort('{from}') \
-         AND timestamp <= parseDateTimeBestEffort('{to}') AND {condition})"
+         AND timestamp <= parseDateTimeBestEffort('{to}')"
+    )
+}
+
+/// `trace_id IN (...)` over the traces that have a span matching `condition` in
+/// the tenant's `from`..`to` window. Used to describe a root span's whole trace.
+pub fn trace_contains_sql(tenant_id: &str, from: &str, to: &str, condition: &str) -> String {
+    format!(
+        "trace_id IN (SELECT trace_id {} AND {condition})",
+        trace_window_sql(tenant_id, from, to)
+    )
+}
+
+/// One row per trace in the tenant's `from`..`to` window that has a 4xx, 5xx or
+/// error span, with a 0/1 flag for each, in one pass over the window. Traces with
+/// no row have none of them.
+pub fn trace_outcomes_sql(tenant_id: &str, from: &str, to: &str) -> String {
+    format!(
+        "SELECT trace_id, max(http_status_code >= 500) AS trace_has_5xx, \
+         max(http_status_code >= 400) AS trace_has_4xx, max({ERROR_SPAN}) AS trace_has_error \
+         {} AND (http_status_code >= 400 OR {ERROR_SPAN}) GROUP BY trace_id",
+        trace_window_sql(tenant_id, from, to)
     )
 }
 
