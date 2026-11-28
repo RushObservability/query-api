@@ -298,18 +298,27 @@ pub async fn execute(
         .map(IntoResponse::into_response),
         _ => return Err(invalid()),
     };
-    let response = result.map_err(|(status, cause)| {
-        if status.is_server_error() {
-            ApiError::internal_with_status(status, "query.execute", cause)
-        } else {
-            ApiError::public(
-                status,
-                "invalid_query",
-                "query could not be executed; check its fields and options",
-            )
-        }
-    })?;
+    let response = result.map_err(|(status, cause)| handler_error(status, cause))?;
     wrap_response(&req, response, started).await
+}
+
+/// Client errors keep a generic message unless the caller can fix them, like a
+/// PromQL limit. Server errors never expose their cause.
+fn handler_error(status: StatusCode, cause: String) -> ApiError {
+    if status.is_server_error() {
+        return ApiError::internal_with_status(status, "query.execute", cause);
+    }
+    match cause
+        .strip_prefix("PromQL error: ")
+        .and_then(crate::promql::public_error)
+    {
+        Some((code, message)) => ApiError::public(status, code, message),
+        None => ApiError::public(
+            status,
+            "invalid_query",
+            "query could not be executed; check its fields and options",
+        ),
+    }
 }
 
 async fn wrap_response(
@@ -472,6 +481,32 @@ mod tests {
                 .legacy_body()
                 .is_err()
         );
+    }
+    #[tokio::test]
+    async fn promql_limit_errors_keep_their_code_and_others_stay_generic() {
+        let body = |error: ApiError| async {
+            let bytes = axum::body::to_bytes(error.into_response().into_body(), 10000)
+                .await
+                .unwrap();
+            serde_json::from_slice::<Value>(&bytes).unwrap()["error"].clone()
+        };
+        let limit = body(handler_error(
+            StatusCode::BAD_REQUEST,
+            "PromQL error: query has more than 16 selectors; split it into several queries".into(),
+        ))
+        .await;
+        assert_eq!(limit["code"], "promql_too_many_selectors");
+        assert!(limit["message"].as_str().unwrap().contains("16 selectors"));
+        for cause in [
+            "PromQL error: metrics query failed; narrow the time range or add label matchers",
+            "PromQL error: unexpected end of input",
+            "query has more than 16 selectors; split it into several queries",
+        ] {
+            assert_eq!(
+                body(handler_error(StatusCode::BAD_REQUEST, cause.into())).await["code"],
+                "invalid_query"
+            );
+        }
     }
     #[tokio::test]
     async fn preserves_partial_results_and_pagination() {

@@ -1055,6 +1055,8 @@ mod tests {
         )
         .await;
         assert!(result.is_err(), "got {result:?}");
+        // The unified query API keeps its generic message for a failed read.
+        assert_eq!(super::super::public_error(&result.unwrap_err()), None);
     }
 
     fn range_series(samples: &[(f64, f64)]) -> TimeSeries {
@@ -1317,6 +1319,52 @@ mod tests {
                 .await
                 .unwrap_err();
             assert!(error.contains(reason), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn limit_errors_have_public_codes_and_other_errors_stay_generic() {
+        let client = Client::default();
+        let chain = |operators: usize| vec!["1"; operators + 1].join("+");
+        for (query, code, limit) in [
+            (
+                format!("1{}", " ".repeat(MAX_QUERY_BYTES)),
+                "promql_query_too_large",
+                MAX_QUERY_BYTES,
+            ),
+            (
+                chain(MAX_QUERY_OPERATORS + 1),
+                "promql_too_many_operators",
+                MAX_QUERY_OPERATORS,
+            ),
+            (
+                vec!["up"; MAX_SELECTORS + 1].join(" + "),
+                "promql_too_many_selectors",
+                MAX_SELECTORS,
+            ),
+            (
+                chain(MAX_QUERY_DEPTH),
+                "promql_too_deeply_nested",
+                MAX_QUERY_DEPTH,
+            ),
+        ] {
+            let error = evaluate_range_query(&client, &query, 0.0, 30.0, 15.0, "t")
+                .await
+                .unwrap_err();
+            let (public_code, message) = super::super::public_error(&error).expect(&error);
+            assert_eq!(public_code, code);
+            assert!(message.contains(&limit.to_string()), "{message}");
+        }
+        let error = generate_steps(0.0, 86_400.0, 0.001).unwrap_err();
+        let (code, message) = super::super::public_error(&error).unwrap();
+        assert_eq!(code, "promql_too_many_points");
+        assert!(message.contains(&MAX_RANGE_POINTS.to_string()));
+
+        for query in ["sum(", "nope_fn(up)", "\"text\""] {
+            let error = evaluate_range_query(&client, query, 0.0, 30.0, 15.0, "t")
+                .await
+                .unwrap_err();
+            assert_eq!(super::super::public_error(&error), None, "{error}");
         }
     }
 
