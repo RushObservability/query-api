@@ -6,37 +6,7 @@ use axum::{
 };
 
 use crate::AppState;
-use crate::handlers::auth::extract_session_cookie;
-
-/// Extract the calling user from the session cookie.
-/// Returns (user_id, username, display_name, tenant_id, role) or 401.
-async fn require_auth(
-    state: &AppState,
-    headers: &HeaderMap,
-) -> Result<(String, String, String, String, String), (StatusCode, String)> {
-    let token = extract_session_cookie(headers)
-        .ok_or_else(|| (StatusCode::UNAUTHORIZED, "not authenticated".to_string()))?;
-    crate::request_auth::resolve_session_user(state, &token)
-        .await
-        .ok_or_else(|| {
-            (
-                StatusCode::UNAUTHORIZED,
-                "session expired or invalid".to_string(),
-            )
-        })
-}
-
-/// Require that the caller is an admin.
-async fn require_admin(
-    state: &AppState,
-    headers: &HeaderMap,
-) -> Result<(String, String, String, String, String), (StatusCode, String)> {
-    let caller = require_auth(state, headers).await?;
-    if caller.4 != "admin" {
-        return Err((StatusCode::FORBIDDEN, "admin role required".to_string()));
-    }
-    Ok(caller)
-}
+use crate::handlers::users::{require_admin, require_auth};
 
 #[derive(serde::Serialize)]
 pub struct GroupResponse {

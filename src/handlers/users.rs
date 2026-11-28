@@ -47,6 +47,14 @@ pub(crate) async fn require_auth(
     state: &AppState,
     headers: &HeaderMap,
 ) -> Result<(String, String, String, String, String), (StatusCode, String)> {
+    // An API key picked this request's tenant; a session cookie sent with it
+    // must not lend the user's role to that tenant.
+    if crate::request_auth::api_key_grant().is_some() {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "API key cannot use this route".into(),
+        ));
+    }
     let token = extract_session_cookie(headers)
         .ok_or_else(|| (StatusCode::UNAUTHORIZED, "not authenticated".to_string()))?;
     crate::request_auth::resolve_session_user(state, &token)
@@ -1114,6 +1122,22 @@ mod authorization_tests {
             rate_limit_per_minute: 0,
             source_cidrs: Vec::new(),
         }
+    }
+
+    #[test]
+    fn session_helpers_refuse_requests_that_carry_an_api_key() {
+        let users = include_str!("users.rs");
+        let body = users
+            .split_once("pub(crate) async fn require_auth(")
+            .unwrap()
+            .1;
+        let body = &body[..body.find("pub(crate) async fn require_admin(").unwrap()];
+        let refuse = body
+            .find("api_key_grant().is_some()")
+            .expect("require_auth must refuse a request that carries an API key");
+        assert!(refuse < body.find("extract_session_cookie(headers)").unwrap());
+        // groups.rs uses these helpers rather than a copy without the check.
+        assert!(!include_str!("groups.rs").contains("fn require_auth("));
     }
 
     #[test]

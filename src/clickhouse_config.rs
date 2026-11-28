@@ -1236,6 +1236,28 @@ mod auth_storage_tests {
     }
 
     #[test]
+    fn deleted_groups_grant_no_tenants_memberships_or_idp_mappings() {
+        let source = include_str!("clickhouse_config.rs");
+        // Split with concat! so the needles do not match this test's own text.
+        for query in [
+            concat!(
+                "JOIN config_group_tenants gt FINAL ON ug.group_id = gt.group_id ",
+                "JOIN config_groups g FINAL ON ug.group_id = g.id WHERE ug.user_id = ? AND ug.is_deleted = 0 AND gt.is_deleted = 0 AND g.is_deleted = 0"
+            ),
+            concat!(
+                "FROM config_idp_group_mappings m FINAL ",
+                "JOIN config_groups g FINAL ON m.rush_group_id = g.id WHERE m.idp_group = ? AND m.provider_id = ? AND m.is_deleted = 0 AND g.is_deleted = 0"
+            ),
+            concat!(
+                "SELECT ug.group_id AS group_id FROM config_user_groups ug FINAL ",
+                "JOIN config_groups g FINAL ON ug.group_id = g.id WHERE ug.user_id = ? AND ug.is_deleted = 0 AND g.is_deleted = 0"
+            ),
+        ] {
+            assert!(source.contains(query), "{query}");
+        }
+    }
+
+    #[test]
     fn session_auth_coalesces_user_role_and_sso_policy_into_one_query() {
         let source = include_str!("clickhouse_config.rs");
         assert!(source.contains("FROM config_sessions s\n                   JOIN (\n"));
@@ -6336,7 +6358,7 @@ impl ConfigDb {
             group_id: String,
         }
         let rows = self.client
-            .query("SELECT group_id FROM config_user_groups FINAL WHERE user_id = ? AND is_deleted = 0")
+            .query("SELECT ug.group_id AS group_id FROM config_user_groups ug FINAL JOIN config_groups g FINAL ON ug.group_id = g.id WHERE ug.user_id = ? AND ug.is_deleted = 0 AND g.is_deleted = 0")
             .bind(user_id)
             .fetch_all::<Row>()
             .await?;
@@ -6406,7 +6428,7 @@ impl ConfigDb {
             tenant_id: String,
         }
         let tids = self.client
-            .query("SELECT gt.tenant_id FROM config_user_groups ug FINAL JOIN config_group_tenants gt FINAL ON ug.group_id = gt.group_id WHERE ug.user_id = ? AND ug.is_deleted = 0 AND gt.is_deleted = 0")
+            .query("SELECT gt.tenant_id FROM config_user_groups ug FINAL JOIN config_group_tenants gt FINAL ON ug.group_id = gt.group_id JOIN config_groups g FINAL ON ug.group_id = g.id WHERE ug.user_id = ? AND ug.is_deleted = 0 AND gt.is_deleted = 0 AND g.is_deleted = 0")
             .bind(user_id)
             .fetch_all::<TRow>()
             .await?;
@@ -6939,7 +6961,7 @@ impl ConfigDb {
                 rush_group_id: String,
             }
             let rows = self.client
-                .query("SELECT rush_group_id FROM config_idp_group_mappings FINAL WHERE idp_group = ? AND provider_id = ? AND is_deleted = 0")
+                .query("SELECT m.rush_group_id AS rush_group_id FROM config_idp_group_mappings m FINAL JOIN config_groups g FINAL ON m.rush_group_id = g.id WHERE m.idp_group = ? AND m.provider_id = ? AND m.is_deleted = 0 AND g.is_deleted = 0")
                 .bind(idp_group)
                 .bind(provider_id)
                 .fetch_all::<Row>()

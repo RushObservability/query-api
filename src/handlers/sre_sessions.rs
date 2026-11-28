@@ -5,16 +5,16 @@
 //! the private `/internal/sre/sessions*` routes to write investigation state.
 
 use axum::{
-    Json,
+    Extension, Json,
     extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
 use serde::Deserialize;
 
-use crate::AppState;
 use crate::handlers::settings::{SreAgentAccessDecision, sre_agent_access_decision};
 use crate::handlers::users::{require_agent_principal, require_agent_principal_write};
+use crate::{AppState, TenantContext};
 
 type AuthenticatedCaller = (String, String, String, String, String);
 
@@ -26,13 +26,17 @@ pub struct SessionListQuery {
 pub(super) async fn require_agent_access(
     state: &AppState,
     headers: &HeaderMap,
+    tenant: &TenantContext,
     write: bool,
 ) -> Result<AuthenticatedCaller, (StatusCode, String)> {
-    let caller = if write {
+    let mut caller = if write {
         require_agent_principal_write(state, headers).await?
     } else {
         require_agent_principal(state, headers).await?
     };
+    // A session user's stored tenant is only a default; act in the tenant the
+    // middleware authorized for this request.
+    caller.3 = tenant.tenant_id.clone();
     match sre_agent_access_decision(state, &caller.3).await {
         SreAgentAccessDecision::Allowed => Ok(caller),
         SreAgentAccessDecision::Disabled => {
@@ -60,10 +64,11 @@ pub(super) fn validate_session_id(id: &str) -> Result<(), (StatusCode, String)> 
 /// List investigation sessions for the authenticated tenant.
 pub async fn list_sessions(
     State(state): State<AppState>,
+    Extension(tenant): Extension<TenantContext>,
     headers: HeaderMap,
     Query(query): Query<SessionListQuery>,
 ) -> Result<Response, (StatusCode, String)> {
-    let caller = require_agent_access(&state, &headers, false).await?;
+    let caller = require_agent_access(&state, &headers, &tenant, false).await?;
     let sessions = state
         .config_db
         .list_investigation_sessions(&caller.3, query.limit.unwrap_or(50).clamp(1, 200))
@@ -75,11 +80,12 @@ pub async fn list_sessions(
 /// Return one investigation and its stored turns for the authenticated tenant.
 pub async fn get_session(
     State(state): State<AppState>,
+    Extension(tenant): Extension<TenantContext>,
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Response, (StatusCode, String)> {
     validate_session_id(&id)?;
-    let caller = require_agent_access(&state, &headers, false).await?;
+    let caller = require_agent_access(&state, &headers, &tenant, false).await?;
     let session = state
         .config_db
         .get_investigation_session(&id, &caller.3)
@@ -100,11 +106,12 @@ pub async fn get_session(
 /// Archive an investigation session for the authenticated tenant.
 pub async fn delete_session(
     State(state): State<AppState>,
+    Extension(tenant): Extension<TenantContext>,
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Response, (StatusCode, String)> {
     validate_session_id(&id)?;
-    let caller = require_agent_access(&state, &headers, true).await?;
+    let caller = require_agent_access(&state, &headers, &tenant, true).await?;
     let deleted = state
         .config_db
         .delete_investigation_session(&id, &caller.3)

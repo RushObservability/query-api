@@ -2,7 +2,7 @@
 //! The model selects observed telemetry; it cannot write dashboards or emit SQL.
 use crate::timestamps::TimestampExt;
 use axum::{
-    Json,
+    Extension, Json,
     extract::{Path, State},
     http::{HeaderMap, StatusCode},
 };
@@ -10,12 +10,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::time::Duration;
 
-use crate::AppState;
 use crate::llm_gateway::{LlmCaller, LlmOperation};
 use crate::models::{
     dashboard::{DashboardDefaults, DashboardExport, DashboardExportMeta, WidgetExport},
     query::{Filter, FilterOp},
 };
+use crate::{AppState, TenantContext};
 
 type ApiError = (StatusCode, String);
 
@@ -493,12 +493,13 @@ fn stream_text(sse: &str) -> Result<String, ApiError> {
 
 pub async fn create_draft(
     State(state): State<AppState>,
+    Extension(tenant): Extension<TenantContext>,
     headers: HeaderMap,
     Path(id): Path<String>,
     Json(req): Json<DraftRequest>,
 ) -> Result<Json<Value>, ApiError> {
     super::sre_sessions::validate_session_id(&id)?;
-    let caller = super::sre_sessions::require_agent_access(&state, &headers, true).await?;
+    let caller = super::sre_sessions::require_agent_access(&state, &headers, &tenant, true).await?;
     if req.instructions.len() > 2048 || !(5..=10080).contains(&req.time_range_minutes) {
         return Err((
             StatusCode::BAD_REQUEST,

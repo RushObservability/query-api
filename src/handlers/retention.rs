@@ -162,6 +162,7 @@ pub async fn get_tenant_retention(
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
     require_admin(&state, &headers).await?;
+    crate::handlers::tenants::reject_audit_tenant(&id)?;
     // Verify tenant exists
     state
         .config_db
@@ -208,6 +209,7 @@ pub async fn set_tenant_retention(
     Json(req): Json<SetRetentionRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
     let caller = require_admin(&state, &headers).await?;
+    crate::handlers::tenants::reject_audit_tenant(&id)?;
     // Verify tenant exists
     state
         .config_db
@@ -340,6 +342,7 @@ pub async fn delete_tenant_retention(
     Path((id, signal)): Path<(String, String)>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
     let caller = require_admin(&state, &headers).await?;
+    crate::handlers::tenants::reject_audit_tenant(&id)?;
     // Validate signal name
     if !["metrics", "traces", "logs"].contains(&signal.as_str()) {
         return Err((
