@@ -924,7 +924,7 @@ fn query_workload_for_request(req: &Request) -> Option<WorkloadClass> {
         || path.starts_with("/api/v1/monitors/") && path.ends_with("/preview")
         || path == "/api/v1/monitors/forecast/series"
         || path == "/api/v1/monitors/autocomplete"
-        || path.starts_with("/api/v1/detection-rules/") && path.ends_with("/test")
+        || path.starts_with("/api/v1/detection/rules/") && path.ends_with("/test")
         || path.starts_with("/api/v1/funnels/") && path.ends_with("/run")
         || path == "/api/v1/insights"
         || path == "/api/v1/usage"
@@ -5232,6 +5232,7 @@ mod tenant_auth_tests {
     fn telemetry_reads_outside_the_query_prefixes_are_admitted() {
         for (method, path) in [
             (Method::POST, "/api/v1/funnels/f-1/run"),
+            (Method::POST, "/api/v1/detection/rules/r-1/test"),
             (Method::GET, "/api/v1/insights"),
             (Method::GET, "/api/v1/usage"),
             (Method::GET, "/api/v1/usage/cardinality/http_requests_total"),

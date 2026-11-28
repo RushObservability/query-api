@@ -541,7 +541,11 @@ async fn fetch_apm_data(
     // into the EWMA baseline), so steady traffic raised false anomalies.
     let cutoff = now.unix_timestamp() - LATE_SPAN_GRACE_SECS;
     let complete_before = time::OffsetDateTime::from_unix_timestamp(cutoff.div_euclid(60) * 60)?;
-    let from = (complete_before - time::Duration::seconds(rule.window_secs)).utc_seconds();
+    // A stored out-of-range window would panic and stop the engine for every tenant.
+    let from = complete_before
+        .checked_sub(time::Duration::seconds(rule.window_secs))
+        .ok_or_else(|| anyhow::anyhow!("window_secs {} is out of range", rule.window_secs))?
+        .utc_seconds();
     let until = complete_before.utc_seconds();
 
     let escaped_tenant = crate::query_builder::escape_string_literal(&rule.tenant_id);
@@ -591,7 +595,9 @@ async fn fetch_prom_data(
     now: &time::OffsetDateTime,
 ) -> anyhow::Result<Vec<(Vec<f64>, String)>> {
     let end = now.unix_timestamp();
-    let start = end - rule.window_secs;
+    let start = end
+        .checked_sub(rule.window_secs)
+        .ok_or_else(|| anyhow::anyhow!("window_secs {} is out of range", rule.window_secs))?;
     let step = if rule.window_secs <= 3600 {
         15
     } else if rule.window_secs <= 21600 {
@@ -924,6 +930,19 @@ mod tests {
         .await
         .unwrap();
         assert!(series.is_empty());
+    }
+
+    #[tokio::test]
+    async fn out_of_range_window_fails_the_rule_without_panicking() {
+        // A stored window this large used to panic and stop the engine task.
+        let mut rule = test_rule("r", "apm");
+        rule.window_secs = i64::MAX;
+        let now = time::OffsetDateTime::now_utc();
+        assert!(
+            fetch_apm_data(&Client::default(), &rule, &now)
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]

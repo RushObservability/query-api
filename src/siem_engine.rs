@@ -188,7 +188,10 @@ async fn evaluate_rule(
     should_flush: bool,
 ) -> anyhow::Result<(bool, bool)> {
     let window_end = *now;
-    let window_start = window_end - time::Duration::seconds(rule.window_secs);
+    // A stored out-of-range window would panic and stop the engine for every tenant.
+    let window_start = window_end
+        .checked_sub(time::Duration::seconds(rule.window_secs))
+        .ok_or_else(|| anyhow::anyhow!("window_secs {} is out of range", rule.window_secs))?;
 
     let window_start_str = window_start.clickhouse_seconds();
     let window_end_str = window_end.clickhouse_seconds();
@@ -321,7 +324,14 @@ pub async fn test_detection_query(
     window_secs: i64,
 ) -> Result<(u64, String), crate::detection_query::DetectionQueryError> {
     let now = time::OffsetDateTime::now_utc();
-    let window_start = (now - time::Duration::seconds(window_secs)).clickhouse_seconds();
+    let window_start = now
+        .checked_sub(time::Duration::seconds(window_secs))
+        .ok_or_else(|| {
+            crate::detection_query::DetectionQueryError::Invalid(
+                "window_secs is out of range".to_string(),
+            )
+        })?
+        .clickhouse_seconds();
     let window_end = now.clickhouse_seconds();
 
     let compiled = crate::detection_query::compile_count_query(
