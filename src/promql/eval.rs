@@ -32,6 +32,22 @@ const METRIC_TABLE_CACHE_MAX: usize = 10_000;
 /// ClickHouse (for example a scalar expression).
 const MAX_RANGE_POINTS: usize = 11_000;
 
+/// Same ceiling as the v1 query contract's metrics `query` option.
+const MAX_QUERY_BYTES: usize = 16_384;
+
+/// Operators and opening parentheses, counted before parsing: promql-parser
+/// type-checks each binary node by walking its whole left operand, so parsing is
+/// quadratic in a chain's length.
+const MAX_QUERY_OPERATORS: usize = 512;
+
+/// The evaluator recurses once per level on the worker's stack; a debug build
+/// overflowed a 2 MiB stack at 192 levels.
+const MAX_QUERY_DEPTH: usize = 64;
+
+/// Every selector starts its own ClickHouse reads, and both operands of every
+/// binary node are evaluated at once. The largest bundled query has 3.
+const MAX_SELECTORS: usize = 16;
+
 // ═══════════════════════════════════════════════════════════════════
 // Public API
 // ═══════════════════════════════════════════════════════════════════
@@ -44,12 +60,12 @@ pub async fn evaluate_instant_query(
     lookback: f64,
     tenant_id: &str,
 ) -> Result<Vec<TimeSeries>, String> {
+    let expr = parse_query(query)?;
     if !eval_time.is_finite() || !lookback.is_finite() || lookback < 0.0 {
         return Err(
             "evaluation time and lookback must be finite, with a non-negative lookback".into(),
         );
     }
-    let expr = parser::parse(query).map_err(|e| format!("{e}"))?;
     let step_timestamps = vec![eval_time];
     evaluate(
         &expr,
@@ -71,8 +87,8 @@ pub async fn evaluate_range_query(
     step: f64,
     tenant_id: &str,
 ) -> Result<Vec<TimeSeries>, String> {
+    let expr = parse_query(query)?;
     let step_timestamps = generate_steps(start, end, step)?;
-    let expr = parser::parse(query).map_err(|e| format!("{e}"))?;
     // Staleness skirt for instant vectors; matrix selectors size their own window.
     evaluate(
         &expr,
@@ -83,6 +99,41 @@ pub async fn evaluate_range_query(
         tenant_id,
     )
     .await
+}
+
+/// Parse a query that fits the size, operator, selector and depth caps.
+fn parse_query(query: &str) -> Result<Expr, String> {
+    if query.len() > MAX_QUERY_BYTES {
+        return Err(format!("query exceeds {MAX_QUERY_BYTES} bytes"));
+    }
+    // Every binary, unary, call, aggregation and parenthesis node needs one of these.
+    let operators = query.chars().filter(|c| "+-*/%^<>=!(".contains(*c)).count()
+        + query
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .filter(|word| {
+                ["and", "or", "unless", "atan2"]
+                    .iter()
+                    .any(|op| word.eq_ignore_ascii_case(op))
+            })
+            .count();
+    if operators > MAX_QUERY_OPERATORS {
+        return Err(format!(
+            "query has more than {MAX_QUERY_OPERATORS} operators and parentheses"
+        ));
+    }
+    let expr = parser::parse(query).map_err(|e| format!("{e}"))?;
+    let (selectors, depth) = selectors_and_depth(&expr);
+    if selectors > MAX_SELECTORS {
+        return Err(format!(
+            "query has more than {MAX_SELECTORS} selectors; split it into several queries"
+        ));
+    }
+    if depth > MAX_QUERY_DEPTH {
+        return Err(format!(
+            "query nests more than {MAX_QUERY_DEPTH} levels deep"
+        ));
+    }
+    Ok(expr)
 }
 
 // ═══════════════════════════════════════════════════════════════════
@@ -222,13 +273,7 @@ fn evaluate<'a>(
                 let lhs = lhs_result?;
                 let rhs = rhs_result?;
 
-                Ok(binary::apply_binary_op(
-                    bin.op,
-                    lhs,
-                    rhs,
-                    &bin.modifier,
-                    step_timestamps,
-                ))
+                binary::apply_binary_op(bin.op, lhs, rhs, &bin.modifier, step_timestamps)
             }
 
             Expr::Unary(unary) => {
@@ -915,6 +960,29 @@ fn generate_steps(start: f64, end: f64, step: f64) -> Result<Vec<f64>, String> {
     Ok(timestamps)
 }
 
+/// Number of vector and matrix selectors (named or not), and nesting depth.
+fn selectors_and_depth(expr: &Expr) -> (usize, usize) {
+    let children: Vec<&Expr> = match expr {
+        Expr::VectorSelector(_) | Expr::MatrixSelector(_) => return (1, 1),
+        Expr::Call(call) => call.args.args.iter().map(|arg| &**arg).collect(),
+        Expr::Aggregate(agg) => [Some(&*agg.expr), agg.param.as_deref()]
+            .into_iter()
+            .flatten()
+            .collect(),
+        Expr::Binary(bin) => vec![&*bin.lhs, &*bin.rhs],
+        Expr::Unary(unary) => vec![&*unary.expr],
+        Expr::Paren(paren) => vec![&*paren.expr],
+        Expr::Subquery(subquery) => vec![&*subquery.expr],
+        _ => vec![],
+    };
+    children
+        .into_iter()
+        .map(selectors_and_depth)
+        .fold((0, 1), |(selectors, depth), (s, d)| {
+            (selectors + s, depth.max(d + 1))
+        })
+}
+
 /// Walk a promql-parser Expr tree and extract all metric names from VectorSelectors.
 pub fn extract_metrics_from_expr(expr: &Expr) -> Vec<String> {
     let mut names = Vec::new();
@@ -1224,6 +1292,57 @@ mod tests {
             series[0].samples,
             vec![(0.0, 1.0), (15.0, 1.0), (30.0, 1.0)]
         );
+    }
+
+    #[tokio::test]
+    async fn queries_with_too_many_selectors_are_rejected_before_reading() {
+        let query = vec!["up"; MAX_SELECTORS + 1].join(" + ");
+        let error = evaluate_instant_query(&Client::default(), &query, 1e9, 300.0, "t")
+            .await
+            .unwrap_err();
+        assert!(error.contains("selectors"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn oversized_and_deeply_nested_queries_are_rejected() {
+        let client = Client::default();
+        let padded = format!("1{}", " ".repeat(MAX_QUERY_BYTES));
+        let chain = |operators: usize| vec!["1"; operators + 1].join("+");
+        for (query, reason) in [
+            (padded, "bytes"),
+            (chain(MAX_QUERY_OPERATORS + 1), "operators"),
+            (chain(MAX_QUERY_DEPTH), "levels"),
+        ] {
+            let error = evaluate_range_query(&client, &query, 0.0, 30.0, 15.0, "t")
+                .await
+                .unwrap_err();
+            assert!(error.contains(reason), "{error}");
+        }
+    }
+
+    /// The largest queries the caps allow must parse, evaluate and drop within a
+    /// test thread's 2 MiB stack, the same size as a Tokio worker's.
+    #[tokio::test]
+    async fn deepest_allowed_queries_fit_on_a_worker_stack() {
+        use clickhouse::test::{Mock, handlers};
+        let mock = Mock::new();
+        mock.add(handlers::record_ddl());
+        mock.add(handlers::record_ddl());
+        let client = Client::default().with_url(mock.url());
+        let levels = MAX_QUERY_DEPTH - 1;
+        // As many operators as allowed: parses, then fails the depth check.
+        let longest = vec!["1"; MAX_QUERY_OPERATORS + 1].join("+");
+        let error = evaluate_range_query(&client, &longest, 0.0, 30.0, 15.0, "t").await;
+        assert!(error.unwrap_err().contains("levels"));
+        let chain = vec!["1"; levels + 1].join("+");
+        let series = evaluate_range_query(&client, &chain, 0.0, 30.0, 15.0, "t")
+            .await
+            .unwrap();
+        assert_eq!(series[0].samples[0].1, levels as f64 + 1.0);
+        let calls = format!("{}up{}", "abs(".repeat(levels), ")".repeat(levels));
+        evaluate_range_query(&client, &calls, 0.0, 30.0, 15.0, "t")
+            .await
+            .unwrap();
     }
 
     /// Reference implementation of step alignment — the exact pre-optimization

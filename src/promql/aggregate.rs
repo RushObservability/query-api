@@ -1,3 +1,4 @@
+use super::binary::step_values;
 use super::compute::quantile_sorted;
 use super::types::{AggOp, TimeSeries};
 use std::collections::BTreeMap;
@@ -31,31 +32,16 @@ pub fn aggregate_series(
     groups
         .into_iter()
         .map(|(group_labels, members)| {
-            let samples: Vec<(f64, f64)> = step_timestamps
-                .iter()
-                .filter_map(|&t| {
-                    // Find the value at (or nearest before) step time t.
-                    // Use half the step interval as tolerance, minimum 1s.
-                    let half_step = if step_timestamps.len() >= 2 {
-                        (step_timestamps[1] - step_timestamps[0]) / 2.0
-                    } else {
-                        5.0
-                    };
-                    let values: Vec<f64> = members
-                        .iter()
-                        .filter_map(|ts| {
-                            ts.samples
-                                .iter()
-                                .rev()
-                                .find(|(st, _)| *st <= t + half_step && *st >= t - half_step)
-                                .map(|(_, v)| *v)
-                        })
-                        .collect();
-
-                    if values.is_empty() {
-                        return None;
-                    }
-
+            // Each member's step lookup is built once, in member order.
+            let mut by_step: BTreeMap<usize, Vec<f64>> = BTreeMap::new();
+            for ts in &members {
+                for (k, v) in step_values(ts, step_timestamps) {
+                    by_step.entry(k).or_default().push(v);
+                }
+            }
+            let samples: Vec<(f64, f64)> = by_step
+                .into_iter()
+                .map(|(k, values)| {
                     let result = match op {
                         AggOp::Sum => values.iter().sum(),
                         AggOp::Avg => values.iter().sum::<f64>() / values.len() as f64,
@@ -93,7 +79,7 @@ pub fn aggregate_series(
                         AggOp::Topk | AggOp::Bottomk => unreachable!(),
                     };
 
-                    Some((t, result))
+                    (step_timestamps[k], result)
                 })
                 .collect();
 
@@ -488,6 +474,22 @@ mod tests {
             .collect();
         assert_eq!(bot_api.len(), 1);
         assert_eq!(bot_api[0].labels.get("inst").unwrap(), "a");
+    }
+
+    #[test]
+    fn test_aggregate_lookup_is_not_quadratic_in_steps() {
+        // Scanning every member's samples once per step took about n²/2 comparisons.
+        let n = 50_000;
+        let steps: Vec<f64> = (0..n).map(|i| i as f64).collect();
+        let series = vec![TimeSeries {
+            labels: BTreeMap::new(),
+            samples: steps.iter().map(|&t| (t, 1.0)).collect(),
+        }];
+        let start = std::time::Instant::now();
+        let result = aggregate_series(series, AggOp::Sum, &[], false, &steps, None);
+        let elapsed = start.elapsed();
+        assert_eq!(result[0].samples.len(), n);
+        assert!(elapsed.as_secs() < 2, "took {elapsed:?}");
     }
 
     #[test]
