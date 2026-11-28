@@ -88,20 +88,49 @@ pub async fn operations(
     struct R {
         s: String,
     }
-    let rows = crate::tenant_query(
-        &state.ch,
-        &format!(
-            "SELECT DISTINCT span_name AS s FROM spans \
-             WHERE tenant_id = '{esc_t}' AND service_name = '{esc_s}' AND span_name != '' \
-             ORDER BY span_name LIMIT 2000"
-        ),
-        tenant_id,
-    )
-    .fetch_all::<R>()
-    .await
-    .map_err(ch_err)?;
+    let rows = crate::tenant_query(&state.ch, &operations_sql(&esc_t, &esc_s), tenant_id)
+        .fetch_all::<R>()
+        .await
+        .map_err(ch_err)?;
 
     Ok(envelope(rows.into_iter().map(|r| r.s).collect::<Vec<_>>()))
+}
+
+/// Span names seen for a service in the last 7 days. Without a time bound this
+/// scanned the service's whole retention on every Grafana dropdown load.
+fn operations_sql(esc_t: &str, esc_s: &str) -> String {
+    format!(
+        "SELECT DISTINCT span_name AS s FROM spans \
+         WHERE tenant_id = '{esc_t}' AND service_name = '{esc_s}' AND span_name != '' \
+         AND timestamp >= now() - INTERVAL 7 DAY \
+         ORDER BY span_name LIMIT 2000"
+    )
+}
+
+/// Search window in Jaeger microseconds. Without `start`, search the hour before
+/// `end` (or now), Jaeger's own default lookback, instead of all of retention.
+fn search_window_us(p: &HashMap<String, String>, now_us: i64) -> (i64, Option<i64>) {
+    const LOOKBACK_US: i64 = 3_600_000_000;
+    let end_us = p.get("end").and_then(|s| s.parse::<i64>().ok());
+    let start_us = p
+        .get("start")
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(end_us.unwrap_or(now_us) - LOOKBACK_US);
+    (start_us, end_us)
+}
+
+/// Most spans one search response carries across all of its traces.
+const MAX_SEARCH_SPANS: usize = 100_000;
+
+/// Spans of the matched traces, earliest first, capped per trace like a trace-by-id
+/// fetch (one row past the cap so truncation is detectable) and overall.
+fn search_spans_sql(span_conds: &[String]) -> String {
+    format!(
+        "SELECT ?fields FROM spans WHERE {} ORDER BY trace_id, timestamp ASC \
+         LIMIT {} BY trace_id LIMIT {MAX_SEARCH_SPANS}",
+        span_conds.join(" AND "),
+        crate::handlers::traces::MAX_TRACE_SPANS + 1,
+    )
 }
 
 /// GET /jaeger/api/traces — trace search.
@@ -131,11 +160,9 @@ pub async fn search(
     }
 
     // Jaeger sends start/end in microseconds since epoch.
-    let start_us = p.get("start").and_then(|s| s.parse::<i64>().ok());
-    let end_us = p.get("end").and_then(|s| s.parse::<i64>().ok());
-    if let Some(st) = start_us {
-        conds.push(format!("timestamp >= fromUnixTimestamp64Micro({st})"));
-    }
+    let now_us = (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000) as i64;
+    let (start_us, end_us) = search_window_us(&p, now_us);
+    conds.push(format!("timestamp >= fromUnixTimestamp64Micro({start_us})"));
     if let Some(en) = end_us {
         conds.push(format!("timestamp <= fromUnixTimestamp64Micro({en})"));
     }
@@ -202,23 +229,17 @@ pub async fn search(
         format!("trace_id IN ({in_list})"),
     ];
     const PAD_US: i64 = 300_000_000; // 5 minutes in microseconds
-    if let Some(st) = start_us {
-        span_conds.push(format!(
-            "timestamp >= fromUnixTimestamp64Micro({})",
-            st - PAD_US
-        ));
-    }
+    span_conds.push(format!(
+        "timestamp >= fromUnixTimestamp64Micro({})",
+        start_us - PAD_US
+    ));
     if let Some(en) = end_us {
         span_conds.push(format!(
             "timestamp <= fromUnixTimestamp64Micro({})",
             en + PAD_US
         ));
     }
-    let span_sql = format!(
-        "SELECT ?fields FROM spans WHERE {} ORDER BY trace_id, timestamp ASC",
-        span_conds.join(" AND ")
-    );
-    let rows = crate::tenant_query(&state.ch, &span_sql, tenant_id)
+    let rows = crate::tenant_query(&state.ch, &search_spans_sql(&span_conds), tenant_id)
         .fetch_all::<WideEvent>()
         .await
         .map_err(ch_err)?;
@@ -233,7 +254,7 @@ pub async fn search(
         .filter_map(|r| {
             by_trace
                 .remove(&r.trace_id)
-                .map(|spans| build_jaeger_trace(&r.trace_id, spans))
+                .map(|spans| capped_jaeger_trace(&r.trace_id, spans))
         })
         .collect();
 
@@ -252,22 +273,28 @@ pub async fn get_trace(
             "trace_id must be a 32-character hex string".to_string(),
         ));
     }
-    let mut rows = crate::handlers::traces::fetch_trace_rows(&state, &tenant.tenant_id, &trace_id)
+    let rows = crate::handlers::traces::fetch_trace_rows(&state, &tenant.tenant_id, &trace_id)
         .await
         .map_err(ch_err)?;
 
     if rows.is_empty() {
         return Ok(envelope(Vec::<Value>::new()));
     }
+    Ok(envelope(vec![capped_jaeger_trace(&trace_id, rows)]))
+}
+
+/// One trace's Jaeger JSON, keeping its first `MAX_TRACE_SPANS` spans and saying so
+/// in `warnings` when more were fetched.
+fn capped_jaeger_trace(trace_id: &str, mut rows: Vec<WideEvent>) -> Value {
     let truncated = crate::handlers::traces::cap_trace_rows(&mut rows);
-    let mut trace = build_jaeger_trace(&trace_id, rows);
+    let mut trace = build_jaeger_trace(trace_id, rows);
     if truncated {
         trace["warnings"] = json!([format!(
             "trace truncated to its first {} spans",
             crate::handlers::traces::MAX_TRACE_SPANS
         )]);
     }
-    Ok(envelope(vec![trace]))
+    trace
 }
 
 /// GET /jaeger/api/dependencies — stub (no precomputed dependency graph).
@@ -386,4 +413,47 @@ fn parse_go_duration_ns(s: &str) -> Option<u64> {
         _ => return None,
     };
     Some((val * mult) as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_defaults_to_the_last_hour() {
+        let now = 1_785_000_000_000_000;
+        let params = |pairs: &[(&str, &str)]| {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect::<HashMap<_, _>>()
+        };
+        assert_eq!(
+            search_window_us(&params(&[]), now),
+            (now - 3_600_000_000, None)
+        );
+        assert_eq!(
+            search_window_us(&params(&[("end", "2000000000")]), now),
+            (2_000_000_000 - 3_600_000_000, Some(2_000_000_000))
+        );
+        assert_eq!(
+            search_window_us(&params(&[("start", "5"), ("end", "9")]), now),
+            (5, Some(9))
+        );
+    }
+
+    #[test]
+    fn search_span_fetch_is_capped_per_trace_and_overall() {
+        let sql = search_spans_sql(&["tenant_id = 't'".to_string()]);
+        assert!(
+            sql.ends_with("LIMIT 10001 BY trace_id LIMIT 100000"),
+            "{sql}"
+        );
+    }
+
+    #[test]
+    fn operations_are_bounded_to_recent_spans() {
+        let sql = operations_sql("t", "api");
+        assert!(sql.contains("timestamp >= now() - INTERVAL 7 DAY"), "{sql}");
+    }
 }

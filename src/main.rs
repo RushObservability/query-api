@@ -1420,7 +1420,18 @@ async fn check_request_time_range(
             None
         };
         if let Some((from, to)) = pair {
-            validate_range_pair(from, to, max_seconds)?;
+            if req.uri().path().starts_with("/jaeger/") {
+                // Jaeger sends start/end as Unix microseconds.
+                let secs = |value: &str| {
+                    value
+                        .parse::<i64>()
+                        .map(|micros| (micros as f64 / 1_000_000.0).to_string())
+                        .map_err(|_| RangeRejection::Range(TimeRangeError::Malformed))
+                };
+                validate_range_pair(&secs(from)?, &secs(to)?, max_seconds)?;
+            } else {
+                validate_range_pair(from, to, max_seconds)?;
+            }
         }
     }
 
@@ -5909,6 +5920,30 @@ mod tenant_auth_tests {
                 .await
                 .is_ok()
         );
+    }
+
+    #[tokio::test]
+    async fn jaeger_search_ranges_are_read_as_microseconds() {
+        let range = |path: &str, end: &str| {
+            Request::builder()
+                .uri(format!(
+                    "{path}?service=api&start=1785000000000000&end={end}"
+                ))
+                .body(Body::empty())
+                .unwrap()
+        };
+        // One hour, as Grafana sends it.
+        let mut hour = range("/jaeger/api/traces", "1785003600000000");
+        assert!(validate_request_time_range(&mut hour, 3600).await.is_ok());
+        let mut too_long = range("/jaeger/api/traces", "1785003601000000");
+        assert!(
+            validate_request_time_range(&mut too_long, 3600)
+                .await
+                .is_err()
+        );
+        // Other routes keep reading start/end as seconds.
+        let mut prom = range("/prom/api/v1/query_range", "1785003600000000");
+        assert!(validate_request_time_range(&mut prom, 3600).await.is_err());
     }
 
     #[test]
