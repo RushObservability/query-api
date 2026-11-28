@@ -78,12 +78,16 @@ pub async fn ingest(
     if !super::rum::rum_enabled(&state).await {
         return Err(denied(StatusCode::FORBIDDEN, "RUM ingestion is disabled"));
     }
-    let payload: RumIngestPayload = serde_json::from_slice(&body).map_err(|_| {
-        denied(
-            StatusCode::BAD_REQUEST,
-            "invalid frontend telemetry payload",
-        )
-    })?;
+    // The streaming deserializer plus end() is what from_slice does internally.
+    let mut de = serde_json::Deserializer::from_slice(&body);
+    let payload = <RumIngestPayload as serde::Deserialize>::deserialize(&mut de)
+        .and_then(|payload| de.end().map(|()| payload))
+        .map_err(|_| {
+            denied(
+                StatusCode::BAD_REQUEST,
+                "invalid frontend telemetry payload",
+            )
+        })?;
     state
         .ingest_limits
         .check_entities("rum", payload.events.len())?;
