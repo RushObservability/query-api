@@ -14,7 +14,7 @@ use crate::models::query::{
 use crate::models::trace::WideEvent;
 use crate::pagination::{CursorPosition, query_scope};
 use crate::query_builder::ERROR_SPAN;
-use crate::query_builder::{build_where_clause_with_search, resolve_field};
+use crate::query_builder::{QueryClauses, build_where_clause_with_search, resolve_field};
 
 fn invalid_cursor() -> (StatusCode, String) {
     (
@@ -54,6 +54,36 @@ fn timeseries_interval_fn(interval: &str) -> &'static str {
         "1d" => "toStartOfDay(timestamp)",
         _ => "toStartOfMinute(timestamp)",
     }
+}
+
+/// Most series a grouped timeseries returns: the dashboard heatmap and state
+/// timeline widgets draw at most 24 series.
+const MAX_TIMESERIES_GROUPS: u64 = 24;
+
+/// Time-bucketed RED metrics per group, for the `MAX_TIMESERIES_GROUPS` groups with
+/// the most spans in the window. Without the cap a high-cardinality field (a path,
+/// a user id) returns buckets x distinct values rows.
+fn grouped_timeseries_sql(interval_fn: &str, col: &str, clauses: &QueryClauses) -> String {
+    let top_groups = format!(
+        "toString({col}) IN (SELECT toString({col}) AS top_group FROM spans {} \
+         GROUP BY top_group ORDER BY count() DESC, top_group LIMIT {MAX_TIMESERIES_GROUPS})",
+        clauses.to_sql(),
+    );
+    format!(
+        "SELECT \
+            toString({interval_fn}) as bucket, \
+            toString({col}) as group_key, \
+            count() as count, \
+            countIf({ERROR_SPAN}) as error_count, \
+            avg(duration_ns) / 1000000.0 as avg_duration_ms, \
+            quantile(0.5)(duration_ns) / 1000000.0 as p50_ms, \
+            quantile(0.95)(duration_ns) / 1000000.0 as p95_ms, \
+            quantile(0.99)(duration_ns) / 1000000.0 as p99_ms \
+         FROM spans {} \
+         GROUP BY bucket, group_key \
+         ORDER BY bucket ASC, count DESC",
+        clauses.with_where_extra(&top_groups).to_sql(),
+    )
 }
 
 fn latency_heatmap_sql(interval_fn: &str, clauses_sql: &str) -> String {
@@ -746,22 +776,7 @@ pub async fn timeseries_query(
     let interval_fn = timeseries_interval_fn(interval);
 
     if let Some(ref group_field) = req.group_by {
-        let col = resolve_field(group_field);
-        let sql = format!(
-            "SELECT \
-                toString({interval_fn}) as bucket, \
-                toString({col}) as group_key, \
-                count() as count, \
-                countIf({ERROR_SPAN}) as error_count, \
-                avg(duration_ns) / 1000000.0 as avg_duration_ms, \
-                quantile(0.5)(duration_ns) / 1000000.0 as p50_ms, \
-                quantile(0.95)(duration_ns) / 1000000.0 as p95_ms, \
-                quantile(0.99)(duration_ns) / 1000000.0 as p99_ms \
-             FROM spans {} \
-             GROUP BY bucket, group_key \
-             ORDER BY bucket ASC, count DESC",
-            clauses.to_sql(),
-        );
+        let sql = grouped_timeseries_sql(interval_fn, &resolve_field(group_field), &clauses);
 
         let buckets = crate::tenant_query(&state.ch, &sql, tenant_id)
             .fetch_all::<GroupedTimeseriesBucket>()
@@ -950,6 +965,26 @@ mod pagination_tests {
         assert!(sql.contains("floor(log10(greatest(duration_ns / 1000000.0, 0.000001)) * 4)"));
         assert!(sql.contains("PREWHERE tenant_id = 'acme'"));
         assert!(sql.contains("GROUP BY bucket, latency_bin"));
+    }
+
+    #[test]
+    fn grouped_timeseries_keeps_only_the_top_groups() {
+        let clauses = QueryClauses {
+            prewhere: "tenant_id = 'acme'".to_string(),
+            where_clause: "service_name = 'api'".to_string(),
+        };
+        let sql = grouped_timeseries_sql("toStartOfMinute(timestamp)", "http_path", &clauses);
+        assert!(
+            sql.contains(
+                "WHERE service_name = 'api' AND toString(http_path) IN (SELECT toString(http_path) \
+                 AS top_group FROM spans PREWHERE tenant_id = 'acme' WHERE service_name = 'api'"
+            ),
+            "{sql}"
+        );
+        assert!(
+            sql.contains("ORDER BY count() DESC, top_group LIMIT 24)"),
+            "{sql}"
+        );
     }
 
     #[test]
