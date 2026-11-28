@@ -97,7 +97,7 @@ fn normalize_provider_body(mut body: ProviderBody) -> Result<ProviderBody, (Stat
                 "provider routing lists may contain at most 32 entries",
             ));
         }
-        let mut normalized = Vec::with_capacity(values.len());
+        let mut normalized = Vec::new();
         for value in values.iter_mut() {
             *value = value.trim().to_ascii_lowercase();
             validate_identifier(value, "provider routing entry").map_err(invalid)?;

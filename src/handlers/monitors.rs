@@ -822,7 +822,7 @@ fn normalize_apm_groups(
 }
 
 fn parse_group_by(group_by: &serde_json::Value) -> Result<Vec<String>, (StatusCode, String)> {
-    serde_json::from_value(group_by.clone()).map_err(|_| {
+    <Vec<String> as serde::Deserialize>::deserialize(group_by).map_err(|_| {
         (
             StatusCode::BAD_REQUEST,
             "group_by must be an array of field names".to_string(),

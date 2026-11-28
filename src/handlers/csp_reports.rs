@@ -66,7 +66,10 @@ fn report_labels(value: &serde_json::Value) -> Option<(&'static str, &'static st
 }
 
 fn parse_report(body: &[u8]) -> Result<(&'static str, &'static str), ()> {
-    let value: serde_json::Value = serde_json::from_slice(body).map_err(|_| ())?;
+    // The streaming deserializer plus end() is what from_slice does internally.
+    let mut de = serde_json::Deserializer::from_slice(body);
+    let value = <serde_json::Value as serde::Deserialize>::deserialize(&mut de).map_err(|_| ())?;
+    de.end().map_err(|_| ())?;
     if let Some(items) = value.as_array() {
         return items.iter().find_map(report_labels).ok_or(());
     }

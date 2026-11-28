@@ -1519,7 +1519,7 @@ pub(crate) fn validate_query_fields(
                 .and_then(|value| value.as_str())
                 .is_some_and(|value| !value.trim().is_empty());
             if !is_expression {
-                let cfg: MetricQueryConfig = serde_json::from_value(config.clone())
+                let cfg = <MetricQueryConfig as serde::Deserialize>::deserialize(config)
                     .map_err(|error| format!("invalid metric query_config: {error}"))?;
                 let valid_aggregations = ["avg", "sum", "max", "min", "count"];
                 if !valid_aggregations.contains(&cfg.aggregation.as_str()) {
@@ -1538,7 +1538,7 @@ pub(crate) fn validate_query_fields(
             }
         }
         "log" => {
-            let cfg: LogQueryConfig = serde_json::from_value(config.clone())
+            let cfg = <LogQueryConfig as serde::Deserialize>::deserialize(config)
                 .map_err(|error| format!("invalid log query_config: {error}"))?;
             for filter in &cfg.filters {
                 if log_field_expr(&filter.field).is_none() {
@@ -1555,7 +1555,7 @@ pub(crate) fn validate_query_fields(
             }
         }
         "apm" => {
-            serde_json::from_value::<ApmQueryConfig>(config.clone())
+            <ApmQueryConfig as serde::Deserialize>::deserialize(config)
                 .map_err(|error| format!("invalid apm query_config: {error}"))?;
             for field in group_by {
                 if apm_group_expr(field).is_none() {

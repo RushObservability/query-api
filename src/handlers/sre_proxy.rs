@@ -380,7 +380,7 @@ mod tests {
     #[test]
     fn proxy_attaches_the_internal_agent_credential() {
         let request = with_internal_token(
-            reqwest::Client::new().post("http://agent.internal/api/v1/investigate"),
+            reqwest::Client::new().post("https://agent.internal/api/v1/investigate"),
             HeaderValue::from_static("test-token"),
         )
         .build()
