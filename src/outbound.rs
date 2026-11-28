@@ -11,6 +11,15 @@ use url::Url;
 
 const DNS_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Shown for every name-resolution or address-policy refusal so the response
+/// cannot be used to map internal DNS. The reason goes to the server log.
+const DESTINATION_REFUSED: &str = "notification endpoint is unreachable or not allowed";
+
+fn refused(host: &str, reason: &str) -> String {
+    tracing::warn!(host, reason, "notification destination refused");
+    DESTINATION_REFUSED.to_string()
+}
+
 async fn resolve_with_timeout(
     lookup: impl std::future::Future<Output = std::io::Result<Vec<std::net::SocketAddr>>>,
     timeout: Duration,
@@ -94,17 +103,83 @@ fn embedded_ipv4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
 }
 
 fn allow_private_notification_urls() -> bool {
-    [
+    private_notification_flag(
+        |name| std::env::var(name).ok(),
+        crate::api_key_auth::production_mode(),
+    )
+}
+
+/// The blanket private-target flag lets every tenant reach internal services,
+/// so it only applies outside production; production uses the allowlist.
+fn private_notification_flag(env: impl Fn(&str) -> Option<String>, production: bool) -> bool {
+    let requested = [
         "RUSH_ALLOW_PRIVATE_NOTIFICATION_URLS",
         // Keep the original local-dev flag as a compatibility alias.
         "RUSH_ALLOW_INSECURE_LOCAL_NOTIFICATIONS",
     ]
     .iter()
-    .any(|name| {
-        std::env::var(name)
-            .map(|value| value.eq_ignore_ascii_case("true"))
-            .unwrap_or(false)
-    })
+    .any(|name| env(name).is_some_and(|value| value.eq_ignore_ascii_case("true")));
+    if requested && production {
+        static LOGGED: std::sync::Once = std::sync::Once::new();
+        LOGGED.call_once(|| {
+            tracing::error!(
+                "RUSH_ALLOW_PRIVATE_NOTIFICATION_URLS is ignored in production; list in-cluster notification targets in RUSH_PRIVATE_NOTIFICATION_ALLOWLIST"
+            )
+        });
+        return false;
+    }
+    requested
+}
+
+/// Hostnames and IP/CIDR networks from `RUSH_PRIVATE_NOTIFICATION_ALLOWLIST`
+/// that notifications may reach on private addresses, in production too.
+#[derive(Default)]
+struct PrivateAllowlist {
+    hosts: Vec<String>,
+    networks: Vec<String>,
+}
+
+impl PrivateAllowlist {
+    fn from_env() -> &'static Self {
+        static ALLOWLIST: std::sync::OnceLock<PrivateAllowlist> = std::sync::OnceLock::new();
+        ALLOWLIST.get_or_init(|| {
+            Self::parse(&std::env::var("RUSH_PRIVATE_NOTIFICATION_ALLOWLIST").unwrap_or_default())
+        })
+    }
+
+    fn parse(raw: &str) -> Self {
+        let mut allowlist = Self::default();
+        for entry in raw
+            .split(',')
+            .map(str::trim)
+            .filter(|entry| !entry.is_empty())
+        {
+            if crate::api_key_auth::normalize_source_cidrs(&[entry.to_string()]).is_ok() {
+                allowlist.networks.push(entry.to_string());
+            } else if entry.contains('/') {
+                tracing::error!(
+                    entry,
+                    "ignoring invalid network in RUSH_PRIVATE_NOTIFICATION_ALLOWLIST"
+                );
+            } else {
+                allowlist
+                    .hosts
+                    .push(entry.trim_end_matches('.').to_ascii_lowercase());
+            }
+        }
+        allowlist
+    }
+
+    /// A listed hostname, or a destination whose every address is in a listed network.
+    fn permits(&self, host: &str, addresses: &[std::net::SocketAddr]) -> bool {
+        self.hosts
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(host))
+            || (!self.networks.is_empty()
+                && addresses.iter().all(|address| {
+                    crate::api_key_auth::source_allowed(address.ip().to_canonical(), &self.networks)
+                }))
+    }
 }
 
 /// Validate a configured notification endpoint without contacting it.
@@ -112,8 +187,8 @@ fn allow_private_notification_urls() -> bool {
 /// Reachability and DNS pinning belong to the send path. Keeping this check
 /// side-effect free lets users save a channel before its endpoint is online.
 /// HTTP is accepted for internal endpoints; the send path still requires an
-/// explicit private-endpoint flag before it will connect to private or
-/// loopback addresses.
+/// explicit private-endpoint flag or allowlist entry before it will connect to
+/// private or loopback addresses.
 pub fn validate_notification_url(raw_url: &str) -> Result<(), String> {
     let url = Url::parse(raw_url).map_err(|_| "notification URL is invalid".to_string())?;
     if !url.username().is_empty() || url.password().is_some() {
@@ -134,7 +209,13 @@ pub async fn public_https_request(method: Method, raw_url: &str) -> Result<Reque
     // A background engine that lost its leader lease must not notify anyone;
     // the replica that holds the lease now will.
     crate::leader::ensure_leader().map_err(|error| error.to_string())?;
-    guarded_request(method, raw_url, allow_private_notification_urls()).await
+    guarded_request(
+        method,
+        raw_url,
+        allow_private_notification_urls(),
+        PrivateAllowlist::from_env(),
+    )
+    .await
 }
 
 /// Strict public-HTTPS request path for identity-provider metadata and other
@@ -144,13 +225,14 @@ pub async fn strict_public_https_request(
     method: Method,
     raw_url: &str,
 ) -> Result<RequestBuilder, String> {
-    guarded_request(method, raw_url, false).await
+    guarded_request(method, raw_url, false, &PrivateAllowlist::default()).await
 }
 
 async fn guarded_request(
     method: Method,
     raw_url: &str,
     allow_private: bool,
+    allowlist: &PrivateAllowlist,
 ) -> Result<RequestBuilder, String> {
     validate_notification_url(raw_url)?;
     let url = Url::parse(raw_url).map_err(|_| "notification URL is invalid".to_string())?;
@@ -160,9 +242,6 @@ async fn guarded_request(
         .to_string();
     let port = url.port_or_known_default().unwrap_or(443);
 
-    if url.scheme() == "http" && !allow_private {
-        return Err("endpoint must use HTTPS".to_string());
-    }
     let addresses = resolve_with_timeout(
         async {
             tokio::net::lookup_host((host.as_str(), port))
@@ -171,21 +250,27 @@ async fn guarded_request(
         },
         DNS_TIMEOUT,
     )
-    .await?;
+    .await
+    .map_err(|reason| refused(&host, &reason))?;
     if addresses
         .iter()
         .any(|address| metadata_address(address.ip()))
     {
-        return Err(
-            "notification URL must not resolve to link-local or metadata addresses".to_string(),
-        );
+        return Err(refused(
+            &host,
+            "resolves to a link-local or metadata address",
+        ));
+    }
+    let allow_private = allow_private || allowlist.permits(&host, &addresses);
+    if url.scheme() == "http" && !allow_private {
+        return Err("endpoint must use HTTPS".to_string());
     }
     if !allow_private
         && addresses
             .iter()
             .any(|address| blocked_address(address.ip()))
     {
-        return Err("notification URL must resolve only to public addresses".to_string());
+        return Err(refused(&host, "resolves to a private address"));
     }
 
     let client = pinned_client(&host, &addresses)?;
@@ -223,11 +308,17 @@ mod tests {
                 .await
                 .is_err()
         );
-        assert!(
+        // Private and unresolvable hosts get the same answer.
+        let private =
             super::strict_public_https_request(reqwest::Method::GET, "https://127.0.0.1/")
                 .await
-                .unwrap_err()
-                .contains("public addresses")
+                .unwrap_err();
+        assert_eq!(private, super::DESTINATION_REFUSED);
+        assert_eq!(
+            super::strict_public_https_request(reqwest::Method::GET, "https://rush-test.invalid/")
+                .await
+                .unwrap_err(),
+            private
         );
         assert!(
             super::strict_public_https_request(reqwest::Method::GET, "http://127.0.0.1/")
@@ -310,23 +401,71 @@ mod tests {
 
     #[tokio::test]
     async fn private_flag_still_refuses_cloud_metadata() {
+        let everything = super::PrivateAllowlist::parse("0.0.0.0/0, ::/0");
         for raw in [
             "http://169.254.169.254/latest/meta-data/",
             "http://169.254.170.2/v2/credentials",
             "http://100.100.100.200/",
         ] {
-            let error = super::guarded_request(reqwest::Method::GET, raw, true)
+            let error = super::guarded_request(reqwest::Method::GET, raw, true, &everything)
                 .await
                 .unwrap_err();
-            assert!(error.contains("metadata"), "{raw}: {error}");
+            assert_eq!(error, super::DESTINATION_REFUSED, "{raw}");
         }
         for v6 in ["fd00:ec2::254", "::ffff:169.254.169.254", "fe80::1"] {
             assert!(super::metadata_address(v6.parse().unwrap()), "{v6}");
         }
         assert!(
-            super::guarded_request(reqwest::Method::GET, "http://10.0.0.1/", true)
-                .await
-                .is_ok()
+            super::guarded_request(
+                reqwest::Method::GET,
+                "http://10.0.0.1/",
+                true,
+                &Default::default()
+            )
+            .await
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn private_flag_is_ignored_in_production() {
+        let alias =
+            |name: &str| (name == "RUSH_ALLOW_INSECURE_LOCAL_NOTIFICATIONS").then(|| "true".into());
+        assert!(super::private_notification_flag(alias, false));
+        assert!(!super::private_notification_flag(alias, true));
+        assert!(!super::private_notification_flag(|_| None, false));
+    }
+
+    #[tokio::test]
+    async fn allowlist_reaches_listed_private_targets_only() {
+        let allowlist =
+            super::PrivateAllowlist::parse("Alertmanager.Monitoring.svc., 127.0.0.0/8, bad/99");
+        assert_eq!(allowlist.hosts, ["alertmanager.monitoring.svc"]);
+        let private = ["10.0.0.9:9093".parse().unwrap()];
+        assert!(allowlist.permits("alertmanager.monitoring.svc", &private));
+        assert!(!allowlist.permits("clickhouse.default.svc", &private));
+        let get = |raw: &'static str| {
+            super::guarded_request(reqwest::Method::GET, raw, false, &allowlist)
+        };
+        assert!(get("http://127.0.0.1:9093/").await.is_ok());
+        assert_eq!(
+            get("http://10.0.0.1/").await.unwrap_err(),
+            "endpoint must use HTTPS"
+        );
+        assert_eq!(
+            get("https://10.0.0.1/").await.unwrap_err(),
+            super::DESTINATION_REFUSED
+        );
+        let link_local = super::PrivateAllowlist::parse("169.254.0.0/16");
+        assert!(
+            super::guarded_request(
+                reqwest::Method::GET,
+                "http://169.254.169.254/",
+                false,
+                &link_local
+            )
+            .await
+            .is_err()
         );
     }
 

@@ -367,7 +367,7 @@ pub async fn update_channel(
             "stored channel config is invalid".to_string(),
         )
     })?;
-    let config_value = merge_channel_config(existing_config, req.config);
+    let (config_value, change) = merge_channel_config(existing_config, req.config);
     validate_channel_config(&existing.channel_type, &config_value).await?;
     let config = serde_json::to_string(&config_value)
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
@@ -401,7 +401,13 @@ pub async fn update_channel(
                 .tenant(tenant.tenant_id.clone())
                 .resource("notification_channel", id)
                 .changes(
-                    serde_json::json!({ "name": req.name, "enabled": req.enabled }).to_string(),
+                    serde_json::json!({
+                        "name": req.name,
+                        "enabled": req.enabled,
+                        "destination_changed": change.destination_changed,
+                        "credentials_changed": change.credentials_changed,
+                    })
+                    .to_string(),
                 )
                 .context(crate::audit::actor_context_from_headers(&headers)),
         )
@@ -438,6 +444,28 @@ pub async fn delete_channel(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Manual test and notify sends allowed per tenant per minute. Plenty for the
+/// UI, but a write user cannot turn a channel into a request flood.
+const MANUAL_SENDS_PER_MINUTE: u32 = 30;
+
+fn consume_manual_send(tenant_id: &str) -> Result<(), (StatusCode, String)> {
+    static WINDOWS: std::sync::LazyLock<dashmap::DashMap<String, crate::llm_gateway::QuotaWindow>> =
+        std::sync::LazyLock::new(dashmap::DashMap::new);
+    if crate::llm_gateway::consume_quota(
+        &WINDOWS,
+        tenant_id.to_string(),
+        MANUAL_SENDS_PER_MINUTE,
+        100_000,
+    ) {
+        Ok(())
+    } else {
+        Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many manual notifications for this tenant; try again in a minute".to_string(),
+        ))
+    }
+}
+
 pub async fn test_channel(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -445,6 +473,7 @@ pub async fn test_channel(
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
     let caller = require_write(&state, &headers).await?;
+    consume_manual_send(&tenant.tenant_id)?;
     let channel = state
         .config_db
         .get_channel(&id, &tenant.tenant_id)
@@ -545,6 +574,7 @@ pub async fn notify_channel(
     Json(payload): Json<serde_json::Value>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
     let caller = require_write(&state, &headers).await?;
+    consume_manual_send(&tenant.tenant_id)?;
     let channel = state
         .config_db
         .get_channel(&id, &tenant.tenant_id)
@@ -648,13 +678,35 @@ pub async fn list_notification_log(
     Ok(Json(serde_json::json!({ "entries": entries })))
 }
 
+/// Config fields that decide where a channel delivers, and the credentials it sends.
+const DESTINATION_KEYS: [&str; 5] = ["url", "webhook_url", "recipients", "to", "channel"];
+const CREDENTIAL_KEYS: [&str; 4] = ["token", "routing_key", "api_key", "headers"];
+
+/// What an update changed, for the audit entry. It never carries the values.
+#[derive(Debug, PartialEq)]
+struct ChannelConfigChange {
+    destination_changed: bool,
+    credentials_changed: bool,
+}
+
 fn merge_channel_config(
     mut existing: serde_json::Value,
     incoming: serde_json::Value,
-) -> serde_json::Value {
+) -> (serde_json::Value, ChannelConfigChange) {
     let (Some(existing), Some(incoming)) = (existing.as_object_mut(), incoming.as_object()) else {
-        return incoming;
+        let replaced = ChannelConfigChange {
+            destination_changed: true,
+            credentials_changed: true,
+        };
+        return (incoming, replaced);
     };
+    let snapshot = |object: &serde_json::Map<String, serde_json::Value>, keys: &[&str]| {
+        keys.iter()
+            .map(|key| object.get(*key).cloned())
+            .collect::<Vec<_>>()
+    };
+    let destination_before = snapshot(existing, &DESTINATION_KEYS);
+    let credentials_before = snapshot(existing, &CREDENTIAL_KEYS);
     let blank =
         |value: &serde_json::Value| value.is_null() || value.as_str().is_some_and(str::is_empty);
     let destination_changed = ["url", "webhook_url"].into_iter().any(|key| {
@@ -676,19 +728,42 @@ fn merge_channel_config(
     }
     // Stored credentials are only kept for the destination they were entered for.
     if destination_changed {
-        for key in ["token", "routing_key", "api_key", "headers"] {
+        for key in CREDENTIAL_KEYS {
             if incoming.get(key).is_none_or(blank) {
                 existing.remove(key);
             }
         }
     }
-    existing.clone().into()
+    let change = ChannelConfigChange {
+        destination_changed: snapshot(existing, &DESTINATION_KEYS) != destination_before,
+        credentials_changed: snapshot(existing, &CREDENTIAL_KEYS) != credentials_before,
+    };
+    (existing.clone().into(), change)
+}
+
+/// True when any string in the config, at any depth, starts with the stored
+/// ciphertext prefix. Such a value would be stored as is and then fail to decrypt.
+fn has_ciphertext_marker(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::String(text) => {
+            text.starts_with(crate::clickhouse_config::ENCRYPTED_SECRET_PREFIX)
+        }
+        serde_json::Value::Array(items) => items.iter().any(has_ciphertext_marker),
+        serde_json::Value::Object(fields) => fields.values().any(has_ciphertext_marker),
+        _ => false,
+    }
 }
 
 async fn validate_channel_config(
     channel_type: &str,
     config: &serde_json::Value,
 ) -> Result<(), (StatusCode, String)> {
+    if has_ciphertext_marker(config) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "channel config values must not start with 'enc:v1:'".to_string(),
+        ));
+    }
     match channel_type {
         "slack" => {
             let has_url = config.get("webhook_url").and_then(|v| v.as_str()).is_some()
@@ -866,7 +941,7 @@ mod channel_config_tests {
             let existing = json!({key: secret, "channel": "old-channel"});
             for incoming in [json!({}), json!({key: ""}), json!({key: null})] {
                 assert_eq!(
-                    merge_channel_config(existing.clone(), incoming),
+                    merge_channel_config(existing.clone(), incoming).0,
                     existing,
                     "{key}"
                 );
@@ -874,7 +949,8 @@ mod channel_config_tests {
             let updated = merge_channel_config(
                 existing,
                 json!({key: "replacement", "channel": "new-channel"}),
-            );
+            )
+            .0;
             assert_eq!(updated[key], "replacement");
             assert_eq!(updated["channel"], "new-channel");
         }
@@ -890,7 +966,8 @@ mod channel_config_tests {
         let moved = merge_channel_config(
             stored.clone(),
             json!({"url": "https://other.example.test/collect", "headers": null}),
-        );
+        )
+        .0;
         assert_eq!(moved["url"], "https://other.example.test/collect");
         assert!(moved.get("headers").is_none(), "{moved}");
         assert!(moved.get("token").is_none(), "{moved}");
@@ -898,24 +975,72 @@ mod channel_config_tests {
         let re_entered = merge_channel_config(
             stored.clone(),
             json!({"url": "https://other.example.test/collect", "token": "new-token"}),
-        );
+        )
+        .0;
         assert_eq!(re_entered["token"], "new-token");
         assert!(re_entered.get("headers").is_none());
 
         let same_url = merge_channel_config(
             stored.clone(),
             json!({"url": "https://hooks.example.test/alerts", "headers": ""}),
-        );
+        )
+        .0;
         assert_eq!(same_url, stored);
+    }
+
+    #[test]
+    fn update_reports_redirection_and_credential_changes_without_values() {
+        let stored = json!({"url": "https://hooks.example.test/a", "token": "fake-token"});
+        let change = |incoming| merge_channel_config(stored.clone(), incoming).1;
+        let flags = |destination_changed, credentials_changed| ChannelConfigChange {
+            destination_changed,
+            credentials_changed,
+        };
+        assert_eq!(change(json!({"url": "", "token": ""})), flags(false, false));
+        assert_eq!(change(json!({"token": "rotated"})), flags(false, true));
+        assert_eq!(
+            change(json!({"url": "https://other.example.test/b"})),
+            flags(true, true)
+        );
+        assert_eq!(change(json!({"channel": "C2"})), flags(true, false));
+    }
+
+    #[tokio::test]
+    async fn values_that_look_encrypted_are_rejected_at_any_depth() {
+        for config in [
+            json!({"routing_key": "enc:v1:abc.def.ghi"}),
+            json!({"routing_key": "fake-key", "custom_details": {"note": ["enc:v1:x"]}}),
+        ] {
+            let error = validate_channel_config("pagerduty", &config)
+                .await
+                .unwrap_err();
+            assert_eq!(error.0, StatusCode::BAD_REQUEST);
+        }
+        let mentions_it = json!({"routing_key": "fake-key", "summary": "see enc:v1: docs"});
+        assert!(
+            validate_channel_config("pagerduty", &mentions_it)
+                .await
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn manual_sends_are_limited_per_tenant() {
+        for _ in 0..MANUAL_SENDS_PER_MINUTE {
+            assert!(consume_manual_send("manual-send-limit-tenant-a").is_ok());
+        }
+        let error = consume_manual_send("manual-send-limit-tenant-a").unwrap_err();
+        assert_eq!(error.0, StatusCode::TOO_MANY_REQUESTS);
+        assert!(consume_manual_send("manual-send-limit-tenant-b").is_ok());
     }
 
     #[tokio::test]
     async fn pagerduty_validation_and_secret_preservation() {
         let saved = json!({"routing_key": "saved-key", "region": "eu", "severity": "error"});
-        let merged = merge_channel_config(saved.clone(), json!({"routing_key": ""}));
+        let merged = merge_channel_config(saved.clone(), json!({"routing_key": ""})).0;
         assert_eq!(merged, saved);
         assert!(validate_channel_config("pagerduty", &merged).await.is_ok());
-        let rotated = merge_channel_config(saved, json!({"routing_key": "new-key"}));
+        let rotated = merge_channel_config(saved, json!({"routing_key": "new-key"})).0;
         assert_eq!(rotated["routing_key"], "new-key");
         assert!(
             validate_channel_config("pagerduty", &json!({"routing_key": " "}))
@@ -929,7 +1054,7 @@ mod channel_config_tests {
         let saved =
             json!({"url": crate::alert_engine::rootly::WEBHOOK_URL, "token": "saved-secret"});
         assert!(validate_channel_config("rootly", &saved).await.is_ok());
-        let merged = merge_channel_config(saved.clone(), json!({"url": "", "token": ""}));
+        let merged = merge_channel_config(saved.clone(), json!({"url": "", "token": ""})).0;
         assert_eq!(merged, saved);
         assert!(validate_channel_config("rootly", &merged).await.is_ok());
         assert!(
@@ -940,7 +1065,7 @@ mod channel_config_tests {
             .await
             .is_err()
         );
-        let rotated = merge_channel_config(saved, json!({"token": "rotated-secret"}));
+        let rotated = merge_channel_config(saved, json!({"token": "rotated-secret"})).0;
         assert_eq!(rotated["token"], "rotated-secret");
     }
 

@@ -2991,6 +2991,24 @@ async fn main() -> anyhow::Result<()> {
             )
             .await;
     }
+    for (tenant_id, channel_id) in config_db.legacy_plaintext_channel_ids().await? {
+        if !config_db
+            .encrypt_legacy_channel_secrets(&channel_id, &tenant_id)
+            .await?
+        {
+            continue;
+        }
+        audit
+            .log(
+                rush_api::audit::AuditEvent::new("notification_channel.secret_encrypt", "system")
+                    .tenant(tenant_id)
+                    .resource("notification_channel", channel_id)
+                    .outcome("success")
+                    .changes(serde_json::json!({ "encrypted": true }).to_string())
+                    .description("legacy notification channel secrets encrypted during startup"),
+            )
+            .await;
+    }
     let default_tenant_created = config_db.ensure_default_tenant().await?;
     if default_tenant_created {
         let auth_required = rush_api::api_key_auth::default_tenant_auth_required(

@@ -111,7 +111,7 @@ struct Limits {
 }
 
 #[derive(Clone, Copy)]
-struct QuotaWindow {
+pub(crate) struct QuotaWindow {
     count: u32,
     started: Instant,
 }
@@ -969,7 +969,7 @@ fn validate_model(model: &str) -> Result<(), (StatusCode, String)> {
     Ok(())
 }
 
-fn consume_quota(
+pub(crate) fn consume_quota(
     windows: &DashMap<String, QuotaWindow>,
     key: String,
     limit: u32,
