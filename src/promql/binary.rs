@@ -507,4 +507,28 @@ mod tests {
         let churn = vec![series("a", &[(0.0, 1.0)]), series("b", &[(60.0, 2.0)])];
         assert_eq!(apply("x + on() y", churn.clone(), churn), Ok(2));
     }
+
+    #[tokio::test]
+    async fn matching_errors_have_public_codes() {
+        let two = || vec![series("a", &[(0.0, 1.0)]), series("b", &[(0.0, 2.0)])];
+        let code = |error: String| super::super::public_error(&error).map(|(code, _)| code);
+        assert_eq!(
+            code(apply("x + on() y", two(), two()).unwrap_err()),
+            Some("promql_many_to_many_matching")
+        );
+        // Unique on the right at each step, but both left series take the same match.
+        let right = vec![series("a", &[(0.0, 1.0)])];
+        assert_eq!(
+            code(apply("x + on() y", two(), right).unwrap_err()),
+            Some("promql_ambiguous_matching")
+        );
+        let mut budget = crate::query_governor::QueryGovernorConfig::default().interactive;
+        budget.max_result_rows = 1;
+        let error = crate::query_governor::with_budget(budget, async {
+            apply("x + on(instance) y", two(), two())
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(code(error), Some("promql_too_many_series"));
+    }
 }

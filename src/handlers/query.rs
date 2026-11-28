@@ -62,12 +62,14 @@ const MAX_TIMESERIES_GROUPS: u64 = 24;
 
 /// Time-bucketed RED metrics per group, for the `MAX_TIMESERIES_GROUPS` groups with
 /// the most spans in the window. Without the cap a high-cardinality field (a path,
-/// a user id) returns buckets x distinct values rows.
+/// a user id) returns buckets x distinct values rows. One more group is read so
+/// [`drop_extra_group`] can tell whether any were left out.
 fn grouped_timeseries_sql(interval_fn: &str, col: &str, clauses: &QueryClauses) -> String {
     let top_groups = format!(
         "toString({col}) IN (SELECT toString({col}) AS top_group FROM spans {} \
-         GROUP BY top_group ORDER BY count() DESC, top_group LIMIT {MAX_TIMESERIES_GROUPS})",
+         GROUP BY top_group ORDER BY count() DESC, top_group LIMIT {})",
         clauses.to_sql(),
+        MAX_TIMESERIES_GROUPS + 1,
     );
     format!(
         "SELECT \
@@ -84,6 +86,24 @@ fn grouped_timeseries_sql(interval_fn: &str, col: &str, clauses: &QueryClauses) 
          ORDER BY bucket ASC, count DESC",
         clauses.with_where_extra(&top_groups).to_sql(),
     )
+}
+
+/// Remove the group ranked after the first `MAX_TIMESERIES_GROUPS`, ranking like
+/// the SQL (most spans, then key), and report whether there was one.
+fn drop_extra_group(buckets: &mut Vec<GroupedTimeseriesBucket>) -> bool {
+    let mut totals = std::collections::HashMap::<&str, u64>::new();
+    for bucket in buckets.iter() {
+        *totals.entry(&bucket.group_key).or_default() += bucket.count;
+    }
+    if totals.len() as u64 <= MAX_TIMESERIES_GROUPS {
+        return false;
+    }
+    let last = totals
+        .into_iter()
+        .min_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(a.0)))
+        .map(|(key, _)| key.to_owned());
+    buckets.retain(|bucket| Some(&bucket.group_key) != last.as_ref());
+    true
 }
 
 fn latency_heatmap_sql(interval_fn: &str, clauses_sql: &str) -> String {
@@ -778,7 +798,7 @@ pub async fn timeseries_query(
     if let Some(ref group_field) = req.group_by {
         let sql = grouped_timeseries_sql(interval_fn, &resolve_field(group_field), &clauses);
 
-        let buckets = crate::tenant_query(&state.ch, &sql, tenant_id)
+        let mut buckets = crate::tenant_query(&state.ch, &sql, tenant_id)
             .fetch_all::<GroupedTimeseriesBucket>()
             .await
             .map_err(|e| {
@@ -792,6 +812,7 @@ pub async fn timeseries_query(
                 );
                 (StatusCode::INTERNAL_SERVER_ERROR, "query failed".into())
             })?;
+        let truncated = drop_extra_group(&mut buckets);
 
         // Only track usage if results returned
         if !buckets.is_empty() {
@@ -819,7 +840,7 @@ pub async fn timeseries_query(
         );
 
         Ok(Json(
-            serde_json::json!({ "buckets": buckets, "grouped": true }),
+            serde_json::json!({ "buckets": buckets, "grouped": true, "truncated": truncated }),
         ))
     } else {
         // Keep heatmaps bounded independently from the percentile series. A maximum
@@ -982,9 +1003,43 @@ mod pagination_tests {
             "{sql}"
         );
         assert!(
-            sql.contains("ORDER BY count() DESC, top_group LIMIT 24)"),
+            sql.contains("ORDER BY count() DESC, top_group LIMIT 25)"),
             "{sql}"
         );
+    }
+
+    #[test]
+    fn grouped_timeseries_drops_the_extra_group_and_reports_it() {
+        let bucket = |bucket: &str, group_key: String, count: u64| GroupedTimeseriesBucket {
+            bucket: bucket.into(),
+            group_key,
+            count,
+            error_count: 0,
+            avg_duration_ms: 0.0,
+            p50_ms: 0.0,
+            p95_ms: 0.0,
+            p99_ms: 0.0,
+        };
+        // 23 groups with 10 spans, then groups with 5 over two buckets.
+        let groups = |extra: &[&str]| {
+            let mut buckets: Vec<_> = (0..23)
+                .map(|i| bucket("t0", format!("g{i:02}"), 10))
+                .collect();
+            for key in extra {
+                buckets.push(bucket("t0", key.to_string(), 3));
+                buckets.push(bucket("t1", key.to_string(), 2));
+            }
+            buckets
+        };
+        // "y" and "z" tie on spans; the SQL ranks "z" last on its key.
+        let mut over = groups(&["z", "y"]);
+        assert!(drop_extra_group(&mut over));
+        assert_eq!(over.len(), 25);
+        assert!(over.iter().all(|b| b.group_key != "z"));
+
+        let mut exact = groups(&["y"]);
+        assert!(!drop_extra_group(&mut exact));
+        assert_eq!(exact.len(), 25);
     }
 
     #[test]

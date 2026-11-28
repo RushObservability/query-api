@@ -259,24 +259,41 @@ pub async fn list_channels(
     Ok(Json(serde_json::json!({ "channels": responses })))
 }
 
+/// Channel secrets are refused without `RUSH_CONFIG_ENCRYPTION_KEY`. Tell the
+/// administrator what to configure instead of returning a 500.
+fn channel_write_error(error: anyhow::Error) -> axum::response::Response {
+    if error.is::<crate::clickhouse_config::ConfigEncryptionKeyMissing>() {
+        crate::api_error::ApiError::public(
+            StatusCode::CONFLICT,
+            "config_encryption_key_missing",
+            "channel secrets need RUSH_CONFIG_ENCRYPTION_KEY to be configured",
+        )
+        .into_response()
+    } else {
+        crate::api_error::internal_legacy("alerts", error).into_response()
+    }
+}
+
 pub async fn create_channel(
     State(state): State<AppState>,
     headers: HeaderMap,
     Extension(tenant): Extension<TenantContext>,
     Json(req): Json<CreateChannelRequest>,
-) -> Result<impl IntoResponse, (StatusCode, String)> {
+) -> axum::response::Result<impl IntoResponse> {
     let caller = require_write(&state, &headers).await?;
     if req.name.trim().is_empty() {
         return Err((
             StatusCode::BAD_REQUEST,
             "name must not be empty".to_string(),
-        ));
+        )
+            .into());
     }
     if req.name.len() > 255 {
         return Err((
             StatusCode::BAD_REQUEST,
             "name must not exceed 255 characters".to_string(),
-        ));
+        )
+            .into());
     }
     let valid_types = [
         "webhook",
@@ -292,7 +309,8 @@ pub async fn create_channel(
         return Err((
             StatusCode::BAD_REQUEST,
             format!("invalid channel_type: {}", req.channel_type),
-        ));
+        )
+            .into());
     }
 
     // Validate type-specific config
@@ -312,7 +330,7 @@ pub async fn create_channel(
             &config,
         )
         .await
-        .map_err(|e| crate::api_error::internal_legacy("alerts", e))?;
+        .map_err(channel_write_error)?;
 
     let channel = state
         .config_db
@@ -353,7 +371,7 @@ pub async fn update_channel(
     Extension(tenant): Extension<TenantContext>,
     Path(id): Path<String>,
     Json(req): Json<UpdateChannelRequest>,
-) -> Result<impl IntoResponse, (StatusCode, String)> {
+) -> axum::response::Result<impl IntoResponse> {
     let caller = require_write(&state, &headers).await?;
     let existing = state
         .config_db
@@ -376,9 +394,9 @@ pub async fn update_channel(
         .config_db
         .update_channel(&id, &tenant.tenant_id, &req.name, &config, req.enabled)
         .await
-        .map_err(|e| crate::api_error::internal_legacy("alerts", e))?;
+        .map_err(channel_write_error)?;
     if !updated {
-        return Err((StatusCode::NOT_FOUND, "channel not found".to_string()));
+        return Err((StatusCode::NOT_FOUND, "channel not found".to_string()).into());
     }
 
     let channel = state
@@ -858,6 +876,27 @@ async fn validate_channel_config(
 mod channel_config_tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn a_missing_encryption_key_is_a_public_conflict_not_a_500() {
+        let response =
+            channel_write_error(crate::clickhouse_config::ConfigEncryptionKeyMissing.into());
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"]["code"], "config_encryption_key_missing");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("RUSH_CONFIG_ENCRYPTION_KEY")
+        );
+
+        let other = channel_write_error(anyhow::anyhow!("clickhouse host=db.internal"));
+        assert_eq!(other.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
 
     #[tokio::test]
     async fn all_channel_configs_validate_without_network_access() {
