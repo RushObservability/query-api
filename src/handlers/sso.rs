@@ -639,6 +639,33 @@ fn setup_link_admission_allowed(policy: SsoAdmissionPolicy, default_group_id: &s
     policy != SsoAdmissionPolicy::Group && default_group_id.trim().is_empty()
 }
 
+/// A blank secret on update keeps the stored one, but only for the protocol and
+/// issuer it was entered for; otherwise it would be posted to the new issuer.
+fn resolve_client_secret(
+    existing: Option<&crate::clickhouse_config::SsoProviderRow>,
+    protocol: &str,
+    issuer_url: &str,
+    submitted: Option<&str>,
+) -> Result<String, (StatusCode, String)> {
+    if let Some(secret) = submitted.filter(|secret| !secret.is_empty()) {
+        return Ok(secret.to_string());
+    }
+    let Some(provider) = existing else {
+        return Ok(String::new());
+    };
+    if provider.2 == protocol && provider.6 == issuer_url {
+        return Ok(provider.5.clone());
+    }
+    if protocol == "oidc" {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "re-enter the client secret when changing the SSO protocol or issuer URL".to_string(),
+        ));
+    }
+    // SAML does not use a client secret, so a provider moving to SAML drops it.
+    Ok(String::new())
+}
+
 fn fallback_groups_for_policy(
     policy: SsoAdmissionPolicy,
     default_group_id: &str,
@@ -2204,14 +2231,12 @@ pub async fn save_sso_provider(
         .as_ref()
         .is_some_and(|provider| provider.12 != jit_provisioning || provider.13 != default_group_id);
 
-    // If updating and no new secret provided, keep the existing one
-    let client_secret = match &req.client_secret {
-        Some(s) if !s.is_empty() => s.clone(),
-        _ => existing_provider
-            .as_ref()
-            .map(|provider| provider.5.clone())
-            .unwrap_or_default(),
-    };
+    let client_secret = resolve_client_secret(
+        existing_provider.as_ref(),
+        protocol,
+        req.issuer_url.as_deref().unwrap_or(""),
+        req.client_secret.as_deref(),
+    )?;
 
     if enabled && protocol == "saml" {
         if req.issuer_url.as_deref().unwrap_or("").trim().is_empty() {
@@ -4520,6 +4545,52 @@ mod tests {
         assert_eq!(setup_provider_protocol("custom-oidc"), Some("oidc"));
         assert_eq!(setup_provider_protocol("okta"), Some("saml"));
         assert_eq!(setup_provider_protocol("attacker-controlled"), None);
+    }
+
+    #[test]
+    fn changing_the_issuer_or_protocol_requires_the_client_secret_again() {
+        let s = |value: &str| value.to_string();
+        let stored: crate::clickhouse_config::SsoProviderRow = (
+            s("id"),
+            s("name"),
+            s("oidc"),
+            true,
+            s("client"),
+            s("stored-secret"),
+            s("https://idp.example.com"),
+            s(""),
+            s("groups"),
+            s("email"),
+            s(""),
+            s(""),
+            true,
+            s(""),
+            s(""),
+            s(""),
+            s(""),
+            s(""),
+            s(""),
+        );
+        let same = "https://idp.example.com";
+        let other = "https://other.example.test";
+        assert_eq!(
+            resolve_client_secret(Some(&stored), "oidc", same, Some("")).unwrap(),
+            "stored-secret"
+        );
+        let error = resolve_client_secret(Some(&stored), "oidc", other, None).unwrap_err();
+        assert_eq!(error.0, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            resolve_client_secret(Some(&stored), "oidc", other, Some("new")).unwrap(),
+            "new"
+        );
+        assert_eq!(
+            resolve_client_secret(Some(&stored), "saml", same, None).unwrap(),
+            ""
+        );
+        assert_eq!(
+            resolve_client_secret(None, "oidc", other, None).unwrap(),
+            ""
+        );
     }
 
     #[test]
