@@ -12,14 +12,14 @@
 //! ClickHouse-backed config store in `sre_sessions`.
 
 use axum::body::Body;
-use axum::extract::State;
+use axum::extract::{Extension, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use std::{sync::OnceLock, time::Duration};
 
-use crate::AppState;
 use crate::handlers::settings::{SreAgentAccessDecision, sre_agent_access_decision};
 use crate::handlers::users::{is_api_key_principal, require_agent_principal};
+use crate::{AppState, TenantContext};
 
 const AGENT_HEADER_TIMEOUT: Duration = Duration::from_secs(30);
 const AGENT_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
@@ -175,12 +175,16 @@ async fn require_investigation_caller(
 /// `POST /api/v1/investigate` — SSE passthrough with tenant/scope injection.
 pub async fn investigate(
     State(state): State<AppState>,
+    Extension(tenant): Extension<TenantContext>,
     headers: HeaderMap,
     // A JSON object is the only shape that can carry the server-set tenant
     // and scopes below; axum rejects anything else before this runs.
     axum::Json(mut obj): axum::Json<serde_json::Map<String, serde_json::Value>>,
 ) -> Result<Response, (StatusCode, String)> {
-    let caller = require_investigation_caller(&state, &headers).await?;
+    let mut caller = require_investigation_caller(&state, &headers).await?;
+    // A session user's stored tenant is only a default; investigate in the
+    // tenant the middleware authorized for this request.
+    caller.3 = tenant.tenant_id;
     enforce_agent_access(&state, &headers, &caller, true).await?;
     let tenant = caller.3.clone();
 
@@ -297,9 +301,11 @@ async fn forward_get(url: String) -> Result<Response, (StatusCode, String)> {
 /// `GET /api/v1/investigation-templates` — built-in templates (no tenant scope).
 pub async fn list_investigation_templates(
     State(state): State<AppState>,
+    Extension(tenant): Extension<TenantContext>,
     headers: HeaderMap,
 ) -> Result<Response, (StatusCode, String)> {
-    let caller = require_agent_principal(&state, &headers).await?;
+    let mut caller = require_agent_principal(&state, &headers).await?;
+    caller.3 = tenant.tenant_id;
     enforce_agent_access(&state, &headers, &caller, false).await?;
     forward_get(format!("{}/api/v1/investigation-templates", sre_base())).await
 }

@@ -9,6 +9,15 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::handlers::users::{require_admin, require_auth};
 
+/// The reserved audit tenant is not managed through the tenant API, so every
+/// `/tenants/{id}` route answers for it as for a tenant that does not exist.
+pub(crate) fn reject_audit_tenant(id: &str) -> Result<(), (StatusCode, String)> {
+    if id.eq_ignore_ascii_case(crate::audit::AUDIT_TENANT) {
+        return Err((StatusCode::NOT_FOUND, "tenant not found".to_string()));
+    }
+    Ok(())
+}
+
 /// Per-signal on/off flags. Each field defaults to `true` (enabled) when
 /// omitted, so a tenant with no explicit config ingests every signal.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Copy)]
@@ -370,6 +379,7 @@ pub async fn toggle_tenant(
     Json(req): Json<ToggleTenantRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
     let caller = require_admin(&state, &headers).await?;
+    reject_audit_tenant(&id)?;
     let updated = state
         .config_db
         .set_tenant_enabled(&id, req.enabled)
@@ -416,6 +426,7 @@ pub async fn delete_tenant(
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
     let caller = require_admin(&state, &headers).await?;
+    reject_audit_tenant(&id)?;
     if id == "default" {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -501,6 +512,7 @@ pub async fn set_auth_required(
     Json(req): Json<SetAuthRequiredRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
     let caller = require_admin(&state, &headers).await?;
+    reject_audit_tenant(&id)?;
     let updated = state
         .config_db
         .set_tenant_auth_required(&id, req.auth_required)
@@ -548,6 +560,7 @@ pub async fn set_ingest_auth_required(
     Json(req): Json<SetIngestAuthRequiredRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
     let caller = require_admin(&state, &headers).await?;
+    reject_audit_tenant(&id)?;
     let before = state
         .config_db
         .tenant_ingest_auth_required_checked(&id)
@@ -678,6 +691,7 @@ pub async fn get_tenant_signals(
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
     require_admin(&state, &headers).await?;
+    reject_audit_tenant(&id)?;
     // Verify tenant exists.
     state
         .config_db
@@ -704,6 +718,7 @@ pub async fn set_tenant_signals(
     Json(req): Json<SetSignalsRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
     let caller = require_admin(&state, &headers).await?;
+    reject_audit_tenant(&id)?;
     // Verify tenant exists.
     state
         .config_db
@@ -764,6 +779,33 @@ pub async fn set_tenant_signals(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn tenant_routes_answer_for_the_audit_tenant_as_missing() {
+        let status = super::reject_audit_tenant("_AUDIT").unwrap_err().0;
+        assert_eq!(status, axum::http::StatusCode::NOT_FOUND);
+        assert!(super::reject_audit_tenant("default").is_ok());
+        let tenants = include_str!("tenants.rs");
+        let retention = include_str!("retention.rs");
+        for (source, handler) in [
+            (tenants, "toggle_tenant"),
+            (tenants, "delete_tenant"),
+            (tenants, "set_auth_required"),
+            (tenants, "set_ingest_auth_required"),
+            (tenants, "get_tenant_signals"),
+            (tenants, "set_tenant_signals"),
+            (retention, "get_tenant_retention"),
+            (retention, "set_tenant_retention"),
+            (retention, "delete_tenant_retention"),
+        ] {
+            let body = source
+                .split_once(&format!("pub async fn {handler}("))
+                .expect(handler)
+                .1;
+            let check = body.find("reject_audit_tenant(&id)?").expect(handler);
+            assert!(check < body.find(".config_db").unwrap(), "{handler}");
+        }
+    }
+
     // The ClickHouse side is covered by tests/tenant_delete_revokes_keys.rs
     // (ignored without a disposable ClickHouse); this pins the handler wiring.
     #[test]

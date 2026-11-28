@@ -147,7 +147,7 @@ pub async fn authorize(
         tenant,
         time::OffsetDateTime::now_utc().unix_timestamp(),
     )?;
-    let (caller, actor_type, actor_id) = if let Some(key_id) = claims.key_id {
+    let (mut caller, actor_type, actor_id) = if let Some(key_id) = claims.key_id {
         let grant = db
             .resolve_agent_key_by_id(&key_id)
             .await
@@ -155,6 +155,7 @@ pub async fn authorize(
             .ok_or_else(denied)?;
         if !grant.allows_agent()
             || claims.key_network_policy.as_deref() != Some(network_policy(&grant).as_str())
+            || grant.tenant_id != tenant
         {
             return Err(denied());
         }
@@ -165,12 +166,22 @@ pub async fn authorize(
             .delegated_session_user(claims.session_key.as_deref().ok_or_else(denied)?)
             .await
             .ok_or_else(denied)?;
+        // A session user's stored tenant is only a default; recheck the
+        // user's current grant for the tenant the investigation runs in.
+        if !matches!(
+            db.resolve_session_tenant(&caller.0, &caller.4, &caller.3, Some(tenant))
+                .await,
+            Ok(Some(_))
+        ) {
+            return Err(denied());
+        }
         let id = caller.0.clone();
         (caller, "user", id)
     };
-    if caller.0 != claims.principal || caller.3 != tenant {
+    if caller.0 != claims.principal {
         return Err(denied());
     }
+    caller.3 = tenant.to_string();
     if write && !crate::handlers::users::role_allows_write(&caller.4) {
         return Err((StatusCode::FORBIDDEN, "write role required".into()));
     }

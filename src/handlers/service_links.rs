@@ -1,13 +1,13 @@
 use axum::{
-    Json,
+    Extension, Json,
     extract::{Path, State},
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
 };
 
-use crate::AppState;
 use crate::handlers::users::{require_admin, require_auth};
 use crate::models::service_link::CreateServiceLinkRequest;
+use crate::{AppState, TenantContext};
 
 fn validate_service_link(req: &CreateServiceLinkRequest) -> Result<String, (StatusCode, String)> {
     let service = req.service_name.trim();
@@ -37,9 +37,11 @@ fn validate_service_link(req: &CreateServiceLinkRequest) -> Result<String, (Stat
 
 pub async fn list_service_links(
     State(state): State<AppState>,
+    Extension(tenant): Extension<TenantContext>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
-    let caller = require_auth(&state, &headers).await?;
+    let mut caller = require_auth(&state, &headers).await?;
+    caller.3 = tenant.tenant_id;
     let links = state
         .config_db
         .list_service_links(&caller.3)
@@ -53,10 +55,12 @@ pub async fn list_service_links(
 
 pub async fn create_service_link(
     State(state): State<AppState>,
+    Extension(tenant): Extension<TenantContext>,
     headers: HeaderMap,
     Json(req): Json<CreateServiceLinkRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
-    let caller = require_admin(&state, &headers).await?;
+    let mut caller = require_admin(&state, &headers).await?;
+    caller.3 = tenant.tenant_id;
     let repository = validate_service_link(&req)?;
     let grant = match crate::github_repository_policy::resolve_grant(&caller.3, &repository) {
         Ok(Some(grant)) => grant,
@@ -151,10 +155,12 @@ pub async fn create_service_link(
 
 pub async fn delete_service_link(
     State(state): State<AppState>,
+    Extension(tenant): Extension<TenantContext>,
     headers: HeaderMap,
     Path(service_name): Path<String>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
-    let caller = require_admin(&state, &headers).await?;
+    let mut caller = require_admin(&state, &headers).await?;
+    caller.3 = tenant.tenant_id;
     let deleted = state
         .config_db
         .delete_service_link(&caller.3, &service_name)
