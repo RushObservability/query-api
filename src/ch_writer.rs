@@ -807,31 +807,45 @@ impl ChWriter {
         self.batcher.cfg
     }
 
-    /// Apply the metric firewall to a metric batch in place (drops blocked
-    /// datapoints, strips dropped labels). No-op for non-metric batches.
-    fn apply_firewall(&self, batch: &mut SpoolBatch) {
+    /// Apply the metric firewall to a metric batch (drops blocked datapoints,
+    /// strips dropped labels). Rules match per row, often by regex, so this
+    /// runs on the blocking pool. No-op for non-metric batches.
+    async fn apply_firewall(&self, mut batch: SpoolBatch) -> SpoolBatch {
         let fw = match self.firewall.read() {
             Ok(g) => g.clone(), // cheap Arc clone; guard released immediately
-            Err(_) => return,
+            Err(_) => return batch,
         };
-        if fw.is_empty() {
-            return;
+        let metric = matches!(
+            batch,
+            SpoolBatch::Gauge(_)
+                | SpoolBatch::Sum(_)
+                | SpoolBatch::Histogram(_)
+                | SpoolBatch::ExpHistogram(_)
+                | SpoolBatch::Summary(_)
+        );
+        if fw.is_empty() || !metric {
+            return batch;
         }
-        let dropped = match batch {
-            SpoolBatch::Gauge(rows) => fw.apply(rows),
-            SpoolBatch::Sum(rows) => fw.apply(rows),
-            SpoolBatch::Histogram(rows) => fw.apply(rows),
-            SpoolBatch::ExpHistogram(rows) => fw.apply(rows),
-            SpoolBatch::Summary(rows) => fw.apply(rows),
-            _ => 0,
-        };
-        if dropped > 0 {
-            tracing::debug!(
-                dropped = dropped,
-                table = batch.table(),
-                "metric firewall blocked datapoints"
-            );
-        }
+        tokio::task::spawn_blocking(move || {
+            let dropped = match &mut batch {
+                SpoolBatch::Gauge(rows) => fw.apply(rows),
+                SpoolBatch::Sum(rows) => fw.apply(rows),
+                SpoolBatch::Histogram(rows) => fw.apply(rows),
+                SpoolBatch::ExpHistogram(rows) => fw.apply(rows),
+                SpoolBatch::Summary(rows) => fw.apply(rows),
+                _ => 0,
+            };
+            if dropped > 0 {
+                tracing::debug!(
+                    dropped = dropped,
+                    table = batch.table(),
+                    "metric firewall blocked datapoints"
+                );
+            }
+            batch
+        })
+        .await
+        .unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()))
     }
 
     /// Write a batch to ClickHouse.
@@ -844,12 +858,12 @@ impl ChWriter {
     /// flusher and shutdown share the same lane and preserve accepted rows
     /// across failures.
     /// Disabling batching makes every request use synchronous insert/spool.
-    pub async fn write(&self, mut batch: SpoolBatch) -> Result<(), WriteError> {
+    pub async fn write(&self, batch: SpoolBatch) -> Result<(), WriteError> {
         // Metric firewall runs once here over the request's rows so the firewall
         // semantics are unchanged whether or not batching coalesces afterward
         // (allow→block precedence + label stripping all happen pre-buffer). The
         // spooled/inserted data is therefore already filtered, exactly as before.
-        self.apply_firewall(&mut batch);
+        let mut batch = self.apply_firewall(batch).await;
         let max_ns = (unix_millis() + MAX_FUTURE_SKEW.as_millis() as u64) as i64 * 1_000_000;
         let dropped = batch.drop_rows_after(max_ns);
         if dropped > 0 {
@@ -2323,5 +2337,42 @@ mod batch_tests {
         assert!(test.0.metrics.render_prometheus().contains(
             "rush_ingest_rows_dropped_total{reason=\"future_timestamp\",table=\"metrics_gauge\"} 2"
         ));
+    }
+
+    #[test]
+    fn metric_firewall_runs_on_the_blocking_pool() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let test = TestWriter::new("http://127.0.0.1:9", BatchConfig::default());
+            let block_m = crate::metric_firewall::RawRule {
+                enabled: true,
+                action: "block".into(),
+                metric_pattern: "m".into(),
+                metric_regex: false,
+                match_label_key: String::new(),
+                match_label_value: String::new(),
+                match_label_value_regex: false,
+                drop_label_pattern: String::new(),
+                drop_label_regex: false,
+            };
+            *test.0.firewall.write().unwrap() =
+                Arc::new(crate::metric_firewall::MetricFirewall::compile(&[block_m]));
+            // The only blocking thread is busy until released.
+            let (release, busy) = std::sync::mpsc::channel::<()>();
+            let held = tokio::task::spawn_blocking(move || busy.recv());
+            let writer = test.0.clone();
+            let write = tokio::spawn(async move { writer.write(gauge(2)).await });
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(!write.is_finished());
+            release.send(()).unwrap();
+            held.await.unwrap().unwrap();
+            write.await.unwrap().unwrap();
+            // Every row was blocked, so nothing reached the batcher.
+            assert!(!test.0.has_pending_batches().await);
+        });
     }
 }
