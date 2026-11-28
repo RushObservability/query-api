@@ -11,7 +11,7 @@
 //! unbuffered. Investigation session history is read directly from query-api's
 //! ClickHouse-backed config store in `sre_sessions`.
 
-use axum::body::{Body, Bytes};
+use axum::body::Body;
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -176,14 +176,15 @@ async fn require_investigation_caller(
 pub async fn investigate(
     State(state): State<AppState>,
     headers: HeaderMap,
-    body: Bytes,
+    // A JSON object is the only shape that can carry the server-set tenant
+    // and scopes below; axum rejects anything else before this runs.
+    axum::Json(mut obj): axum::Json<serde_json::Map<String, serde_json::Value>>,
 ) -> Result<Response, (StatusCode, String)> {
     let caller = require_investigation_caller(&state, &headers).await?;
     enforce_agent_access(&state, &headers, &caller, true).await?;
     let tenant = caller.3.clone();
 
     // Override caller-supplied tenant/scopes with server-trusted values.
-    let mut obj = parse_investigation_body(&body)?;
     obj.insert("tenant_id".into(), serde_json::json!(tenant));
     // Code is a separate sensitive-read scope. Existing `all` access means
     // all telemetry/infrastructure tools, not repository contents.
@@ -236,29 +237,6 @@ pub async fn investigate(
         .body(body)
         .map_err(|e| crate::api_error::internal_legacy("sre_proxy", e))?
         .into_response())
-}
-
-/// Only a JSON object can carry the server-set tenant and scopes, so anything
-/// else would reach the agent without them.
-fn parse_investigation_body(
-    body: &[u8],
-) -> Result<serde_json::Map<String, serde_json::Value>, (StatusCode, String)> {
-    // The route layer enforces this too; checking here keeps the parse bounded
-    // wherever it is called from.
-    if body.len() > MAX_INVESTIGATE_BODY_BYTES {
-        return Err((
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "investigation body is too large".into(),
-        ));
-    }
-    match serde_json::from_slice(body) {
-        Ok(serde_json::Value::Object(obj)) => Ok(obj),
-        Ok(_) => Err((
-            StatusCode::BAD_REQUEST,
-            "investigation body must be a JSON object".into(),
-        )),
-        Err(e) => Err((StatusCode::BAD_REQUEST, format!("invalid JSON body: {e}"))),
-    }
 }
 
 async fn send_with_header_deadline(
@@ -328,19 +306,33 @@ pub async fn list_investigation_templates(
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn investigation_body_must_be_a_json_object() {
-        assert!(super::parse_investigation_body(br#"{"question":"why"}"#).is_ok());
-        for body in [&b"[]"[..], b"\"text\"", b"null", b"not json"] {
-            assert_eq!(
-                super::parse_investigation_body(body).unwrap_err().0,
-                axum::http::StatusCode::BAD_REQUEST
-            );
+    #[tokio::test]
+    async fn investigation_body_must_be_a_json_object() {
+        use axum::extract::FromRequest;
+        async fn status(content_type: &str, body: &'static str) -> StatusCode {
+            let request = axum::http::Request::post("/")
+                .header(axum::http::header::CONTENT_TYPE, content_type)
+                .body(Body::from(body))
+                .unwrap();
+            match axum::Json::<serde_json::Map<String, serde_json::Value>>::from_request(
+                request,
+                &(),
+            )
+            .await
+            {
+                Ok(_) => StatusCode::OK,
+                Err(rejection) => rejection.into_response().status(),
+            }
         }
-        let oversized = vec![b' '; super::MAX_INVESTIGATE_BODY_BYTES + 1];
+        let json = "application/json";
+        assert_eq!(status(json, r#"{"question":"why"}"#).await, StatusCode::OK);
+        for body in ["[]", "\"text\"", "null"] {
+            assert_eq!(status(json, body).await, StatusCode::UNPROCESSABLE_ENTITY);
+        }
+        assert_eq!(status(json, "not json").await, StatusCode::BAD_REQUEST);
         assert_eq!(
-            super::parse_investigation_body(&oversized).unwrap_err().0,
-            axum::http::StatusCode::PAYLOAD_TOO_LARGE
+            status("text/plain", "{}").await,
+            StatusCode::UNSUPPORTED_MEDIA_TYPE
         );
     }
 
@@ -355,8 +347,8 @@ mod tests {
                 "/",
                 axum::routing::get(|| async {
                     Body::from_stream(futures_util::stream::iter([
-                        Ok::<_, std::convert::Infallible>(Bytes::from_static(b"test ")),
-                        Ok(Bytes::from_static(b"response")),
+                        Ok::<_, std::convert::Infallible>(axum::body::Bytes::from_static(b"test ")),
+                        Ok(axum::body::Bytes::from_static(b"response")),
                     ]))
                 }),
             );
