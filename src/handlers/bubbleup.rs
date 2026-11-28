@@ -286,17 +286,26 @@ fn build_scan_clause(
             .filters
             .iter()
             .any(|f| matches!(f.op, FilterOp::Like | FilterOp::NotLike));
+    let mut time_range = format!(
+        "{ts_col} >= parseDateTime64BestEffort('{earliest}') \
+         AND {ts_col} <= parseDateTime64BestEffort('{latest}')"
+    );
+    if req.signal == "logs" {
+        // As in `build_log_where`: `Timestamp` alone prunes neither the
+        // `TimestampDate` partitions nor the `TimestampTime` primary key.
+        time_range = format!(
+            "TimestampDate >= toDate(parseDateTime64BestEffort('{earliest}')) \
+             AND TimestampDate <= toDate(parseDateTime64BestEffort('{latest}')) \
+             AND TimestampTime >= toDateTime(parseDateTime64BestEffort('{earliest}')) \
+             AND TimestampTime <= toDateTime(parseDateTime64BestEffort('{latest}')) \
+             AND {time_range}"
+        );
+    }
     if uses_index_predicate {
-        format!(
-            "WHERE tenant_id = '{escaped_tenant}' \
-               AND {ts_col} >= parseDateTime64BestEffort('{earliest}') \
-               AND {ts_col} <= parseDateTime64BestEffort('{latest}') {additional_filters}"
-        )
+        format!("WHERE tenant_id = '{escaped_tenant}' AND {time_range} {additional_filters}")
     } else {
         format!(
-            "PREWHERE tenant_id = '{escaped_tenant}' \
-               AND {ts_col} >= parseDateTime64BestEffort('{earliest}') \
-               AND {ts_col} <= parseDateTime64BestEffort('{latest}') \
+            "PREWHERE tenant_id = '{escaped_tenant}' AND {time_range} \
              WHERE TRUE {additional_filters}"
         )
     }
@@ -650,6 +659,24 @@ mod tests {
         let log_sql = crate::query_builder::build_log_search_sql("timeout").unwrap();
         assert!(scan.contains(&format!("AND ({log_sql})")), "{scan}");
         assert!(!scan.contains("PREWHERE"), "{scan}");
+    }
+
+    #[test]
+    fn log_scan_prunes_partitions_and_the_primary_key() {
+        let scan = build_scan_clause(&request("logs"), "default", "Timestamp", "a", "b");
+        assert!(
+            scan.starts_with(
+                "PREWHERE tenant_id = 'default' AND TimestampDate >= toDate(parseDateTime64BestEffort('a')) \
+                 AND TimestampDate <= toDate(parseDateTime64BestEffort('b')) \
+                 AND TimestampTime >= toDateTime(parseDateTime64BestEffort('a')) \
+                 AND TimestampTime <= toDateTime(parseDateTime64BestEffort('b')) \
+                 AND Timestamp >= parseDateTime64BestEffort('a')"
+            ),
+            "{scan}"
+        );
+        // Spans have no such columns.
+        let scan = build_scan_clause(&request("spans"), "default", "timestamp", "a", "b");
+        assert!(!scan.contains("TimestampDate"), "{scan}");
     }
 
     #[test]

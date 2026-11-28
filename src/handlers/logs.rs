@@ -1292,6 +1292,23 @@ pub struct LogHistogramRequest {
 /// (1s, 5s, 15s, … 6h, 1d) rather than arbitrary widths.
 const NICE_BUCKET_SECS: [u64; 11] = [1, 5, 15, 30, 60, 300, 900, 1800, 3600, 21600, 86400];
 
+/// Bucket size for a histogram over `from`..`to`: ~120 buckets, snapped up to the
+/// smallest "nice" interval. Bounds parse like the admission check (Unix seconds or
+/// RFC3339); anything else is an error rather than a 1s bucket over an unknown range.
+fn histogram_bucket_secs(from: &str, to: &str) -> Result<u64, String> {
+    let parse = crate::query_builder::parse_datetime_secs;
+    let (Some(from), Some(to)) = (parse(from), parse(to)) else {
+        return Err("time range must contain valid RFC3339 timestamps or Unix seconds".to_string());
+    };
+    let span_secs = (to - from).max(1) as u64;
+    let computed = (span_secs / 120).max(1);
+    Ok(NICE_BUCKET_SECS
+        .iter()
+        .copied()
+        .find(|&n| n >= computed)
+        .unwrap_or(computed))
+}
+
 /// Time-bucketed histogram of matching log lines across the selected range.
 /// Buckets adapt to the span (~120 buckets, snapped to a "nice" interval) so
 /// the UI can render a compact sparkline and let users zoom into a spike.
@@ -1320,22 +1337,8 @@ pub async fn log_histogram(
         tenant_id,
     )?;
 
-    // Parse from/to (RFC3339, tolerating a missing 'Z' like query_logs does) to
-    // size the bucket. Fall back to a 1s bucket if the range can't be parsed.
-    let parse_ts = |s: &str| parse_rfc3339(s).or_else(|_| parse_rfc3339(&format!("{s}Z")));
-    let from_dt = parse_ts(&req.time_range.from);
-    let to_dt = parse_ts(&req.time_range.to);
-    let span_secs = match (&from_dt, &to_dt) {
-        (Ok(f), Ok(t)) => (t.unix_timestamp() - f.unix_timestamp()).max(1) as u64,
-        _ => 1,
-    };
-    // Aim for ~120 buckets, then snap up to the smallest "nice" interval.
-    let computed = (span_secs / 120).max(1);
-    let bucket_secs = NICE_BUCKET_SECS
-        .iter()
-        .copied()
-        .find(|&n| n >= computed)
-        .unwrap_or(computed);
+    let bucket_secs = histogram_bucket_secs(&req.time_range.from, &req.time_range.to)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
 
     let sql = format!(
         "SELECT toUnixTimestamp(toStartOfInterval(Timestamp, INTERVAL {bucket_secs} SECOND)) AS bucket, \
@@ -1454,6 +1457,20 @@ mod tests {
         assert_eq!(current, legacy);
         assert!(current.contains("mat_environment"));
         assert!(current.contains("deployment.environment.name"));
+    }
+
+    #[test]
+    fn histogram_sizes_unix_second_ranges_and_rejects_unparsable_ones() {
+        // 7 days / 120 = 5,040 s → the 6h nice bucket, not a 1s fallback.
+        assert_eq!(
+            histogram_bucket_secs("1780000000", "1780604800"),
+            Ok(21_600)
+        );
+        assert_eq!(
+            histogram_bucket_secs("2026-01-01T00:00:00Z", "2026-01-01T02:00:00Z"),
+            Ok(60)
+        );
+        assert!(histogram_bucket_secs("yesterday", "today").is_err());
     }
 
     fn filter(field: &str, op: FilterOp, value: serde_json::Value) -> Filter {

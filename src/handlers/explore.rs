@@ -824,6 +824,8 @@ struct SpanOutcome {
     is_error: String,
     /// The row's `trace_error` column.
     trace_error: String,
+    /// Appended to `FROM spans` in the summary query; provides `status`/`is_error`.
+    summary_join: String,
 }
 
 impl SpanOutcome {
@@ -834,25 +836,29 @@ impl SpanOutcome {
                     .to_string(),
             is_error: crate::query_builder::ERROR_SPAN.to_string(),
             trace_error: "false".to_string(),
+            summary_join: String::new(),
         }
     }
 
     /// A trace is bucketed by its worst HTTP status anywhere in the trace, and is an
     /// error when any of its spans is. A 4xx bucket therefore holds traces with a
-    /// client error and no server error.
+    /// client error and no server error. The summary reads all three flags from one
+    /// per-trace subquery (one extra pass over the window, not one per flag); ANY
+    /// keeps the small per-trace side as the hash table.
     fn trace_wide(tenant_id: &str, from: &str, to: &str) -> Self {
-        let contains = |condition: &str| {
-            crate::query_builder::trace_contains_sql(tenant_id, from, to, condition)
-        };
-        let is_error = contains(crate::query_builder::ERROR_SPAN);
         Self {
-            status: format!(
-                "toString(multiIf({}, 500, {}, 400, 200))",
-                contains("http_status_code >= 500"),
-                contains("http_status_code >= 400"),
+            status: "toString(multiIf(trace_has_5xx, 500, trace_has_4xx, 400, 200))".to_string(),
+            is_error: "trace_has_error".to_string(),
+            trace_error: crate::query_builder::trace_contains_sql(
+                tenant_id,
+                from,
+                to,
+                crate::query_builder::ERROR_SPAN,
             ),
-            trace_error: is_error.clone(),
-            is_error,
+            summary_join: format!(
+                " LEFT ANY JOIN ({}) AS trace_outcomes USING (trace_id)",
+                crate::query_builder::trace_outcomes_sql(tenant_id, from, to)
+            ),
         }
     }
 }
@@ -864,7 +870,7 @@ fn span_summary_sql(
     outcome: &SpanOutcome,
 ) -> String {
     summary_sql(
-        "spans",
+        &format!("spans{}", outcome.summary_join),
         predicate,
         interval_secs,
         "timestamp",
@@ -1031,18 +1037,36 @@ mod tests {
             traces_only_request(server_errors),
         ] {
             let plan = build_plan(&req, "tenant-a").expect("traces-only plan");
+            // One per-trace pass gives the status and error flags, instead of a
+            // `trace_id IN (...)` scan of the window for each of 5xx, 4xx and error.
             assert!(
-                plan.summary_sql.contains(
-                    "toString(multiIf(trace_id IN (SELECT trace_id FROM spans WHERE tenant_id = 'tenant-a'"
-                ),
+                plan.summary_sql.contains(&format!(
+                    "FROM spans LEFT ANY JOIN ({}) AS trace_outcomes USING (trace_id)",
+                    crate::query_builder::trace_outcomes_sql(
+                        "tenant-a",
+                        &req.time_range.from,
+                        &req.time_range.to
+                    )
+                )),
+                "{}",
+                plan.summary_sql
+            );
+            assert_eq!(plan.summary_sql.matches("GROUP BY trace_id").count(), 1);
+            assert!(
+                !plan
+                    .summary_sql
+                    .contains("IN (SELECT trace_id FROM spans WHERE tenant_id"),
                 "{}",
                 plan.summary_sql
             );
             assert!(
-                plan.summary_sql.contains(&format!(
-                    "AND {})) AS is_error",
-                    crate::query_builder::ERROR_SPAN
-                )),
+                plan.summary_sql
+                    .contains("toString(multiIf(trace_has_5xx, 500, trace_has_4xx, 400, 200))"),
+                "{}",
+                plan.summary_sql
+            );
+            assert!(
+                plan.summary_sql.contains("(trace_has_error) AS is_error"),
                 "{}",
                 plan.summary_sql
             );
@@ -1056,7 +1080,8 @@ mod tests {
             );
             assert!(!plan.rows_sql.contains('?') && !plan.summary_sql.contains('?'));
             assert_clickhouse_sql_parses(&plan.rows_sql);
-            assert_clickhouse_sql_parses(&plan.summary_sql);
+            // sqlparser does not know ClickHouse's ANY join strictness.
+            assert_clickhouse_sql_parses(&plan.summary_sql.replace("LEFT ANY JOIN", "LEFT JOIN"));
         }
     }
 

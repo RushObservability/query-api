@@ -1,5 +1,4 @@
 use crate::models::query::{Filter, FilterOp};
-use crate::timestamps::parse_rfc3339;
 
 /// SQL condition for a span that failed. OpenTelemetry and Datadog ingest store
 /// the status as `STATUS_CODE_ERROR`; `ERROR` covers rows written by older
@@ -324,16 +323,37 @@ pub fn is_traces_only(filters: &[Filter]) -> bool {
     })
 }
 
-/// `trace_id IN (...)` over the traces that have a span matching `condition` in
-/// the tenant's `from`..`to` window. Used to describe a root span's whole trace.
-pub fn trace_contains_sql(tenant_id: &str, from: &str, to: &str, condition: &str) -> String {
+/// `FROM spans WHERE ...` over the tenant's `from`..`to` window, for subqueries
+/// that describe a root span's whole trace.
+fn trace_window_sql(tenant_id: &str, from: &str, to: &str) -> String {
     let tenant = escape_string_literal(tenant_id);
     let from = sanitize_datetime(from);
     let to = sanitize_datetime(to);
     format!(
-        "trace_id IN (SELECT trace_id FROM spans WHERE tenant_id = '{tenant}' \
+        "FROM spans WHERE tenant_id = '{tenant}' \
          AND timestamp >= parseDateTimeBestEffort('{from}') \
-         AND timestamp <= parseDateTimeBestEffort('{to}') AND {condition})"
+         AND timestamp <= parseDateTimeBestEffort('{to}')"
+    )
+}
+
+/// `trace_id IN (...)` over the traces that have a span matching `condition` in
+/// the tenant's `from`..`to` window. Used to describe a root span's whole trace.
+pub fn trace_contains_sql(tenant_id: &str, from: &str, to: &str, condition: &str) -> String {
+    format!(
+        "trace_id IN (SELECT trace_id {} AND {condition})",
+        trace_window_sql(tenant_id, from, to)
+    )
+}
+
+/// One row per trace in the tenant's `from`..`to` window that has a 4xx, 5xx or
+/// error span, with a 0/1 flag for each, in one pass over the window. Traces with
+/// no row have none of them.
+pub fn trace_outcomes_sql(tenant_id: &str, from: &str, to: &str) -> String {
+    format!(
+        "SELECT trace_id, max(http_status_code >= 500) AS trace_has_5xx, \
+         max(http_status_code >= 400) AS trace_has_4xx, max({ERROR_SPAN}) AS trace_has_error \
+         {} AND (http_status_code >= 400 OR {ERROR_SPAN}) GROUP BY trace_id",
+        trace_window_sql(tenant_id, from, to)
     )
 }
 
@@ -1129,14 +1149,10 @@ const BUCKET_INTERVALS: &[(&str, u64)] = &[
     ("1d", 86400),
 ];
 
-/// Best-effort parse of the datetime formats accepted by the API (RFC3339, with or
-/// without an explicit offset, or a plain `YYYY-MM-DD HH:MM:SS`).
-fn parse_datetime_secs(s: &str) -> Option<i64> {
-    let s = s.trim();
-    parse_rfc3339(s)
-        .or_else(|_| parse_rfc3339(&format!("{s}Z")))
-        .ok()
-        .map(time::OffsetDateTime::unix_timestamp)
+/// Parse a time range bound the way the admission check does (Unix seconds or
+/// RFC3339), so every bound ClickHouse would accept here is also sized here.
+pub(crate) fn parse_datetime_secs(s: &str) -> Option<i64> {
+    crate::query_governor::parse_time(s.trim()).map(time::OffsetDateTime::unix_timestamp)
 }
 
 /// Clamp a client-supplied bucket interval so the expected bucket count
@@ -1146,9 +1162,8 @@ fn parse_datetime_secs(s: &str) -> Option<i64> {
 /// - Unknown interval tokens fall back to `1m` (mirrors the handlers' default arm).
 /// - If the bucket count would exceed `max_buckets`, the interval is snapped UP to
 ///   the smallest whitelisted interval that fits (i.e. interval >= range/max_buckets).
-/// - Returns Err only on nonsensical input: a zero or negative time range.
-/// - If the range cannot be parsed at all, the interval is returned unclamped and
-///   ClickHouse's own parseDateTimeBestEffort handles (or rejects) the range.
+/// - Returns Err on a zero or negative time range, or bounds that are neither Unix
+///   seconds nor RFC3339: ClickHouse would still accept some of those, unclamped.
 pub fn clamp_bucket_interval(
     interval: &str,
     from: &str,
@@ -1164,8 +1179,7 @@ pub fn clamp_bucket_interval(
 
     let (Some(from_secs), Some(to_secs)) = (parse_datetime_secs(from), parse_datetime_secs(to))
     else {
-        // Unparsable range: leave as-is, the SQL layer validates the range itself.
-        return Ok(effective);
+        return Err("time range must contain valid RFC3339 timestamps or Unix seconds".to_string());
     };
     let range_secs = to_secs - from_secs;
     if range_secs <= 0 {
@@ -1650,11 +1664,14 @@ mod bucket_interval_tests {
         );
     }
 
-    // Unparsable range strings are passed through (ClickHouse validates them later).
+    // Unix-second bounds are clamped like RFC3339; anything else is rejected rather
+    // than left unclamped for ClickHouse's own, more lenient parser.
     #[test]
-    fn unparsable_range_leaves_interval_unchanged() {
-        let got = clamp_bucket_interval("1s", "not-a-date", "also-not-a-date", 2000).unwrap();
-        assert_eq!(got, "1s");
+    fn unix_second_ranges_are_clamped_and_unparsable_ranges_rejected() {
+        // 7 days at 1s = 604,800 buckets → 15m (672 buckets).
+        let got = clamp_bucket_interval("1s", "1780000000", "1780604800", 2000).unwrap();
+        assert_eq!(got, "15m");
+        assert!(clamp_bucket_interval("1s", "not-a-date", "also-not-a-date", 2000).is_err());
     }
 
     // The clamp helper is shared by count_query AND timeseries_query; both handlers

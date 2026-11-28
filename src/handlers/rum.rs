@@ -831,10 +831,7 @@ pub async fn list_replay_sessions(
     let tenant_id = &tenant.tenant_id;
     let escaped_tenant = crate::query_builder::escape_string_literal(&tenant_id);
     let escaped_app = crate::query_builder::escape_string_literal(&app_name);
-    let sql = format!(
-        "SELECT DISTINCT session_id FROM rum_replay \
-         WHERE tenant_id = '{escaped_tenant}' AND app_name = '{escaped_app}'"
-    );
+    let sql = replay_sessions_sql(&escaped_tenant, &escaped_app);
     let rows = crate::tenant_query(&state.ch, &sql, tenant_id)
         .fetch_all::<ReplaySessionRow>()
         .await
@@ -844,6 +841,18 @@ pub async fn list_replay_sessions(
         })?;
     let ids: Vec<String> = rows.into_iter().map(|r| r.session_id).collect();
     Ok(Json(serde_json::json!({ "session_ids": ids })))
+}
+
+/// Most recently recorded replay sessions of an app, over the replay TTL (7 days).
+fn replay_sessions_sql(escaped_tenant: &str, escaped_app: &str) -> String {
+    format!(
+        "SELECT session_id FROM rum_replay \
+         WHERE tenant_id = '{escaped_tenant}' AND app_name = '{escaped_app}' \
+           AND chunk_ts >= now() - INTERVAL 7 DAY \
+         GROUP BY session_id \
+         ORDER BY max(chunk_ts) DESC \
+         LIMIT 1000"
+    )
 }
 
 #[derive(Debug, clickhouse::Row, serde::Deserialize)]
@@ -918,28 +927,112 @@ pub async fn get_replay(
     let escaped_sid = crate::query_builder::escape_string_literal(&session_id);
 
     let sql = format!(
-        "SELECT tenant_id, session_id, app_name, chunk_idx, chunk_ts, events_json \
+        "SELECT events_json \
          FROM rum_replay \
          WHERE tenant_id = '{escaped_tenant}' AND session_id = '{escaped_sid}' \
          ORDER BY chunk_idx ASC \
          LIMIT 500"
     );
 
-    let chunks = crate::tenant_query(&state.ch, &sql, tenant_id)
-        .fetch_all::<RumReplayChunk>()
-        .await
-        .map_err(|e| {
-            tracing::error!(error = %e, signal = "rum", handler = "get_replay", "query failed");
-            (StatusCode::INTERNAL_SERVER_ERROR, "query failed".into())
-        })?;
+    #[derive(clickhouse::Row, serde::Deserialize)]
+    struct ReplayEvents {
+        events_json: String,
+    }
+    let query_failed = |e: clickhouse::error::Error| {
+        tracing::error!(error = %e, signal = "rum", handler = "get_replay", "query failed");
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "query failed".to_string(),
+        )
+    };
+    let mut cursor = crate::tenant_query(&state.ch, &sql, tenant_id)
+        .fetch::<ReplayEvents>()
+        .map_err(query_failed)?;
 
-    // Concatenate all events across chunks in order
-    let mut all_events: Vec<serde_json::Value> = Vec::new();
-    for chunk in chunks {
-        if let Ok(serde_json::Value::Array(evts)) = serde_json::from_str(&chunk.events_json) {
-            all_events.extend(evts);
+    // Concatenate all events across chunks in order, streaming chunk by chunk.
+    let mut body = String::from(r#"{"events":["#);
+    while let Some(chunk) = cursor.next().await.map_err(query_failed)? {
+        if !append_replay_events(&mut body, &chunk.events_json, MAX_REPLAY_BYTES) {
+            tracing::warn!(
+                signal = "rum",
+                handler = "get_replay",
+                "replay truncated at the response size cap"
+            );
+            break;
         }
     }
+    body.push_str("]}");
 
-    Ok(Json(serde_json::json!({ "events": all_events })))
+    Ok((
+        [(axum::http::header::CONTENT_TYPE, "application/json")],
+        body,
+    ))
+}
+
+/// Largest replay response body; chunks past it are left out.
+const MAX_REPLAY_BYTES: usize = 64 * 1024 * 1024;
+
+/// Append one chunk's events (a JSON array) to a response `body` that ends inside
+/// the `events` array, copying the raw JSON instead of parsing every event. Chunks
+/// that are not JSON arrays are skipped. Returns false, leaving `body` unchanged,
+/// when the chunk would grow `body` past `max_bytes`.
+fn append_replay_events(body: &mut String, events_json: &str, max_bytes: usize) -> bool {
+    if serde_json::from_str::<Vec<serde::de::IgnoredAny>>(events_json).is_err() {
+        return true;
+    }
+    let array = events_json.trim();
+    let events = array[1..array.len() - 1].trim();
+    if events.is_empty() {
+        return true;
+    }
+    if body.len() + 1 + events.len() > max_bytes {
+        return false;
+    }
+    // No JSON value ends in '[', so this is the array's first element.
+    if !body.ends_with('[') {
+        body.push(',');
+    }
+    body.push_str(events);
+    true
+}
+
+#[cfg(test)]
+mod replay_tests {
+    use super::*;
+
+    #[test]
+    fn replay_body_matches_parsed_events_and_stops_at_the_cap() {
+        let chunks = [
+            // Stored chunks are serde_json output of a Value, so keys are already in Value order.
+            r#"[{"data":{"node":[1,2]},"type":2},{"type":3}]"#,
+            r#"{"not":"an array"}"#,
+            "not json",
+            "[]",
+            r#"[{"text":"a,b]["}]"#,
+        ];
+        let mut body = String::from(r#"{"events":["#);
+        for chunk in chunks {
+            assert!(append_replay_events(&mut body, chunk, usize::MAX));
+        }
+        let full = body.len();
+        assert!(!append_replay_events(&mut body, "[1]", full + 1));
+        assert_eq!(body.len(), full);
+        body.push_str("]}");
+
+        // What the handler returned when it parsed every event into a Value.
+        let mut parsed = Vec::new();
+        for chunk in chunks {
+            if let Ok(serde_json::Value::Array(events)) = serde_json::from_str(chunk) {
+                parsed.extend(events);
+            }
+        }
+        assert_eq!(body, serde_json::json!({ "events": parsed }).to_string());
+    }
+
+    #[test]
+    fn replay_session_list_is_bounded() {
+        let sql = replay_sessions_sql("t", "web");
+        assert!(sql.contains("chunk_ts >= now() - INTERVAL 7 DAY"), "{sql}");
+        assert!(sql.trim_end().ends_with("LIMIT 1000"), "{sql}");
+    }
 }

@@ -833,7 +833,8 @@ impl ValidatedTimeRange {
     }
 }
 
-fn parse_time(value: &str) -> Option<OffsetDateTime> {
+/// Unix seconds (integer or fractional) or RFC3339, with or without an offset.
+pub(crate) fn parse_time(value: &str) -> Option<OffsetDateTime> {
     if let Ok(seconds) = value.parse::<i64>() {
         return time::OffsetDateTime::from_unix_timestamp(seconds).ok();
     }

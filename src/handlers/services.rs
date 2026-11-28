@@ -171,10 +171,38 @@ pub async fn service_graph(
          ORDER BY request_count DESC"
     );
 
-    // Edge metrics: join child spans to parent spans across services.
-    // Each side of the JOIN uses a subquery with PREWHERE so tenant + time filtering
-    // happens before the full row is read, avoiding an unfiltered cross-table scan.
-    let edge_sql = format!(
+    let edge_sql = service_graph_edges_sql(&escaped_tenant, minutes);
+
+    let (nodes_result, edges_result) = tokio::join!(
+        crate::tenant_query(&state.ch, &node_sql, tenant_id).fetch_all::<GraphNode>(),
+        crate::tenant_query(&state.ch, &edge_sql, tenant_id).fetch_all::<GraphEdge>(),
+    );
+
+    let nodes = nodes_result.map_err(|e| {
+        tracing::error!(error = %e, handler = "service_graph", "nodes query failed");
+        (StatusCode::INTERNAL_SERVER_ERROR, "query failed".into())
+    })?;
+
+    let edges = edges_result.map_err(|e| {
+        tracing::error!(error = %e, handler = "service_graph", "edges query failed");
+        (StatusCode::INTERNAL_SERVER_ERROR, "query failed".into())
+    })?;
+
+    Ok(Json(ServiceGraph { nodes, edges }))
+}
+
+/// Largest in-memory hash table (bytes) the edge join builds before spilling to disk.
+const SERVICE_GRAPH_JOIN_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Edge metrics: join child spans to parent spans across services.
+/// Each side of the JOIN uses a subquery with PREWHERE so tenant + time filtering
+/// happens before the full row is read, avoiding an unfiltered cross-table scan.
+/// The right side is every span in the window, which outgrows the per-query memory
+/// limit on busy tenants, so the join is a grace hash join that spills buckets to
+/// disk past `SERVICE_GRAPH_JOIN_BYTES`. A standalone grace hash join only spills on
+/// `max_bytes_in_join`, so both settings are needed.
+fn service_graph_edges_sql(escaped_tenant: &str, minutes: u64) -> String {
+    format!(
         "SELECT \
             parent_svc as source, \
             child_svc as target, \
@@ -200,25 +228,21 @@ pub async fn service_graph(
             AND child.parent_span_id = parent.span_id \
          WHERE parent_svc != child_svc \
          GROUP BY source, target \
-         ORDER BY request_count DESC"
-    );
+         ORDER BY request_count DESC \
+         SETTINGS join_algorithm = 'grace_hash', max_bytes_in_join = {SERVICE_GRAPH_JOIN_BYTES}"
+    )
+}
 
-    let (nodes_result, edges_result) = tokio::join!(
-        crate::tenant_query(&state.ch, &node_sql, tenant_id).fetch_all::<GraphNode>(),
-        crate::tenant_query(&state.ch, &edge_sql, tenant_id).fetch_all::<GraphEdge>(),
-    );
-
-    let nodes = nodes_result.map_err(|e| {
-        tracing::error!(error = %e, handler = "service_graph", "nodes query failed");
-        (StatusCode::INTERNAL_SERVER_ERROR, "query failed".into())
-    })?;
-
-    let edges = edges_result.map_err(|e| {
-        tracing::error!(error = %e, handler = "service_graph", "edges query failed");
-        (StatusCode::INTERNAL_SERVER_ERROR, "query failed".into())
-    })?;
-
-    Ok(Json(ServiceGraph { nodes, edges }))
+#[cfg(test)]
+mod service_graph_tests {
+    #[test]
+    fn edge_join_spills_instead_of_holding_every_span_in_memory() {
+        let sql = super::service_graph_edges_sql("t", 60);
+        assert!(sql.contains("join_algorithm = 'grace_hash'"), "{sql}");
+        assert!(sql.contains("max_bytes_in_join = 268435456"), "{sql}");
+        // Every span kind still joins, so uninstrumented callers keep their edges.
+        assert!(!sql.contains("kind"), "{sql}");
+    }
 }
 
 // ═══ Application vs database time ═══

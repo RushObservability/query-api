@@ -203,6 +203,22 @@ fn metric_count_source(
     )
 }
 
+/// Logs total + rate over the window. The window comes from `build_log_where`, which
+/// also bounds the partition (`TimestampDate`) and primary-key (`TimestampTime`)
+/// columns: `Timestamp` alone prunes neither, so every partition was read.
+fn log_stats_sql(
+    tenant_id: &str,
+    from: &str,
+    to: &str,
+    range_secs: &str,
+) -> Result<String, (StatusCode, String)> {
+    let window = super::logs::build_log_where(&[], from, to, None, tenant_id)?;
+    Ok(format!(
+        "SELECT count() as total, count() / {range_secs} as rate FROM logs {}",
+        window.to_sql()
+    ))
+}
+
 /// Resolve the requested window (default: last hour). `from`/`to` are spliced
 /// into SQL literals below, so strip everything but datetime characters.
 fn stats_window(time_range: Option<&TimeRange>) -> (String, String) {
@@ -286,13 +302,7 @@ pub async fn get_stats(
 
     let log_stats_fut = crate::tenant_query(
         &state.ch,
-        &format!(
-            "SELECT count() as total, count() / {range_secs} as rate \
-         FROM logs \
-         PREWHERE tenant_id = '{escaped_tenant}' \
-           AND Timestamp >= parseDateTimeBestEffort('{from}') \
-           AND Timestamp <= parseDateTimeBestEffort('{to}')"
-        ),
+        &log_stats_sql(tenant_id, &from, &to, &range_secs)?,
         tenant_id,
     )
     .fetch_one::<TotalRateResult>();
@@ -730,6 +740,34 @@ pub async fn get_storage_partitions(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn log_stats_prune_partitions_and_the_primary_key() {
+        let sql = log_stats_sql(
+            "acme",
+            "2026-06-10T00:00:00Z",
+            "2026-06-10T01:00:00Z",
+            "3600",
+        )
+        .unwrap();
+        assert!(sql.starts_with("SELECT count() as total, count() / 3600 as rate FROM logs PREWHERE tenant_id = 'acme'"), "{sql}");
+        assert!(
+            sql.contains(
+                "TimestampDate >= toDate(parseDateTimeBestEffort('2026-06-10T00:00:00Z'))"
+            ),
+            "{sql}"
+        );
+        assert!(
+            sql.contains(
+                "TimestampTime <= toDateTime(parseDateTimeBestEffort('2026-06-10T01:00:00Z'))"
+            ),
+            "{sql}"
+        );
+        assert!(
+            sql.contains("Timestamp >= parseDateTimeBestEffort('2026-06-10T00:00:00Z')"),
+            "{sql}"
+        );
+    }
 
     #[test]
     fn bucket_ts_15s_buckets_rolling_ranges_together() {
