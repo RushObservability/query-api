@@ -1,7 +1,7 @@
 use super::types::TimeSeries;
 use promql_parser::parser::token::{self, TokenType};
 use promql_parser::parser::{BinModifier, LabelModifier, VectorMatchCardinality};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// Apply a binary operation between two sets of time series.
 /// Handles arithmetic (+, -, *, /, %, ^), comparison (==, !=, <, >, <=, >=),
@@ -12,26 +12,46 @@ pub fn apply_binary_op(
     rhs: Vec<TimeSeries>,
     modifier: &Option<BinModifier>,
     step_timestamps: &[f64],
-) -> Vec<TimeSeries> {
+) -> Result<Vec<TimeSeries>, String> {
     let return_bool = modifier.as_ref().map_or(false, |m| m.return_bool);
 
     // Set operations: and, or, unless
     let id = op.id();
     if id == token::T_LAND || id == token::T_LOR || id == token::T_LUNLESS {
-        return apply_set_op(op, lhs, rhs, modifier, step_timestamps);
+        return Ok(apply_set_op(op, lhs, rhs, modifier, step_timestamps));
     }
 
     // Scalar on both sides (single series, single sample each)
     if is_scalar_result(&lhs) && is_scalar_result(&rhs) {
-        return apply_scalar_binary(op, &lhs, &rhs, return_bool, step_timestamps);
+        return Ok(apply_scalar_binary(
+            op,
+            &lhs,
+            &rhs,
+            return_bool,
+            step_timestamps,
+        ));
     }
 
     // Scalar on one side: apply to each series on the other
     if is_scalar_result(&rhs) {
-        return apply_vector_scalar(op, lhs, &rhs, return_bool, false, step_timestamps);
+        return Ok(apply_vector_scalar(
+            op,
+            lhs,
+            &rhs,
+            return_bool,
+            false,
+            step_timestamps,
+        ));
     }
     if is_scalar_result(&lhs) {
-        return apply_vector_scalar(op, rhs, &lhs, return_bool, true, step_timestamps);
+        return Ok(apply_vector_scalar(
+            op,
+            rhs,
+            &lhs,
+            return_bool,
+            true,
+            step_timestamps,
+        ));
     }
 
     // Vector-vector matching
@@ -104,6 +124,10 @@ fn apply_vector_scalar(
 }
 
 /// Vector-vector binary operation with label matching.
+///
+/// Like Prometheus, matching is decided per step: at each step a signature may
+/// have only one series on the "one" side (the right, or the left under
+/// `group_right`), and in one-to-one matching only one on the left as well.
 fn apply_vector_vector(
     op: TokenType,
     lhs: Vec<TimeSeries>,
@@ -111,7 +135,7 @@ fn apply_vector_vector(
     modifier: &Option<BinModifier>,
     return_bool: bool,
     step_timestamps: &[f64],
-) -> Vec<TimeSeries> {
+) -> Result<Vec<TimeSeries>, String> {
     let (match_labels, is_on) = match modifier {
         Some(m) => match &m.matching {
             Some(LabelModifier::Include(labels)) => (labels.labels.clone(), true),
@@ -127,41 +151,78 @@ fn apply_vector_vector(
         .cloned()
         .unwrap_or(VectorMatchCardinality::OneToOne);
 
-    // Build a signature → series index for the RHS
-    let mut rhs_by_sig: BTreeMap<BTreeMap<String, String>, Vec<usize>> = BTreeMap::new();
-    for (i, ts) in rhs.iter().enumerate() {
+    if lhs.is_empty() || rhs.is_empty() {
+        return Ok(vec![]);
+    }
+    let one_is_left = matches!(card, VectorMatchCardinality::OneToMany(_));
+    let (many, one) = if one_is_left {
+        (&rhs, &lhs)
+    } else {
+        (&lhs, &rhs)
+    };
+
+    // Signature → step → (series on the "one" side, its value, matched yet).
+    let mut one_by_sig: HashMap<_, BTreeMap<usize, (usize, f64, bool)>> = HashMap::new();
+    for (i, ts) in one.iter().enumerate() {
         let sig = match_signature(&ts.labels, &match_labels, is_on);
-        rhs_by_sig.entry(sig).or_default().push(i);
+        let steps = one_by_sig.entry(sig.clone()).or_default();
+        for (k, v) in step_values(ts, step_timestamps) {
+            if steps.insert(k, (i, v, false)).is_some() {
+                return Err(format!(
+                    "found duplicate series for the match group {sig:?} on the {} hand-side \
+                     of the operation; many-to-many matching not allowed: matching labels \
+                     must be unique on one side",
+                    if one_is_left { "left" } else { "right" }
+                ));
+            }
+        }
     }
 
+    let max_series = crate::query_governor::active_budget()
+        .map_or(500_000, |budget| budget.max_result_rows as usize);
     let mut results = Vec::new();
 
-    for lts in &lhs {
-        let sig = match_signature(&lts.labels, &match_labels, is_on);
-        let rhs_indices = match rhs_by_sig.get(&sig) {
-            Some(indices) => indices,
-            None => continue,
+    for mts in many {
+        let sig = match_signature(&mts.labels, &match_labels, is_on);
+        let Some(steps) = one_by_sig.get_mut(&sig) else {
+            continue;
         };
 
-        for &ri in rhs_indices {
-            let rts = &rhs[ri];
-            let lhs_map = sample_map(lts, step_timestamps);
-            let rhs_map = sample_map(rts, step_timestamps);
-
-            let samples: Vec<(f64, f64)> = step_timestamps
-                .iter()
-                .filter_map(|&t| {
-                    let key = ordered_float(t);
-                    let l = lhs_map.get(&key)?;
-                    let r = rhs_map.get(&key)?;
-                    eval_binary_op(op, *l, *r, return_bool).map(|v| (t, v))
-                })
-                .collect();
-
-            if samples.is_empty() {
+        // One output series per series this one met on the other side.
+        let mut by_partner: BTreeMap<usize, Vec<(f64, f64)>> = BTreeMap::new();
+        for (k, mv) in step_values(mts, step_timestamps) {
+            let Some((oi, ov, matched)) = steps.get_mut(&k) else {
                 continue;
+            };
+            let (l, r) = if one_is_left { (*ov, mv) } else { (mv, *ov) };
+            let Some(v) = eval_binary_op(op, l, r, return_bool) else {
+                continue;
+            };
+            if matches!(card, VectorMatchCardinality::OneToOne) {
+                if *matched {
+                    return Err("multiple matches for labels: many-to-one matching must be \
+                         explicit (group_left/group_right)"
+                        .to_string());
+                }
+                *matched = true;
             }
+            by_partner
+                .entry(*oi)
+                .or_default()
+                .push((step_timestamps[k], v));
+        }
 
+        for (oi, samples) in by_partner {
+            if results.len() == max_series {
+                return Err(format!(
+                    "vector matching produces more than {max_series} series; add label matchers"
+                ));
+            }
+            let (lts, rts) = if one_is_left {
+                (&one[oi], mts)
+            } else {
+                (mts, &one[oi])
+            };
             // Determine output labels based on cardinality
             let output_labels = match &card {
                 VectorMatchCardinality::OneToOne => {
@@ -214,7 +275,7 @@ fn apply_vector_vector(
         }
     }
 
-    results
+    Ok(results)
 }
 
 /// Set operations: and, or, unless.
@@ -308,6 +369,16 @@ fn match_signature(
 
 /// Build a timestamp → value map for a series, snapping to step timestamps.
 fn sample_map(ts: &TimeSeries, step_timestamps: &[f64]) -> BTreeMap<i64, f64> {
+    step_values(ts, step_timestamps)
+        .into_iter()
+        .map(|(k, v)| (ordered_float(step_timestamps[k]), v))
+        .collect()
+}
+
+/// Step index → value: each step takes the last sample within half a step of it.
+/// Walks the samples once, binary-searching the steps each one covers, instead of
+/// scanning the samples once per step.
+pub(super) fn step_values(ts: &TimeSeries, step_timestamps: &[f64]) -> BTreeMap<usize, f64> {
     let half_step = if step_timestamps.len() >= 2 {
         (step_timestamps[1] - step_timestamps[0]) / 2.0
     } else {
@@ -315,14 +386,12 @@ fn sample_map(ts: &TimeSeries, step_timestamps: &[f64]) -> BTreeMap<i64, f64> {
     };
 
     let mut map = BTreeMap::new();
-    for &t in step_timestamps {
-        if let Some((_, v)) = ts
-            .samples
-            .iter()
-            .rev()
-            .find(|(st, _)| *st <= t + half_step && *st >= t - half_step)
-        {
-            map.insert(ordered_float(t), *v);
+    for &(st, v) in &ts.samples {
+        // Steps t with t - half_step <= st <= t + half_step; later samples win.
+        let first = step_timestamps.partition_point(|&t| st > t + half_step);
+        let end = step_timestamps.partition_point(|&t| st >= t - half_step);
+        for k in first..end {
+            map.insert(k, v);
         }
     }
     map
@@ -392,5 +461,50 @@ fn comparison_op(cond: bool, value: f64, return_bool: bool) -> Option<f64> {
         Some(value)
     } else {
         None // filter out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use promql_parser::parser::{self, Expr};
+
+    fn series(instance: &str, samples: &[(f64, f64)]) -> TimeSeries {
+        TimeSeries {
+            labels: [("instance".into(), instance.into())].into(),
+            samples: samples.to_vec(),
+        }
+    }
+
+    fn apply(query: &str, lhs: Vec<TimeSeries>, rhs: Vec<TimeSeries>) -> Result<usize, String> {
+        let Expr::Binary(bin) = parser::parse(query).unwrap() else {
+            panic!("{query} is not a binary expression");
+        };
+        apply_binary_op(bin.op, lhs, rhs, &bin.modifier, &[0.0, 60.0]).map(|out| out.len())
+    }
+
+    #[test]
+    fn vector_matching_requires_one_series_per_signature_and_step() {
+        let two = || vec![series("a", &[(0.0, 1.0)]), series("b", &[(0.0, 2.0)])];
+        // on() gives every series the same signature; this used to pair every left
+        // series with every right one.
+        assert!(
+            apply("x + on() y", two(), two())
+                .unwrap_err()
+                .contains("duplicate")
+        );
+        // group_left allows many on the left but still needs one on the right.
+        assert!(apply("x + on() group_left y", two(), two()).is_err());
+        assert_eq!(
+            apply(
+                "x + on() group_left y",
+                two(),
+                vec![series("a", &[(0.0, 1.0)])]
+            ),
+            Ok(2)
+        );
+        // The same signature at different steps (for example a relabelled series) still matches.
+        let churn = vec![series("a", &[(0.0, 1.0)]), series("b", &[(60.0, 2.0)])];
+        assert_eq!(apply("x + on() y", churn.clone(), churn), Ok(2));
     }
 }
