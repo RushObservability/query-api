@@ -293,6 +293,11 @@ pub async fn create_anomaly_rule(
             format!("invalid source: {}", req.source),
         ));
     }
+    crate::handlers::detection::validate_rule_schedule(
+        req.window_secs,
+        "eval_interval_secs",
+        req.eval_interval_secs,
+    )?;
 
     let id = uuid::Uuid::new_v4().to_string();
     let split_labels = serde_json::to_string(&req.split_labels)
@@ -389,6 +394,11 @@ pub async fn update_anomaly_rule(
             format!("invalid source: {}", req.source),
         ));
     }
+    crate::handlers::detection::validate_rule_schedule(
+        req.window_secs,
+        "eval_interval_secs",
+        req.eval_interval_secs,
+    )?;
 
     let split_labels = serde_json::to_string(&req.split_labels)
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;

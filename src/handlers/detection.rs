@@ -19,6 +19,28 @@ fn validate_detection_sql(query_sql: &str) -> Result<(), (StatusCode, String)> {
         )
     })
 }
+
+/// Same bounds as monitors. The engines tick at most once a minute, and an
+/// unbounded window overflows the engine's timestamp arithmetic.
+pub(crate) fn validate_rule_schedule(
+    window_secs: i64,
+    interval_field: &str,
+    interval_secs: i64,
+) -> Result<(), (StatusCode, String)> {
+    if !(60..=604_800).contains(&window_secs) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "window_secs must be between 60 seconds and 7 days".to_string(),
+        ));
+    }
+    if !(60..=86_400).contains(&interval_secs) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("{interval_field} must be between 60 seconds and 1 day"),
+        ));
+    }
+    Ok(())
+}
 use crate::models::detection::*;
 
 #[derive(Debug, serde::Deserialize)]
@@ -101,6 +123,7 @@ pub async fn create_detection_rule(
         ));
     }
     validate_detection_sql(&req.query_sql)?;
+    validate_rule_schedule(req.window_secs, "interval_secs", req.interval_secs)?;
 
     let id = uuid::Uuid::new_v4().to_string();
     let channels = serde_json::to_string(&req.channels)
@@ -232,6 +255,7 @@ pub async fn update_detection_rule(
         ));
     }
     validate_detection_sql(&req.query_sql)?;
+    validate_rule_schedule(req.window_secs, "interval_secs", req.interval_secs)?;
 
     // Verify ownership
     let existing = state
@@ -438,4 +462,21 @@ pub async fn list_detection_events(
         .await
         .map_err(|e| crate::api_error::internal_legacy("detection", e))?;
     Ok(Json(serde_json::json!({ "events": events })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rules_need_a_bounded_window_and_interval() {
+        // An unbounded window panicked the shared detection and anomaly engines.
+        assert!(validate_rule_schedule(300, "interval_secs", 300).is_ok());
+        assert!(validate_rule_schedule(86_400, "eval_interval_secs", 300).is_ok());
+        assert!(validate_rule_schedule(604_800, "interval_secs", 86_400).is_ok());
+        assert!(validate_rule_schedule(i64::MAX, "interval_secs", 300).is_err());
+        assert!(validate_rule_schedule(-1, "interval_secs", 300).is_err());
+        assert!(validate_rule_schedule(300, "interval_secs", 0).is_err());
+        assert!(validate_rule_schedule(300, "interval_secs", 86_401).is_err());
+    }
 }
