@@ -1,5 +1,6 @@
 // Use jemalloc as the global allocator (see src/main.rs / Cargo.toml). Declared
 // per binary crate root, so this mirrors the decl in the main rush-api binary.
+#[cfg(target_os = "linux")]
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 

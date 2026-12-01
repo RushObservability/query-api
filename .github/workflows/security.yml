@@ -48,6 +48,9 @@ jobs:
           toolchain: 1.89.0
           components: rustfmt, clippy
 
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
       - name: Check formatting
         run: cargo fmt --check
 
@@ -68,3 +71,7 @@ jobs:
 
       - name: Build release targets
         run: cargo build --release --all-features
+        env:
+          # Only checks that the release profile compiles; with fat LTO this step took about 12 minutes.
+          CARGO_PROFILE_RELEASE_LTO: "off"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"

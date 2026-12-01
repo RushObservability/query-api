@@ -1,6 +1,7 @@
 // Use jemalloc as the global allocator: lower, flatter RSS than glibc malloc
 // under tokio's multi-thread allocation churn (see Cargo.toml note). Declared per
 // binary crate root — the anomaly-engine binary has its own identical decl.
+#[cfg(target_os = "linux")]
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 

@@ -26,7 +26,6 @@ name = "rush-anomaly-engine"
 path = "src/bin/anomaly_engine.rs"
 
 [dependencies]
-async-trait = "0.1"
 axum = { version = "0.8", features = ["macros"] }
 clickhouse = { version = "0.15", features = ["time", "uuid", "lz4"] }
 # "rc" enables Serialize/Deserialize for Arc<T> (and Rc<T>). The ingest row
@@ -65,7 +64,6 @@ snap = "1"
 flate2 = "1"
 rmp-serde = "1"
 zstd = "0.14.3"
-tokio-stream = "0.1"
 futures-util = "0.3"
 object_store = { version = "0.14.1", features = ["aws"] }
 bytes = "1"
@@ -82,15 +80,18 @@ openssl = "0.10"
 # SAML Response (signature + reference digest) and guards against XSW / dup-ID.
 opensaml = "0.8.0"
 dashmap = "6"
-opentelemetry-proto = { version = "0.33", features = ["gen-tonic-messages", "trace", "logs", "metrics"] }
+opentelemetry-proto = { version = "0.33", default-features = false, features = ["gen-tonic-messages", "trace", "logs", "metrics"] }
 hex = "0.4"
+sqlparser = { version = "0.62.0", features = ["visitor"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
 # Drop-in global allocator. glibc malloc fragments badly under tokio's
 # multi-thread churn (many short-lived per-request Vec/String allocations in the
 # ingest + query paths) and rarely returns freed pages to the OS, so steady-state
 # RSS drifts up. jemalloc keeps RSS lower and flatter; pair with a deploy-time
 # MALLOC_CONF=...,dirty_decay_ms/muzzy_decay_ms to release pages promptly.
+# Linux only: production runs there, and building it costs about 25 s on macOS.
 tikv-jemallocator = "0.6"
-sqlparser = { version = "0.62.0", features = ["visitor"] }
 
 [dev-dependencies]
 clickhouse = { version = "0.15", features = ["test-util"] }
