@@ -6,6 +6,7 @@ pub mod api_key_cache;
 pub mod audit;
 pub mod buffer_topology;
 pub mod ch_writer;
+pub mod clickhouse_client;
 pub mod clickhouse_config;
 pub mod config;
 pub mod cors;

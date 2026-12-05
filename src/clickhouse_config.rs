@@ -3015,9 +3015,8 @@ impl ConfigDb {
         let sso_claim_store_mode = configured_sso_claim_store_mode()?;
         let session_policy = SessionPolicy::from_env()?;
         let session_hmac_secret = session_hmac_secret_from_env()?;
-        let client = Client::default()
+        let client = crate::clickhouse_client::connect(url)?
             .with_validation(false)
-            .with_url(url)
             .with_user(user)
             .with_password(password);
         let db = Self {

@@ -1067,9 +1067,8 @@ pub async fn run(
     password: &str,
     _config: &RushConfig,
 ) -> anyhow::Result<()> {
-    let client = Client::default()
+    let client = crate::clickhouse_client::connect(url)?
         .with_validation(false)
-        .with_url(url)
         .with_user(user)
         .with_password(password);
 
@@ -1292,14 +1291,17 @@ async fn backfill_rollups(client: &Client) -> anyhow::Result<()> {
 
 /// Spawn background maintenance tasks (retention TTLs, storage policies).
 /// These run asynchronously so the API starts serving immediately.
-pub fn spawn_maintenance(url: String, user: String, password: String, config: RushConfig) {
+pub fn spawn_maintenance(
+    url: &str,
+    user: &str,
+    password: &str,
+    config: RushConfig,
+) -> anyhow::Result<()> {
+    let client = crate::clickhouse_client::connect(url)?
+        .with_validation(false)
+        .with_user(user)
+        .with_password(password);
     tokio::spawn(async move {
-        let client = Client::default()
-            .with_validation(false)
-            .with_url(&url)
-            .with_user(&user)
-            .with_password(&password);
-
         if let Err(e) = apply_retention_ttl(&client, &config).await {
             tracing::error!("background retention TTL application failed: {e}");
         }
@@ -1309,6 +1311,7 @@ pub fn spawn_maintenance(url: String, user: String, password: String, config: Ru
         apply_skip_indexes(&client).await;
         tracing::info!("background maintenance tasks complete");
     });
+    Ok(())
 }
 
 struct LogColumnOptimization {

@@ -460,7 +460,13 @@ pub async fn get_runtime_config(
     let session_default = |secs: i64| Some(secs.to_string());
     let mut runtime = vec![
         config_entry("RUSH_PORT", Some("8080"), false, false),
-        config_entry("CLICKHOUSE_URL", Some("http://localhost:8123"), false, true),
+        config_entry(
+            "CLICKHOUSE_URL",
+            Some(crate::clickhouse_client::DEFAULT_URL),
+            false,
+            true,
+        ),
+        config_entry("CLICKHOUSE_CA_FILE", None, false, true),
         config_entry("CLICKHOUSE_DATABASE", Some("observability"), false, false),
         config_entry("RUSH_CONFIG", Some("./rush.toml"), false, false),
         config_entry("RUSH_ALLOWED_ORIGINS", Some("same-origin"), false, false),

@@ -13,7 +13,6 @@ use axum::{
     extract::ConnectInfo, extract::DefaultBodyLimit, extract::Request, middleware::Next,
     response::Response,
 };
-use clickhouse::Client;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
@@ -2755,8 +2754,8 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
-    let clickhouse_url =
-        std::env::var("CLICKHOUSE_URL").unwrap_or_else(|_| "http://localhost:8123".to_string());
+    let clickhouse_url = std::env::var("CLICKHOUSE_URL")
+        .unwrap_or_else(|_| rush_api::clickhouse_client::DEFAULT_URL.to_string());
     let clickhouse_db =
         std::env::var("CLICKHOUSE_DATABASE").unwrap_or_else(|_| "observability".to_string());
 
@@ -2781,20 +2780,19 @@ async fn main() -> anyhow::Result<()> {
     // Spawn TTL + storage policy maintenance in the background so the API
     // starts serving immediately instead of blocking on ALTER TABLE mutations.
     migrations::spawn_maintenance(
-        clickhouse_url.clone(),
-        clickhouse_user.clone(),
-        clickhouse_password.clone(),
+        &clickhouse_url,
+        &clickhouse_user,
+        &clickhouse_password,
         wide_config.clone(),
-    );
+    )?;
 
     let async_insert = clickhouse_boolean_option("RUSH_CLICKHOUSE_ASYNC_INSERT", "1")?;
     let wait_for_async_insert =
         clickhouse_boolean_option("RUSH_CLICKHOUSE_WAIT_FOR_ASYNC_INSERT", "0")?;
     // clickhouse 0.14+ validates fetched rows against column types by default;
     // every client keeps the plain RowBinary reads this service was written for.
-    let admin_ch = Client::default()
+    let admin_ch = rush_api::clickhouse_client::connect(&clickhouse_url)?
         .with_validation(false)
-        .with_url(&clickhouse_url)
         .with_database(&clickhouse_db)
         .with_user(&clickhouse_user)
         .with_password(&clickhouse_password)
@@ -2826,9 +2824,8 @@ async fn main() -> anyhow::Result<()> {
         .filter(|value| !value.is_empty());
 
     let mut ch = match (&read_user, &read_password) {
-        (Some(user), Some(password)) => Client::default()
+        (Some(user), Some(password)) => rush_api::clickhouse_client::connect(&clickhouse_url)?
             .with_validation(false)
-            .with_url(&clickhouse_url)
             .with_database(&clickhouse_db)
             .with_user(user)
             .with_password(password)

@@ -9,6 +9,7 @@ use tracing_subscriber::EnvFilter;
 
 use rush_api::alert_engine::SmtpConfig;
 use rush_api::anomaly_engine;
+use rush_api::clickhouse_client;
 use rush_api::clickhouse_config::ConfigDb;
 use rush_api::config::RushConfig;
 use rush_api::migrations;
@@ -22,8 +23,8 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
 
-    let clickhouse_url =
-        std::env::var("CLICKHOUSE_URL").unwrap_or_else(|_| "http://localhost:8123".to_string());
+    let clickhouse_url = std::env::var("CLICKHOUSE_URL")
+        .unwrap_or_else(|_| clickhouse_client::DEFAULT_URL.to_string());
     let clickhouse_db =
         std::env::var("CLICKHOUSE_DATABASE").unwrap_or_else(|_| "observability".to_string());
     let clickhouse_user =
@@ -42,9 +43,8 @@ async fn main() -> anyhow::Result<()> {
     )
     .await?;
 
-    let write_ch = clickhouse::Client::default()
+    let write_ch = clickhouse_client::connect(&clickhouse_url)?
         .with_validation(false)
-        .with_url(&clickhouse_url)
         .with_database(&clickhouse_db)
         .with_user(&clickhouse_user)
         .with_password(&clickhouse_password);
@@ -54,9 +54,8 @@ async fn main() -> anyhow::Result<()> {
     if read_user == clickhouse_user {
         anyhow::bail!("CLICKHOUSE_READ_USER must differ from CLICKHOUSE_USER");
     }
-    let read_ch = clickhouse::Client::default()
+    let read_ch = clickhouse_client::connect(&clickhouse_url)?
         .with_validation(false)
-        .with_url(&clickhouse_url)
         .with_database(&clickhouse_db)
         .with_user(&read_user)
         .with_password(&read_password);
