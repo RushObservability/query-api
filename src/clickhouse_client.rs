@@ -8,7 +8,7 @@ use rustls::{ClientConfig, RootCertStore, pki_types::CertificateDer, pki_types::
 
 pub const DEFAULT_URL: &str = "https://localhost:8443";
 
-/// Use the standard public roots unless the operator supplies a private CA bundle.
+/// Use the system trust store unless the operator supplies a private CA bundle.
 pub fn connect(url: &str) -> anyhow::Result<Client> {
     let Some(ca_file) = std::env::var_os("CLICKHOUSE_CA_FILE").filter(|path| !path.is_empty())
     else {
