@@ -191,23 +191,17 @@ pub async fn diagnostics(
         .into_response())
 }
 
-pub async fn readyz(State(state): State<AppState>) -> impl IntoResponse {
+pub async fn readyz(State(state): State<AppState>) -> Response {
     let shutting_down = state.shutdown.is_requested();
     let ready = !shutting_down
         && crate::tenant_isolation_ready()
         && state.diagnostics.fresh().is_some_and(|s| s.auth.ready())
         && state.audit.health().ready;
-    let status = if ready {
-        StatusCode::OK
+    if ready {
+        Json(json!({"status": "ready"})).into_response()
     } else {
-        StatusCode::SERVICE_UNAVAILABLE
-    };
-    (
-        status,
-        Json(
-            json!({"status": if ready { "ready" } else if shutting_down { "draining" } else { "not_ready" }}),
-        ),
-    )
+        crate::api_error::readiness_unavailable(shutting_down)
+    }
 }
 
 fn authorized_scrape(headers: &HeaderMap, configured: Option<&str>, production: bool) -> bool {
