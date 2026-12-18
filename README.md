@@ -167,6 +167,7 @@ views. Send collector traffic to port `8080` to start ingesting data.
 | `RUSH_INGEST_MAX_LABELS_PER_SERIES` | `128` | maximum labels on one Prometheus series, OTLP metric data point or Datadog series |
 | `RUSH_INGEST_MAX_LABEL_NAME_BYTES` / `RUSH_INGEST_MAX_LABEL_VALUE_BYTES` | `256` / `4096` | UTF-8 byte limits for Prometheus, OTLP metric and Datadog metric label names and values |
 | `RUSH_INGEST_BATCH_ROWS` / `RUSH_INGEST_BATCH_MS` | `5000` / `500` | flush an in-memory table batch when either limit is reached; set rows to `1` or milliseconds to `0` for synchronous writes |
+| `RUSH_INGEST_INSERT_CONCURRENCY` | `4` | ClickHouse inserts that may run at once for one table (1 to 64); a request that needs a flush waits up to 1 second for a free insert, then receives a retryable 429 |
 | `RUSH_CLICKHOUSE_ASYNC_INSERT` | `true` | let ClickHouse buffer inserts server-side |
 | `RUSH_CLICKHOUSE_WAIT_FOR_ASYNC_INSERT` | `false` | wait for the ClickHouse async-insert flush; enable for stronger delivery confirmation at higher latency |
 | `RUSH_INGEST_DECODE_CONCURRENCY` | number of CPU cores | process-wide CPU-heavy ingest decode slots; a request waits up to 2 seconds for a free slot, then receives a retryable 429 |
