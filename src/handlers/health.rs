@@ -32,7 +32,7 @@ impl AuthenticationPosture {
 
 async fn authentication_posture(state: &AppState) -> AuthenticationPosture {
     let production = crate::api_key_auth::production_mode();
-    let compatibility_override = crate::api_key_auth::allow_anonymous_default();
+    let compatibility_override = crate::api_key_auth::anonymous_default_requested();
     match state.config_db.list_tenants().await {
         Ok(tenants) => {
             let mut anonymous_query_tenants = Vec::new();
