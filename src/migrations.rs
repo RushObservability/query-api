@@ -955,7 +955,7 @@ fn is_managed_policy_table(table: &str) -> bool {
 /// explicit so a new public table fails closed until reviewed. ClickHouse owns
 /// `.inner_id.*` backing tables for materialized views, so their generated names
 /// must be discovered after migrations and protected before startup continues.
-async fn tenant_policy_tables(client: &Client) -> anyhow::Result<Vec<String>> {
+pub(crate) async fn tenant_policy_tables(client: &Client) -> anyhow::Result<Vec<String>> {
     let rows = client
         .query(
             "SELECT DISTINCT table FROM system.columns \
