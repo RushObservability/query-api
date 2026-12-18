@@ -70,6 +70,7 @@ async fn session_cookie_delivery_preserves_general_ingest_isolation() -> Result<
     let base = format!("http://127.0.0.1:{port}");
     let log = std::fs::File::create(root.join("api.log"))?;
     let password = format!("Example-Widget-{}!", uuid::Uuid::new_v4());
+    let scrape = uuid::Uuid::new_v4().simple().to_string();
     let mut command = Command::new(env!("CARGO_BIN_EXE_rush-api"));
     command
         .current_dir(&root)
@@ -78,6 +79,7 @@ async fn session_cookie_delivery_preserves_general_ingest_isolation() -> Result<
         .stderr(Stdio::from(log));
     for (key, value) in [
         ("RUSH_ENVIRONMENT", "test"),
+        ("RUSH_QUERY_API_METRICS_TOKEN", scrape.as_str()),
         ("RUSH_INSECURE_COOKIES", "true"),
         ("RUSH_ALLOW_INSECURE_TENANT_READS", "true"),
         ("RUSH_SSO_REPLAY_STORE", "local"),
@@ -133,6 +135,44 @@ async fn session_cookie_delivery_preserves_general_ingest_isolation() -> Result<
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
     let cookie = login(&client, &base, "admin", &password).await?;
+    for path in ["/healthz", "/readyz"] {
+        let body = client
+            .get(format!("{base}{path}"))
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<Value>()
+            .await?;
+        assert_eq!(body.as_object().unwrap().len(), 1);
+        assert!(body["status"].is_string());
+    }
+    let diagnostics = format!("{base}/api/v1/system/diagnostics");
+    assert_eq!(
+        client.get(&diagnostics).send().await?.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let detail = client
+        .get(&diagnostics)
+        .header(header::COOKIE, &cookie)
+        .send()
+        .await?
+        .error_for_status()?;
+    assert_eq!(detail.headers()[header::CACHE_CONTROL], "no-store");
+    let detail = detail.json::<Value>().await?;
+    assert!(detail["audit"].is_object());
+    assert!(detail["authentication"]["anonymous_ingest_tenants"].is_array());
+    let metrics = format!("{base}/metrics");
+    assert_eq!(
+        client.get(&metrics).send().await?.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let response = client
+        .get(&metrics)
+        .bearer_auth(&scrape)
+        .send()
+        .await?
+        .error_for_status()?;
+    assert!(response.text().await?.contains("rush_audit_degraded"));
     let payload = json!({"meta":{"app_name":"rush-ui","app_version":"1.2.3","environment":"test","page_path":"/logs/private-id?token=private-query","page_url":"https://private-host/logs?token=private-query","session_id":"private-session","user_id":"private-user"},"events":[{"event_type":"custom","event_name":"frontend_api_request","attributes":json!({"operation":"query","method":"POST","outcome":"success","count":1,"duration_ms_sum":42,"query":"private-query"}).to_string()}]});
     let request = |path: &str| {
         client

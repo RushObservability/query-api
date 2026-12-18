@@ -2,7 +2,7 @@
 //!
 //! The browser talks only to query-api; query-api authenticates the session,
 //! derives the caller's real tenant, and forwards the SRE-agent routes to the
-//! agent (`SRE_AGENT_URL`, default `http://localhost:8081`). Forwarding the
+//! agent (`SRE_AGENT_URL`, local development default `http://localhost:8081`). Forwarding the
 //! authenticated tenant server-side means the agent no longer trusts a
 //! browser-supplied `tenant_id`/`scopes` (which it would otherwise read
 //! verbatim) — closing a tenant-spoofing gap.
@@ -37,18 +37,34 @@ fn client() -> &'static reqwest::Client {
             .connect_timeout(Duration::from_secs(5))
             .read_timeout(AGENT_IDLE_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
+            .https_only(crate::api_key_auth::production_mode())
             .no_proxy()
             .build()
             .expect("build sre-agent reqwest client")
     })
 }
 
-/// Base URL of the SRE-agent service (no trailing slash).
+/// Validate the configured destination before accepting investigations.
+pub fn validate_transport() -> anyhow::Result<()> {
+    crate::service_transport::check(
+        "SRE_AGENT_URL",
+        &sre_base(),
+        crate::api_key_auth::production_mode(),
+    )
+}
+
 fn sre_base() -> String {
     std::env::var("SRE_AGENT_URL")
         .ok()
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "http://localhost:8081".to_string())
+        .unwrap_or_else(|| {
+            if crate::api_key_auth::production_mode() {
+                "https://localhost:8081"
+            } else {
+                "http://localhost:8081"
+            }
+            .to_owned()
+        })
         .trim_end_matches('/')
         .to_string()
 }
@@ -361,13 +377,13 @@ mod tests {
             axum::serve(listener, router).await.unwrap();
         });
         let url = format!("http://{address}");
-        let response = client().get(&url).send().await.unwrap();
+        let response = reqwest::get(&url).await.unwrap();
         assert!(response.content_length().is_none());
         assert_eq!(
             read_bounded_response(response, 13).await.unwrap(),
             b"test response"
         );
-        let response = client().get(&url).send().await.unwrap();
+        let response = reqwest::get(&url).await.unwrap();
         assert_eq!(
             read_bounded_response(response, 12).await.unwrap_err().0,
             StatusCode::SERVICE_UNAVAILABLE

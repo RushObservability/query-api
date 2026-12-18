@@ -470,7 +470,8 @@ pub async fn get_runtime_config(
         config_entry("CLICKHOUSE_DATABASE", Some("observability"), false, false),
         config_entry("RUSH_CONFIG", Some("./rush.toml"), false, false),
         config_entry("RUSH_ALLOWED_ORIGINS", Some("same-origin"), false, false),
-        config_entry("SRE_AGENT_URL", Some("http://localhost:8081"), false, true),
+        config_entry("SRE_AGENT_URL", None, false, true),
+        config_entry("RUSH_QUERY_API_METRICS_TOKEN", None, true, false),
         config_entry("RUSH_SPOOL_DIR", Some("./data/spool"), false, false),
         config_entry("RUSH_BUFFER_BACKEND", Some("disk"), false, false),
         config_entry(

@@ -93,6 +93,10 @@ impl JobStore {
                 std::env::var("RUSH_BUFFER_S3_PREFIX").unwrap_or_else(|_| "ingest/".into());
             validate_separate_prefixes(&prefix, &ingest)?;
         }
+        let builder = crate::service_transport::secure_store(
+            builder,
+            crate::api_key_auth::production_mode(),
+        )?;
         Self::shared(Arc::new(builder.build()?), &prefix)
     }
 

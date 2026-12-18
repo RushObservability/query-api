@@ -7,6 +7,11 @@ use axum::{
 use serde_json::{Value, json};
 
 use crate::AppState;
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::sync::watch;
 
 #[derive(Debug)]
 struct AuthenticationPosture {
@@ -14,7 +19,6 @@ struct AuthenticationPosture {
     compatibility_override: bool,
     anonymous_query_tenants: Vec<String>,
     anonymous_ingest_tenants: Vec<String>,
-    query_failed: bool,
 }
 
 impl AuthenticationPosture {
@@ -22,120 +26,152 @@ impl AuthenticationPosture {
         !self.compatibility_override
             && self.anonymous_query_tenants.is_empty()
             && self.anonymous_ingest_tenants.is_empty()
-            && !self.query_failed
     }
 
     fn ready(&self) -> bool {
-        !self.query_failed && (!self.production || !self.compatibility_override)
+        !self.production || !self.compatibility_override
     }
 }
 
-async fn authentication_posture(state: &AppState) -> AuthenticationPosture {
-    let production = crate::api_key_auth::production_mode();
-    let compatibility_override = crate::api_key_auth::anonymous_default_requested();
-    match state.config_db.list_tenants().await {
-        Ok(tenants) => {
-            let mut anonymous_query_tenants = Vec::new();
-            let mut anonymous_ingest_tenants = Vec::new();
-            for (id, name, enabled, auth_required, _) in tenants {
-                if !enabled {
-                    continue;
-                }
-                if !auth_required {
-                    anonymous_query_tenants.push(name.clone());
-                }
-                match state
-                    .config_db
-                    .tenant_ingest_auth_required_checked(&id)
-                    .await
-                {
-                    Ok(Some(false)) => anonymous_ingest_tenants.push(name),
-                    Ok(Some(true)) => {}
-                    Ok(None) => {
-                        tracing::error!(tenant_id = %id, "tenant disappeared during health policy check");
-                        return AuthenticationPosture {
-                            production,
-                            compatibility_override,
-                            anonymous_query_tenants,
-                            anonymous_ingest_tenants,
-                            query_failed: true,
-                        };
-                    }
-                    Err(error) => {
-                        tracing::error!(tenant_id = %id, %error, "failed to inspect tenant ingest policy");
-                        return AuthenticationPosture {
-                            production,
-                            compatibility_override,
-                            anonymous_query_tenants,
-                            anonymous_ingest_tenants,
-                            query_failed: true,
-                        };
-                    }
-                }
-            }
-            AuthenticationPosture {
-                production,
-                compatibility_override,
-                anonymous_query_tenants,
-                anonymous_ingest_tenants,
-                query_failed: false,
-            }
+const REFRESH: Duration = Duration::from_secs(10);
+const MAX_AGE: Duration = Duration::from_secs(30);
+const MAX_NAMES: usize = 100;
+
+#[derive(clickhouse::Row, serde::Deserialize)]
+struct OpenTenant {
+    name: String,
+    open_query: u8,
+    open_ingest: u8,
+}
+
+#[derive(Debug)]
+struct Snapshot {
+    auth: AuthenticationPosture,
+    truncated: bool,
+    sampled: Instant,
+}
+
+#[derive(Clone)]
+pub struct Diagnostics {
+    snapshot: watch::Receiver<Option<Arc<Snapshot>>>,
+    scrape_token: Option<Arc<str>>,
+}
+
+async fn sample(db: &crate::clickhouse_config::ConfigDb) -> anyhow::Result<Snapshot> {
+    // One read per refresh, including the inherited ingest policy. Bound both
+    // the number and size of names retained in the diagnostics response.
+    let rows = db
+        .client
+        .query(
+            "SELECT leftUTF8(t.name, 256) AS name, toUInt8(t.auth_required = 0) AS open_query,
+                toUInt8(ifNull(a.required, t.auth_required) = 0) AS open_ingest
+         FROM config_tenants AS t FINAL
+         LEFT JOIN (SELECT tenant_id, toNullable(ingest_auth_required) AS required
+                    FROM config_tenant_ingest_auth FINAL WHERE is_deleted = 0) AS a
+           ON a.tenant_id = t.id
+         WHERE t.is_deleted = 0 AND t.enabled != 0 AND (open_query OR open_ingest)
+         ORDER BY t.id LIMIT ?
+         SETTINGS join_use_nulls = 0, use_query_cache = 0, max_execution_time = 4",
+        )
+        .bind(MAX_NAMES + 1)
+        .fetch_all::<OpenTenant>()
+        .await?;
+    let mut auth = AuthenticationPosture {
+        production: crate::api_key_auth::production_mode(),
+        compatibility_override: crate::api_key_auth::anonymous_default_requested(),
+        anonymous_query_tenants: vec![],
+        anonymous_ingest_tenants: vec![],
+    };
+    let truncated = rows.len() > MAX_NAMES;
+    for row in rows.into_iter().take(MAX_NAMES) {
+        if row.open_query != 0 {
+            auth.anonymous_query_tenants.push(row.name.clone());
         }
-        Err(error) => {
-            tracing::error!(%error, "failed to inspect tenant authentication posture");
-            AuthenticationPosture {
-                production,
-                compatibility_override,
-                anonymous_query_tenants: Vec::new(),
-                anonymous_ingest_tenants: Vec::new(),
-                query_failed: true,
-            }
+        if row.open_ingest != 0 {
+            auth.anonymous_ingest_tenants.push(row.name);
         }
+    }
+    Ok(Snapshot {
+        auth,
+        truncated,
+        sampled: Instant::now(),
+    })
+}
+
+impl Diagnostics {
+    pub fn start(
+        db: Arc<crate::clickhouse_config::ConfigDb>,
+        shutdown: crate::shutdown::ShutdownController,
+    ) -> anyhow::Result<Self> {
+        let scrape_token = std::env::var("RUSH_QUERY_API_METRICS_TOKEN").ok();
+        if let Some(value) = &scrape_token {
+            anyhow::ensure!(
+                value.len() >= 32 && value.bytes().all(|b| b.is_ascii_graphic()),
+                "RUSH_QUERY_API_METRICS_TOKEN must contain at least 32 visible ASCII characters without spaces"
+            );
+        }
+        let (tx, snapshot) = watch::channel(None);
+        tokio::spawn(async move {
+            loop {
+                let next = match tokio::time::timeout(Duration::from_secs(5), sample(&db)).await {
+                    Ok(Ok(snapshot)) => Some(Arc::new(snapshot)),
+                    Ok(Err(error)) => {
+                        tracing::error!(%error, "readiness policy refresh failed");
+                        None
+                    }
+                    Err(_) => {
+                        tracing::error!("readiness policy refresh timed out");
+                        None
+                    }
+                };
+                if tx.send(next).is_err() {
+                    break;
+                }
+                tokio::select! {
+                    _ = shutdown.wait_for_request() => break,
+                    _ = tx.closed() => break,
+                    _ = tokio::time::sleep(REFRESH) => {}
+                }
+            }
+        });
+        Ok(Self {
+            snapshot,
+            scrape_token: scrape_token.map(Arc::from),
+        })
+    }
+
+    fn fresh(&self) -> Option<Arc<Snapshot>> {
+        self.snapshot
+            .borrow()
+            .clone()
+            .filter(|s| s.sampled.elapsed() < MAX_AGE)
     }
 }
 
-pub async fn healthz(State(state): State<AppState>) -> Json<Value> {
-    let auth = authentication_posture(&state).await;
+pub async fn healthz() -> Json<Value> {
+    Json(json!({"status": "ok"}))
+}
+
+pub async fn diagnostics(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response, (StatusCode, String)> {
+    crate::handlers::users::require_admin(&state, &headers).await?;
+    let snapshot = state.diagnostics.fresh().ok_or((
+        StatusCode::SERVICE_UNAVAILABLE,
+        "diagnostics unavailable".into(),
+    ))?;
+    let auth = &snapshot.auth;
     let audit = state.audit.health();
     let secure = crate::row_policy_supported() && auth.secure() && audit.ready;
-    Json(json!({
-        "status": "ok",
-        "tenant_isolation": crate::tenant_isolation_status(),
-        "authentication": {
-            "environment": if auth.production { "production" } else { "development" },
-            "anonymous_default_compatibility": auth.compatibility_override,
-            "anonymous_query_tenants": auth.anonymous_query_tenants,
-            "anonymous_ingest_tenants": auth.anonymous_ingest_tenants,
-        },
-        "audit": {
-            "status": if audit.ready { "ok" } else { "degraded" },
-            "pending_events": audit.pending_events,
-            "pending_bytes": audit.pending_bytes,
-            "max_bytes": audit.max_bytes,
-            "write_failures": audit.write_failures,
-        },
-        "secure": secure,
-        "engines": crate::leader::status(),
-    }))
-}
-
-pub async fn readyz(State(state): State<AppState>) -> impl IntoResponse {
-    let auth = authentication_posture(&state).await;
-    let audit = state.audit.health();
-    let shutting_down = state.shutdown.is_requested();
-    let ready = !shutting_down && crate::tenant_isolation_ready() && auth.ready() && audit.ready;
-    let status = if ready {
-        StatusCode::OK
-    } else {
-        StatusCode::SERVICE_UNAVAILABLE
-    };
-    (
-        status,
+    Ok((
+        [(header::CACHE_CONTROL, "no-store")],
         Json(json!({
-            "status": if ready { "ready" } else if shutting_down { "draining" } else { "not_ready" },
-            "shutdown": shutting_down,
+            "shutdown": state.shutdown.is_requested(),
             "tenant_isolation": crate::tenant_isolation_status(),
             "authentication": {
+                "age_seconds": snapshot.sampled.elapsed().as_secs(),
+                "truncated": snapshot.truncated,
                 "environment": if auth.production { "production" } else { "development" },
                 "anonymous_default_compatibility": auth.compatibility_override,
                 "anonymous_query_tenants": auth.anonymous_query_tenants,
@@ -148,13 +184,61 @@ pub async fn readyz(State(state): State<AppState>) -> impl IntoResponse {
                 "max_bytes": audit.max_bytes,
                 "write_failures": audit.write_failures,
             },
-            "secure": crate::row_policy_supported() && auth.secure() && audit.ready,
+            "secure": secure,
+            "engines": crate::leader::status(),
         })),
     )
+        .into_response())
+}
+
+pub async fn readyz(State(state): State<AppState>) -> Response {
+    let shutting_down = state.shutdown.is_requested();
+    let ready = !shutting_down
+        && crate::tenant_isolation_ready()
+        && state.diagnostics.fresh().is_some_and(|s| s.auth.ready())
+        && state.audit.health().ready;
+    if ready {
+        Json(json!({"status": "ready"})).into_response()
+    } else {
+        crate::api_error::readiness_unavailable(shutting_down)
+    }
+}
+
+fn authorized_scrape(headers: &HeaderMap, configured: Option<&str>, production: bool) -> bool {
+    use subtle::ConstantTimeEq;
+    let Some(expected) = configured else {
+        return !production;
+    };
+    let mut values = headers.get_all(header::AUTHORIZATION).iter();
+    let Some((scheme, value)) = values
+        .next()
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split_once(' '))
+    else {
+        return false;
+    };
+    values.next().is_none()
+        && scheme.eq_ignore_ascii_case("bearer")
+        && bool::from(value.as_bytes().ct_eq(expected.as_bytes()))
+}
+
+pub async fn metrics(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if !authorized_scrape(
+        &headers,
+        state.diagnostics.scrape_token.as_deref(),
+        crate::api_key_auth::production_mode(),
+    ) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            [(header::WWW_AUTHENTICATE, "Bearer")],
+        )
+            .into_response();
+    }
+    self_metrics_response(&state)
 }
 
 /// Prometheus text exposition (0.0.4) of the process-global self-metrics registry,
-/// shared by the open `/metrics` scrape route and [`system_metrics`].
+/// shared by the `/metrics` scrape route and [`system_metrics`].
 pub fn self_metrics_response(state: &AppState) -> Response {
     let audit = state.audit.health();
     state.self_metrics.set_gauge(
@@ -206,7 +290,52 @@ pub async fn system_metrics(
 
 #[cfg(test)]
 mod tests {
-    use super::AuthenticationPosture;
+    use super::*;
+
+    #[test]
+    fn scrapers_must_present_one_dedicated_token() {
+        let mut h = HeaderMap::new();
+        assert!(!authorized_scrape(&h, None, true));
+        assert!(authorized_scrape(&h, None, false));
+        assert!(!authorized_scrape(&h, Some("abc"), false));
+        h.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer abc"),
+        );
+        assert!(authorized_scrape(&h, Some("abc"), true));
+        assert!(!authorized_scrape(&h, Some("abd"), true));
+        h.append(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer abc"),
+        );
+        assert!(!authorized_scrape(&h, Some("abc"), true));
+    }
+
+    #[test]
+    fn uninitialized_failed_and_old_snapshots_are_unready() {
+        let (tx, snapshot) = watch::channel(None);
+        let d = Diagnostics {
+            snapshot,
+            scrape_token: None,
+        };
+        assert!(d.fresh().is_none());
+        for age in [Duration::ZERO, MAX_AGE] {
+            tx.send(Some(Arc::new(Snapshot {
+                auth: AuthenticationPosture {
+                    production: true,
+                    compatibility_override: false,
+                    anonymous_ingest_tenants: vec![],
+                    anonymous_query_tenants: vec![],
+                },
+                truncated: false,
+                sampled: Instant::now() - age,
+            })))
+            .unwrap();
+            assert_eq!(d.fresh().is_some(), age < MAX_AGE);
+        }
+        tx.send(None).unwrap();
+        assert!(d.fresh().is_none());
+    }
 
     #[test]
     fn production_allows_explicit_tenant_open_modes_but_marks_them_insecure() {
@@ -215,7 +344,6 @@ mod tests {
             compatibility_override: false,
             anonymous_query_tenants: vec!["default".to_string()],
             anonymous_ingest_tenants: vec!["default".to_string()],
-            query_failed: false,
         };
         assert!(open_tenant.ready());
         assert!(!open_tenant.secure());
@@ -225,7 +353,6 @@ mod tests {
             compatibility_override: true,
             anonymous_query_tenants: Vec::new(),
             anonymous_ingest_tenants: Vec::new(),
-            query_failed: false,
         };
         assert!(!override_enabled.ready());
         assert!(!override_enabled.secure());
@@ -238,7 +365,6 @@ mod tests {
             compatibility_override: true,
             anonymous_query_tenants: vec!["default".to_string()],
             anonymous_ingest_tenants: vec!["default".to_string()],
-            query_failed: false,
         };
         assert!(posture.ready());
         assert!(!posture.secure());
@@ -251,7 +377,6 @@ mod tests {
             compatibility_override: false,
             anonymous_query_tenants: Vec::new(),
             anonymous_ingest_tenants: Vec::new(),
-            query_failed: false,
         };
         assert!(posture.ready());
         assert!(posture.secure());

@@ -10,6 +10,11 @@ pub const DEFAULT_URL: &str = "https://localhost:8443";
 
 /// Use the system trust store unless the operator supplies a private CA bundle.
 pub fn connect(url: &str) -> anyhow::Result<Client> {
+    crate::service_transport::check(
+        "CLICKHOUSE_URL",
+        url,
+        crate::api_key_auth::production_mode(),
+    )?;
     let Some(ca_file) = std::env::var_os("CLICKHOUSE_CA_FILE").filter(|path| !path.is_empty())
     else {
         return Ok(Client::default().with_url(url));

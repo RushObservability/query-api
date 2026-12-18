@@ -159,6 +159,19 @@ fn safe_server_error(status: StatusCode) -> (&'static str, &'static str) {
     }
 }
 
+/// A failed readiness probe has a fixed public status contract. Only these
+/// two literal bodies may bypass the normal 5xx error envelope.
+pub(crate) fn readiness_unavailable(draining: bool) -> Response {
+    let status = if draining { "draining" } else { "not_ready" };
+    let mut response = (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(serde_json::json!({"status": status})),
+    )
+        .into_response();
+    response.extensions_mut().insert(NormalizedPublicError);
+    response
+}
+
 fn normalize_server_error(mut response: Response, request_id: &str) -> Response {
     if response
         .extensions_mut()
@@ -363,6 +376,35 @@ mod tests {
         assert_eq!(value["error"]["code"], "rate_limited");
         assert_eq!(value["error"]["request_id"], id);
         assert!(!String::from_utf8_lossy(&bytes).contains("secret"));
+    }
+
+    #[tokio::test]
+    async fn readiness_failure_preserves_only_the_probe_status() {
+        for (draining, expected) in [(false, "not_ready"), (true, "draining")] {
+            let app = Router::new()
+                .route(
+                    "/readyz",
+                    get(move || async move { readiness_unavailable(draining) }),
+                )
+                .layer(axum::middleware::from_fn(public_error_middleware));
+            let response = app
+                .oneshot(
+                    Request::builder()
+                        .uri("/readyz")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            let body = axum::body::to_bytes(response.into_body(), 128)
+                .await
+                .unwrap();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+                serde_json::json!({"status": expected})
+            );
+        }
     }
 
     #[tokio::test]

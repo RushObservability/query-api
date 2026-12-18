@@ -49,6 +49,7 @@ pub mod rum_rollup;
 pub mod saml;
 pub mod self_metrics;
 mod service_tags;
+mod service_transport;
 pub mod shutdown;
 pub mod siem_engine;
 pub mod slo_engine;
@@ -330,6 +331,7 @@ pub struct AppState {
     /// the ingest path, and engine loops; rendered at the open `GET /metrics` endpoint
     /// and self-ingested into our own metrics tables by the stats engine each tick.
     pub self_metrics: Arc<self_metrics::SelfMetrics>,
+    pub diagnostics: handlers::health::Diagnostics,
     /// Live-reconfigurable workload admission and ClickHouse query budgets.
     pub query_governor: Arc<query_governor::QueryGovernor>,
     /// Expiring tenant-scoped asynchronous export objects and progress state.
