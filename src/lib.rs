@@ -18,6 +18,7 @@ pub mod eval_state;
 pub mod github_repository_policy;
 pub mod handlers;
 pub mod ingest_limits;
+pub mod ingest_rate;
 pub mod instrumentation_score;
 pub mod integrations;
 pub mod internal_auth;
@@ -318,8 +319,9 @@ pub struct AppState {
     pub login_ip_limit_per_minute: u32,
     /// Only direct peers in these networks may supply client forwarding headers.
     pub trusted_proxy_cidrs: Arc<Vec<String>>,
-    /// Per ingest-key fixed-window request limiter: key id -> (count, window start).
-    pub ingest_key_limiter: Arc<DashMap<String, (u64, Instant)>>,
+    pub ingest_key_limiter: Arc<ingest_rate::IngestRate>,
+    /// Session-only browser telemetry is not an ingest-key grant.
+    pub frontend_telemetry_limiter: Arc<DashMap<String, (u64, Instant)>>,
     /// Tamper-evident audit log writer (hash-chained, serialized). Shared.
     pub audit: Arc<audit::AuditLogger>,
     /// In-process system-health self-metrics registry. Updated on the HTTP hot path,

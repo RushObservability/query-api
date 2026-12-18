@@ -55,7 +55,7 @@ pub async fn ingest(
         ));
     }
     if let Err(retry_after) = consume_rate_limits(
-        &state.ingest_key_limiter,
+        &state.frontend_telemetry_limiter,
         &identity.actor_id,
         &tenant.tenant_id,
         Instant::now(),

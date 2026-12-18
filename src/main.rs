@@ -1849,7 +1849,8 @@ const INGEST_RETRY_AFTER_SECS: u64 = 10;
 /// OTel exporters honour `Retry-After` on 429/503, so every ingest overload
 /// response gets one unless the rejecting layer already set a better value.
 async fn ingest_retry_after_middleware(req: Request, next: Next) -> Response {
-    let is_ingest = ingest_signal_for_route(req.method(), req.uri().path()).is_some();
+    let is_ingest = ingest_signal_for_route(req.method(), req.uri().path()).is_some()
+        || req.uri().path() == "/api/v1/frontend/telemetry";
     let mut resp = next.run(req).await;
     if is_ingest {
         add_default_retry_after(&mut resp);
@@ -1868,25 +1869,6 @@ fn add_default_retry_after(resp: &mut Response) {
             HeaderValue::from(INGEST_RETRY_AFTER_SECS),
         );
     }
-}
-
-/// Fixed one-minute window per key. `Err` carries the seconds until it resets.
-fn consume_ingest_rate_limit(state: &AppState, key_id: &str, limit: u64) -> Result<(), u64> {
-    let now = std::time::Instant::now();
-    let mut entry = state
-        .ingest_key_limiter
-        .entry(key_id.to_string())
-        .or_insert((0, now));
-    let elapsed = entry.1.elapsed();
-    if elapsed >= std::time::Duration::from_secs(60) {
-        *entry = (1, now);
-        return Ok(());
-    }
-    if entry.0 >= limit {
-        return Err(60 - elapsed.as_secs());
-    }
-    entry.0 += 1;
-    Ok(())
 }
 
 fn should_reject_frontend_telemetry(
@@ -2387,9 +2369,21 @@ async fn enforce_tenant_auth_middleware(
                         .into_response();
                 }
             }
-            if let Err(retry_after) =
-                consume_ingest_rate_limit(&state, &grant.id, grant.rate_limit_per_minute)
+            if let Err(rejection) = state
+                .ingest_key_limiter
+                .consume(&grant.id, grant.rate_limit_per_minute)
+                .await
             {
+                let rush_api::ingest_rate::Rejection::Limited(retry_after) = rejection else {
+                    state
+                        .ingest_limits
+                        .record_rejection(ingest_source_for_route(&path), "rate_store");
+                    return (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "ingest rate check unavailable",
+                    )
+                        .into_response();
+                };
                 audit_api_key_denial(
                     &state,
                     req.headers(),
@@ -2444,6 +2438,28 @@ async fn enforce_tenant_auth_middleware(
             .config_db
             .api_key_cache
             .remember(pending, grant, &policy, signal);
+    }
+    let frontend = path == "/api/v1/frontend/telemetry";
+    if method != Method::GET && method != Method::HEAD && (ingest_signal.is_some() || frontend) {
+        let (source, cap) = if frontend {
+            ("rum", handlers::frontend_telemetry::MAX_BODY_BYTES)
+        } else {
+            (
+                ingest_source_for_route(&path),
+                state.ingest_limits.max_compressed_bytes,
+            )
+        };
+        let owner = rush_api::request_auth::ingest_policy(&tenant_id)
+            .map(|p| p.id)
+            .unwrap_or(tenant_id);
+        return match state
+            .ingest_limits
+            .buffer_request(req, source, &owner, cap)
+            .await
+        {
+            Ok(buffered) => next.run(buffered).await,
+            Err(error) => error.into_response(),
+        };
     }
     next.run(req).await
 }
@@ -3578,15 +3594,18 @@ async fn main() -> anyhow::Result<()> {
         });
     }
 
-    let ingest_key_limiter: std::sync::Arc<dashmap::DashMap<String, (u64, std::time::Instant)>> =
+    let ingest_key_limiter = Arc::new(rush_api::ingest_rate::IngestRate::open(&config_db).await?);
+    let frontend_telemetry_limiter: Arc<dashmap::DashMap<String, (u64, std::time::Instant)>> =
         std::sync::Arc::new(dashmap::DashMap::new());
 
     {
-        let limiter = ingest_key_limiter.clone();
+        let limiter = frontend_telemetry_limiter.clone();
+        let keys = ingest_key_limiter.clone();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
             loop {
                 interval.tick().await;
+                keys.cleanup().await;
                 limiter.retain(|_, (_, started)| {
                     started.elapsed() < std::time::Duration::from_secs(60)
                 });
@@ -3635,6 +3654,7 @@ async fn main() -> anyhow::Result<()> {
         login_ip_limit_per_minute,
         trusted_proxy_cidrs,
         ingest_key_limiter,
+        frontend_telemetry_limiter,
         audit,
         self_metrics,
         query_governor,
