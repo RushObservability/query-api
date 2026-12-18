@@ -151,13 +151,30 @@ done
 echo "Release security gate: make security"
 make security
 
-# shortcut: scans only this machine's architecture; amd64 on Apple Silicon would
-# compile Rust under emulation. Both images share the base images and Cargo.lock.
-scan_image="rush-api-release-scan:${version}"
-echo "Release security gate: image scan ($(uname -m))"
-docker build --tag "$scan_image" "$build_context"
-trivy image --quiet --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 "$scan_image"
-docker image rm "$scan_image" >/dev/null
+# Scan each finished image, including the OpenSSL libraries copied from Wolfi.
+# Use archives so a dry run doesn't tag, replace or remove any local images.
+(
+  scan_dir="$(mktemp -d "${TMPDIR:-/tmp}/rush-api-scan.XXXXXX")"
+  trap 'rm -rf "$scan_dir"' EXIT
+  platforms=linux/amd64,linux/arm64
+  if [[ "$release_candidate" == "1" ]]; then
+    platforms="$rc_platforms"
+  fi
+  IFS=, read -r -a targets <<< "$platforms"
+  failed=0
+  for platform in "${targets[@]}"; do
+    echo "Release security gate: image scan ($platform)"
+    archive="$scan_dir/image-${platform//\//-}.tar"
+    docker buildx build --platform "$platform" --output "type=docker,dest=$archive" "$build_context"
+    # Report every severity, then apply the existing fixable high/critical gate.
+    trivy image --quiet --scanners vuln --input "$archive"
+    if ! trivy image --quiet --skip-db-update --scanners vuln --severity HIGH,CRITICAL \
+      --ignore-unfixed --exit-code 1 --input "$archive"; then
+      failed=1
+    fi
+  done
+  exit "$failed"
+)
 
 if [[ "$dry_run" == "1" ]]; then
   echo "Dry run complete. No files, branches, commits, images, or pull requests were changed."

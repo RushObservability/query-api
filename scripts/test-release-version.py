@@ -37,9 +37,14 @@ class ReleaseVersionTests(unittest.TestCase):
         if tags:
             git(work, "tag", "-d", *tags)  # the script must fetch them
         stubs.mkdir()
-        for tool in ["cargo", "gh", "cargo-audit", "cargo-deny", "rg", "trivy"]:
+        for tool in ["cargo", "gh", "cargo-audit", "cargo-deny", "rg", "gitleaks"]:
             (stubs / tool).write_text("#!/bin/sh\nexit 0\n")
         (stubs / "docker").write_text(DOCKER_STUB)
+        (stubs / "trivy").write_text("""#!/bin/sh
+echo "trivy $*" >> "$DOCKER_LOG"
+case "$*" in *--exit-code*) exit "${SCAN_RESULT:-0}" ;; esac
+exit 0
+""")
         (stubs / "make").write_text(f"#!/bin/sh\nexit {0 if publish else STOP}\n")
         for stub in stubs.iterdir():
             stub.chmod(0o755)
@@ -80,12 +85,12 @@ class ReleaseVersionTests(unittest.TestCase):
             run = self.run_release(tmp, ["v0.1.8", "v0.1.9-rc.1"], publish=True, RC="1")
             self.assertEqual(run.returncode, 0, run.stderr)
             calls = (tmp / "docker.log").read_text()
-            push = next(l for l in calls.splitlines() if l.startswith("docker buildx build"))
+            push = next(l for l in calls.splitlines() if l.startswith("docker buildx build") and "--push" in l)
             self.assertIn("--platform linux/amd64,linux/arm64", push)
             self.assertIn("--tag ghcr.io/rushobservability/query-api:0.1.9-rc.2", push)
             self.assertIn("--push", push)
-            # Both the scan build and the push saw the candidate version; the checkout did not change.
-            self.assertEqual(calls.count('version = "0.1.9-rc.2"'), 4)
+            # Both scan builds and the push saw the candidate version; the checkout did not change.
+            self.assertEqual(calls.count('version = "0.1.9-rc.2"'), 6)
             self.assertIn('version = "0.1.8"', (tmp / "work/Cargo.toml").read_text())
             self.assertEqual(git(tmp / "work", "status", "--porcelain"), "")
             head = git(tmp / "work", "rev-parse", "HEAD").strip()
@@ -98,9 +103,43 @@ class ReleaseVersionTests(unittest.TestCase):
             run = self.run_release(tmp, ["v0.1.8"], publish=True, RC="1", DRY_RUN="1")
             self.assertEqual(run.returncode, 0, run.stderr)
             calls = (tmp / "docker.log").read_text()
-            self.assertIn("docker build --tag rush-api-release-scan:0.1.9-rc.1", calls)
-            self.assertNotIn("docker buildx build", calls)
+            for arch in ("amd64", "arm64"):
+                self.assertIn(f"docker buildx build --platform linux/{arch} --output type=docker", calls)
+            self.assertEqual(calls.count("trivy image --quiet --scanners vuln --input"), 2)
+            self.assertEqual(calls.count("--severity HIGH,CRITICAL --ignore-unfixed --exit-code 1"), 2)
+            self.assertNotIn("--push", calls)
             self.assertEqual(git(tmp / "origin.git", "tag", "--list"), "v0.1.8\n")
+
+    def test_blocking_findings_prevent_publication_after_both_scans(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            run = self.run_release(tmp, ["v0.1.8"], publish=True, RC="1", SCAN_RESULT="1")
+            self.assertNotEqual(run.returncode, 0)
+            calls = (tmp / "docker.log").read_text()
+            self.assertEqual(calls.count("--exit-code 1"), 2)
+            self.assertNotIn("--push", calls)
+            self.assertEqual(git(tmp / "origin.git", "tag", "--list"), "v0.1.8\n")
+
+    def test_stable_dry_run_checks_both_architectures(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            run = self.run_release(tmp, ["v0.1.8"], publish=True, DRY_RUN="1")
+            self.assertEqual(run.returncode, 0, run.stderr)
+            calls = (tmp / "docker.log").read_text()
+            self.assertIn("image-linux-amd64.tar", calls)
+            self.assertIn("image-linux-arm64.tar", calls)
+            self.assertEqual(calls.count("--exit-code 1"), 2)
+            self.assertNotIn("--push", calls)
+
+    def test_candidate_scans_only_selected_platforms(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            run = self.run_release(tmp, ["v0.1.8"], publish=True, RC="1", DRY_RUN="1", PLATFORMS="linux/arm64")
+            self.assertEqual(run.returncode, 0, run.stderr)
+            calls = (tmp / "docker.log").read_text()
+            self.assertIn("--platform linux/arm64", calls)
+            self.assertNotIn("linux/amd64", calls)
+            self.assertEqual(calls.count("--exit-code 1"), 1)
 
 
 if __name__ == "__main__":
