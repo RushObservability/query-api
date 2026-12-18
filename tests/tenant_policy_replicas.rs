@@ -4,8 +4,9 @@ use rush_api::clickhouse_config::{ConfigDb, TenantNameConflict};
 async fn replicas() -> anyhow::Result<(ConfigDb, ConfigDb)> {
     let url = std::env::var("RUSH_TEST_CLICKHOUSE_URL")?;
     anyhow::ensure!(std::env::var("RUSH_QUERY_API_REPLICAS")? == "2");
-    let first = ConfigDb::open(&url, "default", "").await?;
-    let second = ConfigDb::open(&url, "default", "").await?;
+    let password = std::env::var("RUSH_TEST_CLICKHOUSE_PASSWORD").unwrap_or_default();
+    let first = ConfigDb::open(&url, "default", &password).await?;
+    let second = ConfigDb::open(&url, "default", &password).await?;
     Ok((first, second))
 }
 
