@@ -17,6 +17,7 @@ struct CountRow {
 
 fn client(url: &str, database: &str, user: &str, password: &str) -> Client {
     Client::default()
+        .with_validation(false)
         .with_url(url)
         .with_database(database)
         .with_user(user)
@@ -51,6 +52,7 @@ async fn row_policy_blocks_cross_tenant_query_shapes() -> anyhow::Result<()> {
         .await?;
 
     rush_api::migrations::verify_row_policies(&admin, &read, &read_user).await?;
+    rush_api::verify_read_grants(&admin, &read, &read_user).await?;
     rush_api::mark_row_policy_enforced();
 
     let query_shapes = [
@@ -114,8 +116,96 @@ async fn row_policy_blocks_cross_tenant_query_shapes() -> anyhow::Result<()> {
              WHERE signal = 'policy_probe'",
         )
         .fetch_one::<CountRow>()
-        .await?;
-    assert_eq!(missing.count, 0);
+        .await;
+    match missing {
+        Ok(row) => assert_eq!(row.count, 0),
+        // ClickHouse 26.10 fails the query outright when a custom setting
+        // was never sent. Other errors must not mask a broken test.
+        Err(clickhouse::error::Error::BadResponse(reason))
+            if reason.contains("UNKNOWN_SETTING") && reason.contains("rush_tenant_id") => {}
+        Err(error) => return Err(error.into()),
+    }
 
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "creates users and roles on a disposable ClickHouse"]
+async fn reader_grants_cover_direct_nested_and_inactive_roles() -> anyhow::Result<()> {
+    let url = std::env::var("RUSH_TEST_CLICKHOUSE_URL")?;
+    let password = std::env::var("RUSH_TEST_CLICKHOUSE_PASSWORD").unwrap_or_default();
+    let admin = client(&url, "default", "default", &password);
+    rush_api::migrations::run(&url, "default", &password, &Default::default()).await?;
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let user = format!("reader_{suffix}");
+    let outer = format!("outer_{suffix}");
+    let inner = format!("inner_{suffix}");
+    let secret = uuid::Uuid::new_v4().simple().to_string();
+    let read = client(&url, "observability", &user, &secret);
+    admin
+        .query(&format!(
+            "CREATE USER {user} IDENTIFIED WITH sha256_password BY ?"
+        ))
+        .bind(&secret)
+        .execute()
+        .await?;
+    for sql in [
+        format!("CREATE ROLE {outer}"),
+        format!("CREATE ROLE {inner}"),
+        format!("GRANT SELECT ON observability.logs TO {inner}"),
+        format!("GRANT {inner} TO {outer}"),
+        format!("GRANT {outer} TO {user}"),
+        format!("GRANT SELECT ON observability.`.inner_id.`* TO {user}"),
+    ] {
+        admin.query(&sql).execute().await?;
+    }
+    rush_api::migrations::apply_row_policies(&admin, &user).await?;
+    rush_api::verify_read_grants(&admin, &read, &user).await?;
+    for (grant, grantee) in [
+        ("INSERT ON observability.logs", &user),
+        ("SELECT ON observability.config_users", &inner),
+        ("SELECT ON observability.spans*", &outer),
+        ("SELECT ON observability.*", &user),
+        ("SELECT ON other.logs", &user),
+        ("ALTER DELETE ON observability.logs", &inner),
+    ] {
+        admin
+            .query(&format!("GRANT {grant} TO {grantee}"))
+            .execute()
+            .await?;
+        assert!(
+            rush_api::verify_read_grants(&admin, &read, &user)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("unsafe"),
+            "{grant}"
+        );
+        admin
+            .query(&format!("REVOKE {grant} FROM {grantee}"))
+            .execute()
+            .await?;
+    }
+    admin
+        .query(&format!("SET DEFAULT ROLE NONE TO {user}"))
+        .execute()
+        .await?;
+    rush_api::verify_read_grants(&admin, &read, &user).await?;
+    admin
+        .query(&format!(
+            "GRANT SELECT ON observability.logs TO {inner} WITH GRANT OPTION"
+        ))
+        .execute()
+        .await?;
+    assert!(
+        rush_api::verify_read_grants(&admin, &read, &user)
+            .await
+            .is_err()
+    );
+    admin.query(&format!("DROP USER {user}")).execute().await?;
+    admin
+        .query(&format!("DROP ROLE {outer}, {inner}"))
+        .execute()
+        .await?;
     Ok(())
 }

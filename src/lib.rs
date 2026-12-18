@@ -41,6 +41,7 @@ pub mod promql;
 pub mod quality_engine;
 pub mod query_builder;
 pub mod query_governor;
+mod reader_grants;
 pub mod request_auth;
 pub mod retention_enforcer;
 pub mod rollup;
@@ -165,7 +166,8 @@ pub async fn probe_row_policy_support(ch: &Client) -> anyhow::Result<()> {
 /// Verify the tenant read principal cannot read tables outside row-policy
 /// scope, so a read-path SQL bug cannot reach config or audit data.
 /// `audit_events` has no row policy and must stay unreadable by this user.
-pub async fn verify_read_grants(read: &Client) -> anyhow::Result<()> {
+pub async fn verify_read_grants(admin: &Client, read: &Client, user: &str) -> anyhow::Result<()> {
+    reader_grants::verify(admin, read, user).await?;
     #[derive(clickhouse::Row, serde::Deserialize)]
     #[allow(dead_code)]
     struct Probe {
