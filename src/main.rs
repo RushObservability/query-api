@@ -2789,6 +2789,21 @@ async fn main() -> anyhow::Result<()> {
     let async_insert = clickhouse_boolean_option("RUSH_CLICKHOUSE_ASYNC_INSERT", "1")?;
     let wait_for_async_insert =
         clickhouse_boolean_option("RUSH_CLICKHOUSE_WAIT_FOR_ASYNC_INSERT", "0")?;
+    // Larger server-side buffers for telemetry inserts only (see
+    // async_insert_buffer_settings); config, audit and usage writes keep
+    // ClickHouse's adaptive timeout.
+    let ingest_async_settings = if async_insert == "1" {
+        rush_api::clickhouse_client::async_insert_buffer_settings(
+            std::env::var("RUSH_CLICKHOUSE_ASYNC_INSERT_BUSY_TIMEOUT_MS")
+                .ok()
+                .as_deref(),
+            std::env::var("RUSH_CLICKHOUSE_ASYNC_INSERT_MAX_DATA_SIZE")
+                .ok()
+                .as_deref(),
+        )?
+    } else {
+        Vec::new()
+    };
     // clickhouse 0.14+ validates fetched rows against column types by default;
     // every client keeps the plain RowBinary reads this service was written for.
     let admin_ch = rush_api::clickhouse_client::connect(&clickhouse_url)?
@@ -3441,7 +3456,12 @@ async fn main() -> anyhow::Result<()> {
         run_replayer,
         require_object_store,
     )?;
-    let writer = ChWriter::new(admin_ch.clone(), buffer).with_metrics(self_metrics.clone());
+    let ingest_ch = ingest_async_settings
+        .into_iter()
+        .fold(admin_ch.clone(), |ch, (name, value)| {
+            ch.with_setting(name, value)
+        });
+    let writer = ChWriter::new(ingest_ch, buffer).with_metrics(self_metrics.clone());
     let replayer_handle = if drain_only || run_replayer {
         Some(writer.clone().spawn_replayer(shutdown_controller.clone()))
     } else {
