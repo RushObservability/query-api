@@ -117,6 +117,7 @@ impl ObjectStoreSpool {
         }
         // Path-style addressing for MinIO/S3-compatibles.
         b = b.with_virtual_hosted_style_request(false);
+        let b = crate::service_transport::secure_store(b, crate::api_key_auth::production_mode())?;
         let store: Arc<dyn ObjectStore> = Arc::new(b.build()?);
         Self::open(store, prefix, max_bytes).await
     }

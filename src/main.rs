@@ -519,12 +519,6 @@ fn http_method_label(method: &axum::http::Method) -> &'static str {
     }
 }
 
-/// Open `GET /metrics` handler: renders the self-metrics registry as Prometheus text
-/// exposition (version 0.0.4). No auth — same posture as `/healthz`.
-async fn metrics_handler(State(state): State<AppState>) -> Response {
-    handlers::health::self_metrics_response(&state)
-}
-
 /// Middleware that resolves the tenant for every request. Methods checked in
 /// priority order:
 ///
@@ -593,7 +587,11 @@ async fn tenant_middleware_scoped(state: AppState, mut req: Request, next: Next)
     let session_token: Option<String> = handlers::auth::extract_session_cookie(req.headers());
     let internal_sre = rush_api::internal_auth::sre_agent_token_matches(req.headers());
 
-    let resolution = if internal_sre {
+    // Probe and scrape credentials are independent of tenants. Never look
+    // up a scraper bearer token as a tenant API key.
+    let resolution = if matches!(req.uri().path(), "/healthz" | "/readyz" | "/metrics") {
+        TenantResolution::anonymous("default")
+    } else if internal_sre {
         let Some(tenant) = rush_tenant.as_deref().map(str::trim) else {
             return (
                 StatusCode::BAD_REQUEST,
@@ -2705,6 +2703,7 @@ async fn main() -> anyhow::Result<()> {
         production,
     )
     .map_err(anyhow::Error::msg)?;
+    handlers::sre_proxy::validate_transport()?;
     let api_key_secret = std::env::var("RUSH_API_KEY_SECRET").ok();
     rush_api::handlers::auth::validate_cookie_security()
         .map_err(|error| anyhow::anyhow!("invalid cookie security configuration: {error}"))?;
@@ -3622,6 +3621,10 @@ async fn main() -> anyhow::Result<()> {
 
     let shutdown_audit = audit.clone();
     let state = AppState {
+        diagnostics: handlers::health::Diagnostics::start(
+            config_db.clone(),
+            shutdown_controller.clone(),
+        )?,
         ch,
         admin_ch,
         writer,
@@ -4405,8 +4408,8 @@ async fn main() -> anyhow::Result<()> {
         .route("/healthz", get(handlers::health::healthz))
         .route("/readyz", get(handlers::health::readyz))
         .route("/shutdown", post(handlers::shutdown::shutdown))
-        // System-health self-metrics (Prometheus exposition). OPEN — no auth, like /healthz.
-        .route("/metrics", get(metrics_handler))
+        .route("/metrics", get(handlers::health::metrics))
+        .route("/api/v1/system/diagnostics", get(handlers::health::diagnostics))
         // The same metrics for the admin Capacity page, admin session required.
         .route("/api/v1/system/metrics", get(handlers::health::system_metrics))
         // Catch-all for unmatched DD agent paths (debug logging)
@@ -6316,6 +6319,7 @@ mod tenant_auth_tests {
             "/api/v1/parse-query",
             "/api/v1/parse-promql",
             "/api/v1/system/metrics",
+            "/api/v1/system/diagnostics",
         ] {
             assert!(!allows_unauthenticated_tenant_request(&Method::GET, path));
         }
