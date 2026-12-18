@@ -30,3 +30,5 @@ The Capacity page still uses the admin session at `/api/v1/system/metrics`.
   the return path to Query API too. The proxy refuses redirects.
 - Use `RUSH_ENVIRONMENT=development` only for local, isolated HTTP services.
   Leaving it unset selects production.
+
+For audit disk limits, Prometheus rules and recovery steps, see [Audit outbox monitoring and recovery](audit-recovery.md).

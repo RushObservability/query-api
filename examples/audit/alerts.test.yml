@@ -1,0 +1,72 @@
+rule_files:
+  - alerts.yml
+evaluation_interval: 1m
+tests:
+  - interval: 1m
+    input_series:
+      - series: 'rush_audit_outbox_events{instance="full"}'
+        values: '0+1x8'
+      - series: 'rush_audit_outbox_events{instance="draining"}'
+        values: '8-1x8'
+      - series: 'rush_audit_outbox_bytes{instance="full"}'
+        values: '80+0x8'
+      - series: 'rush_audit_outbox_max_bytes{instance="full"}'
+        values: '100+0x8'
+      - series: 'rush_audit_disk_available_bytes{instance="full"}'
+        values: '33554432+0x8'
+      - series: 'rush_audit_disk_reserve_bytes{instance="full"}'
+        values: '16777216+0x8'
+      - series: 'rush_audit_write_failures_total{instance="retrying"}'
+        values: '0+1x8'
+      - series: 'rush_audit_unconfirmed_events_total{instance="retrying"}'
+        values: '0+0x8'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: RushAuditBacklogGrowing
+        exp_alerts:
+          - exp_labels: {instance: full, severity: warning}
+            exp_annotations:
+              summary: Audit events are arriving faster than replay can deliver them.
+      - eval_time: 8m
+        alertname: RushAuditOutboxNearCapacity
+        exp_alerts:
+          - exp_labels: {instance: full, severity: warning}
+            exp_annotations:
+              summary: The audit outbox has used at least 80% of its payload limit.
+      - eval_time: 8m
+        alertname: RushAuditDiskLow
+        exp_alerts:
+          - exp_labels: {instance: full, severity: warning}
+            exp_annotations:
+              summary: The audit volume has at most 16 MiB above its disk reserve.
+      - eval_time: 8m
+        alertname: RushAuditWriteFailure
+        exp_alerts:
+          - exp_labels: {instance: retrying, severity: warning}
+            exp_annotations:
+              summary: Check audit storage and ClickHouse delivery on this replica.
+      - eval_time: 8m
+        alertname: RushAuditEventUnconfirmed
+        exp_alerts: []
+  - interval: 1m
+    input_series:
+      - series: 'rush_audit_unconfirmed_events_total{instance="startup"}'
+        values: '1+0x20'
+      - series: 'rush_audit_unconfirmed_events_total{instance="running"}'
+        values: '0+0x15 1+0x20'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: RushAuditEventUnconfirmed
+        exp_alerts:
+          - exp_labels: {instance: startup, severity: critical}
+            exp_annotations:
+              summary: Audit persistence was not confirmed. Investigate a possible gap immediately.
+      - eval_time: 17m
+        alertname: RushAuditEventUnconfirmed
+        exp_alerts:
+          - exp_labels: {instance: running, severity: critical}
+            exp_annotations:
+              summary: Audit persistence was not confirmed. Investigate a possible gap immediately.
+      - eval_time: 32m
+        alertname: RushAuditEventUnconfirmed
+        exp_alerts: []
