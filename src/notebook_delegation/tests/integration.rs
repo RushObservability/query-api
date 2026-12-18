@@ -53,6 +53,8 @@ async fn delegated_access_rechecks_sessions_roles_keys_and_private_ownership() -
         &db_password,
     )
     .await?;
+    // ConfigDb::open runs migrations. The API creates this tenant separately.
+    db.ensure_default_tenant().await?;
     let suffix = uuid::Uuid::new_v4().to_string();
     let name = format!("notebook-writer-{suffix}");
     let password = uuid::Uuid::new_v4().to_string();
@@ -231,6 +233,8 @@ async fn delegated_session_acts_in_the_request_tenant() -> anyhow::Result<()> {
         &db_password,
     )
     .await?;
+    // ConfigDb::open runs migrations. The API creates this tenant separately.
+    db.ensure_default_tenant().await?;
     let suffix = uuid::Uuid::new_v4().simple().to_string();
     let acme = format!("acme-{suffix}");
     db.create_tenant(&acme, &acme, true, true).await?;

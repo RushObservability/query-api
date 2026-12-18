@@ -150,6 +150,8 @@ for gate_tool in cargo-audit cargo-deny python3 rg docker trivy gitleaks; do
 done
 echo "Release security gate: make security"
 make security
+echo "Release security gate: isolated ClickHouse regressions"
+make release-integration
 
 # Scan each finished image, including the OpenSSL libraries copied from Wolfi.
 # Use archives so a dry run doesn't tag, replace or remove any local images.
