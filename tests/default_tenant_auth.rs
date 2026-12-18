@@ -17,7 +17,9 @@ fn production_refuses_anonymous_override_before_connecting_to_clickhouse() {
 #[ignore = "requires an empty disposable ClickHouse with the anonymous override unset"]
 async fn bootstrap_locks_both_policies_and_preserves_independent_upgrade_choices()
 -> anyhow::Result<()> {
-    let db = ConfigDb::open(&std::env::var("RUSH_TEST_CLICKHOUSE_URL")?, "default", "").await?;
+    let url = std::env::var("RUSH_TEST_CLICKHOUSE_URL")?;
+    let password = std::env::var("RUSH_TEST_CLICKHOUSE_PASSWORD").unwrap_or_default();
+    let db = ConfigDb::open(&url, "default", &password).await?;
     assert!(db.ensure_default_tenant().await?);
     assert_eq!(
         db.tenant_auth_required_checked("default").await?,
