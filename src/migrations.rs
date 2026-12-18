@@ -161,6 +161,19 @@ const LOG_BODY_NGRAM_INDEX_NAME: &str = "idx_body_ngram_g4";
 const LOG_BODY_NGRAM_INDEX_DDL: &str = "ALTER TABLE observability.logs ADD INDEX IF NOT EXISTS \
      idx_body_ngram_g4 lower(Body) TYPE ngrambf_v1(4, 32768, 3, 0) GRANULARITY 4";
 const LEGACY_LOG_BODY_NGRAM_INDEXES: &[&str] = &["idx_body_ngram"];
+/// `off` drops the logs n-gram substring index on ClickHouse 26.2+, where the
+/// `text` index still serves whole-word search. Building it is about 30% of a
+/// logs part write; without it `*substring*` searches scan Body unpruned.
+const NGRAM_INDEX_ENV: &str = "RUSH_LOGS_NGRAM_INDEX";
+
+/// `RUSH_LOGS_NGRAM_INDEX`: on (default) or off. None for an unrecognized value.
+fn ngram_index_switch(value: Option<&str>) -> Option<bool> {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("" | "on" | "true" | "1" | "yes") => Some(true),
+        Some("off" | "false" | "0" | "no") => Some(false),
+        Some(_) => None,
+    }
+}
 
 const PROFILE_SAMPLE_TYPE_UPGRADE: &str =
     "ADD COLUMN IF NOT EXISTS profile_type LowCardinality(String) DEFAULT 'cpu' AFTER pod";
@@ -544,10 +557,10 @@ SETTINGS index_granularity = 8192, ttl_only_drop_parts = 1",
     INDEX idx_severity SeverityText TYPE set(8) GRANULARITY 4,
     INDEX idx_source_ip mat_source_ip TYPE bloom_filter(0.01) GRANULARITY 1,
     INDEX idx_user_id mat_user_id TYPE bloom_filter(0.01) GRANULARITY 1,
-    INDEX idx_res_attr_key mapKeys(ResourceAttributes) TYPE bloom_filter(0.01) GRANULARITY 1,
-    INDEX idx_res_attr_value mapValues(ResourceAttributes) TYPE bloom_filter(0.01) GRANULARITY 1,
-    INDEX idx_log_attr_key mapKeys(LogAttributes) TYPE bloom_filter(0.01) GRANULARITY 1,
-    INDEX idx_log_attr_value mapValues(LogAttributes) TYPE bloom_filter(0.01) GRANULARITY 1
+    INDEX idx_res_attr_key_g4 mapKeys(ResourceAttributes) TYPE bloom_filter(0.01) GRANULARITY 4,
+    INDEX idx_res_attr_value_g4 mapValues(ResourceAttributes) TYPE bloom_filter(0.01) GRANULARITY 4,
+    INDEX idx_log_attr_key_g4 mapKeys(LogAttributes) TYPE bloom_filter(0.01) GRANULARITY 4,
+    INDEX idx_log_attr_value_g4 mapValues(LogAttributes) TYPE bloom_filter(0.01) GRANULARITY 4
 )
 ENGINE = MergeTree
 PARTITION BY TimestampDate
@@ -1309,6 +1322,7 @@ pub fn spawn_maintenance(
         apply_log_schema_optimizations(&client).await;
         apply_log_service_projection(&client).await;
         apply_skip_indexes(&client).await;
+        apply_log_attr_index_granularity(&client).await;
         tracing::info!("background maintenance tasks complete");
     });
     Ok(())
@@ -1547,27 +1561,98 @@ async fn apply_log_service_projection(client: &Client) {
 /// and only drop superseded indexes once the desired one exists. A drop-then-create
 /// order would, on a version where the create fails, leave the table with NO search
 /// index — turning every free-text query into a full scan.
-async fn apply_skip_indexes(client: &Client) {
+async fn index_exists(client: &Client, table: &str, name: &str) -> bool {
     #[derive(clickhouse::Row, serde::Deserialize)]
     struct IndexRow {
         count: u64,
     }
+    let sql = format!(
+        "SELECT count() as count FROM system.data_skipping_indices \
+         WHERE database = 'observability' AND table = '{table}' AND name = '{name}'"
+    );
+    client
+        .query(&sql)
+        .fetch_one::<IndexRow>()
+        .await
+        .map(|r| r.count > 0)
+        .unwrap_or(false)
+}
+
+/// The logs attribute-map bloom filters at granularity 4 (granularity 1 cost
+/// about 7% of ClickHouse insert CPU). Versioned names let an upgrade create
+/// and materialize the new index before dropping the granularity-1 one, so
+/// attribute lookups keep their pruning throughout.
+struct LogAttrIndex {
+    legacy: &'static str,
+    name: &'static str,
+    ddl: &'static str,
+}
+
+const LOG_ATTR_INDEXES: [LogAttrIndex; 4] = [
+    LogAttrIndex {
+        legacy: "idx_res_attr_key",
+        name: "idx_res_attr_key_g4",
+        ddl: "ALTER TABLE observability.logs ADD INDEX IF NOT EXISTS \
+              idx_res_attr_key_g4 mapKeys(ResourceAttributes) TYPE bloom_filter(0.01) GRANULARITY 4",
+    },
+    LogAttrIndex {
+        legacy: "idx_res_attr_value",
+        name: "idx_res_attr_value_g4",
+        ddl: "ALTER TABLE observability.logs ADD INDEX IF NOT EXISTS \
+              idx_res_attr_value_g4 mapValues(ResourceAttributes) TYPE bloom_filter(0.01) GRANULARITY 4",
+    },
+    LogAttrIndex {
+        legacy: "idx_log_attr_key",
+        name: "idx_log_attr_key_g4",
+        ddl: "ALTER TABLE observability.logs ADD INDEX IF NOT EXISTS \
+              idx_log_attr_key_g4 mapKeys(LogAttributes) TYPE bloom_filter(0.01) GRANULARITY 4",
+    },
+    LogAttrIndex {
+        legacy: "idx_log_attr_value",
+        name: "idx_log_attr_value_g4",
+        ddl: "ALTER TABLE observability.logs ADD INDEX IF NOT EXISTS \
+              idx_log_attr_value_g4 mapValues(LogAttributes) TYPE bloom_filter(0.01) GRANULARITY 4",
+    },
+];
+
+/// Create-before-drop upgrade of the logs map bloom filters to granularity 4.
+/// A legacy index is dropped only after its replacement is materialized.
+async fn apply_log_attr_index_granularity(client: &Client) {
+    for index in &LOG_ATTR_INDEXES {
+        if !index_exists(client, "logs", index.legacy).await {
+            continue; // fresh install, or already upgraded
+        }
+        if let Err(e) = client.query(index.ddl).execute().await {
+            tracing::warn!(index = index.name, error = %e, "failed to add logs attribute index; keeping the old one");
+            continue;
+        }
+        let materialize = format!(
+            "ALTER TABLE observability.logs MATERIALIZE INDEX {} SETTINGS mutations_sync = 2",
+            index.name
+        );
+        if let Err(e) = client.query(&materialize).execute().await {
+            tracing::warn!(index = index.name, error = %e, "failed to materialize logs attribute index; keeping the old one");
+            continue;
+        }
+        tracing::info!(
+            index = index.legacy,
+            replacement = index.name,
+            "dropping granularity-1 logs attribute index"
+        );
+        let drop_ddl = format!(
+            "ALTER TABLE observability.logs DROP INDEX IF EXISTS {}",
+            index.legacy
+        );
+        if let Err(e) = client.query(&drop_ddl).execute().await {
+            tracing::warn!(index = index.legacy, error = %e, "failed to drop granularity-1 logs attribute index");
+        }
+    }
+}
+
+async fn apply_skip_indexes(client: &Client) {
     #[derive(clickhouse::Row, serde::Deserialize)]
     struct VerRow {
         v: String,
-    }
-
-    async fn index_exists(client: &Client, table: &str, name: &str) -> bool {
-        let sql = format!(
-            "SELECT count() as count FROM system.data_skipping_indices \
-             WHERE database = 'observability' AND table = '{table}' AND name = '{name}'"
-        );
-        client
-            .query(&sql)
-            .fetch_one::<IndexRow>()
-            .await
-            .map(|r| r.count > 0)
-            .unwrap_or(false)
     }
 
     // Full type string of an existing skip index (e.g. `text(tokenizer = ngrams(4))`),
@@ -1600,6 +1685,18 @@ async fn apply_skip_indexes(client: &Client) {
         Err(_) => false,
     };
     tracing::info!(text_supported, "selecting search index strategy");
+    let ngram_wanted = match ngram_index_switch(std::env::var(NGRAM_INDEX_ENV).ok().as_deref()) {
+        Some(on) => on,
+        None => {
+            tracing::warn!("{NGRAM_INDEX_ENV} must be on or off; keeping the substring index");
+            true
+        }
+    };
+    if !ngram_wanted && !text_supported {
+        tracing::warn!(
+            "{NGRAM_INDEX_ENV}=off is ignored below ClickHouse 26.2: the n-gram index is the only logs body index there"
+        );
+    }
 
     // Per table: the desired index for each strategy, and what to drop on each path.
     // (table, text_name, text_ddl, ngram_name, ngram_ddl, drop_on_text, drop_on_ngram)
@@ -1720,6 +1817,25 @@ async fn apply_skip_indexes(client: &Client) {
         //    granules for substrings >= 4 chars. At granularity 4 it measured about
         //    0.5 GiB per billion comparable rows, so it covers all retained data.
         //    On the non-text path the loop above already created the n-gram index as `want`.
+        if text_supported && !ngram_wanted {
+            for name in std::iter::once(p.ngram_name).chain(p.legacy_ngram_names.iter().copied()) {
+                if index_exists(client, p.table, name).await {
+                    tracing::info!(
+                        table = p.table,
+                        index = name,
+                        "dropping substring index ({NGRAM_INDEX_ENV}=off)"
+                    );
+                    let drop_ddl = format!(
+                        "ALTER TABLE observability.{} DROP INDEX IF EXISTS {}",
+                        p.table, name
+                    );
+                    if let Err(e) = client.query(&drop_ddl).execute().await {
+                        tracing::warn!(table = p.table, index = name, error = %e, "failed to drop substring index");
+                    }
+                }
+            }
+            continue;
+        }
         let mut ngram_ready = index_exists(client, p.table, p.ngram_name).await;
         let mut ngram_materialized_now = want_name == p.ngram_name && wanted_index_materialized_now;
         if text_supported && !ngram_ready {
@@ -2137,6 +2253,48 @@ mod row_policy_tests {
         assert!(fresh_schema.contains("ORDER BY (tenant_id, ServiceName, Timestamp)"));
         assert!(LOG_SERVICE_PROJECTION_DDL.contains(LOG_SERVICE_PROJECTION_NAME));
         assert!(LOG_SERVICE_PROJECTION_DDL.contains("_part_offset"));
+    }
+
+    #[test]
+    fn logs_map_bloom_filters_use_granularity_4_on_fresh_and_upgraded_tables() {
+        let fresh_schema = MIGRATIONS
+            .iter()
+            .find(|sql| sql.starts_with("CREATE TABLE IF NOT EXISTS observability.logs"))
+            .expect("logs CREATE TABLE migration");
+        assert_eq!(LOG_ATTR_INDEXES.len(), 4);
+        for index in LOG_ATTR_INDEXES {
+            assert!(index.name.ends_with("_g4"));
+            assert!(index.ddl.contains("GRANULARITY 4"), "{}", index.ddl);
+            // The upgrade adds exactly the index a fresh install creates.
+            let definition = index
+                .ddl
+                .split("ADD INDEX IF NOT EXISTS ")
+                .nth(1)
+                .expect("ADD INDEX DDL");
+            assert!(
+                fresh_schema.contains(&format!("INDEX {definition}")),
+                "{definition}"
+            );
+            assert!(!fresh_schema.contains(&format!("INDEX {} ", index.legacy)));
+        }
+        for map in ["ResourceAttributes", "LogAttributes"] {
+            assert!(
+                !fresh_schema.contains(&format!("({map}) TYPE bloom_filter(0.01) GRANULARITY 1"))
+            );
+        }
+    }
+
+    #[test]
+    fn ngram_index_switch_defaults_on_and_reads_common_spellings() {
+        assert_eq!(ngram_index_switch(None), Some(true));
+        assert_eq!(ngram_index_switch(Some("")), Some(true));
+        for off in ["off", "OFF", "false", "0", "no", " off "] {
+            assert_eq!(ngram_index_switch(Some(off)), Some(false), "{off}");
+        }
+        for on in ["on", "true", "1", "yes", "TRUE"] {
+            assert_eq!(ngram_index_switch(Some(on)), Some(true), "{on}");
+        }
+        assert_eq!(ngram_index_switch(Some("maybe")), None);
     }
 
     #[test]
