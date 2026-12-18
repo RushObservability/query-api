@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use clickhouse::Client;
 use futures_util::{StreamExt, stream};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
+use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore};
 
 use crate::models::ingest::{
     ExpHistogramRow, GaugeRow, HistogramRow, LogInsertRow, RumReplayChunk, SumRow, SummaryRow,
@@ -560,11 +560,14 @@ impl serde::ser::SerializeStructVariant for &mut SizeEstimate {
 // metrics request fired up to 5 — one per metric type). Under high request rates
 // that means many tiny inserts, which ClickHouse dislikes (each insert is a part).
 //
-// `BatchAccumulator` coalesces requests into bounded per-table buffers. Before
-// admitting rows that reach a row/byte limit, the writer flushes the previously
-// accepted buffer. Failed flushes retain those rows and reject new requests
-// without retaining them. The slot lock only moves rows in and out; a per-table
-// lane serializes deliveries, so requests keep being admitted during an insert.
+// `BatchAccumulator` coalesces requests into per-table buffers. A buffer that
+// reaches its row/byte limit is inserted in the background, and requests keep
+// landing in memory up to a process-wide byte budget (RUSH_INGEST_BUFFER_BYTES);
+// with no budget, the request that fills a buffer inserts it first. Failed
+// inserts retain their rows and reject new requests without retaining them,
+// until an insert succeeds again. The slot lock only
+// moves rows in and out; per-table insert permits (RUSH_INGEST_INSERT_CONCURRENCY)
+// bound the deliveries in flight, so requests keep being admitted during inserts.
 //
 // With batching enabled, success can still mean an in-memory acknowledgment;
 // a hard process crash can lose rows that have not reached the durable spool.
@@ -581,12 +584,20 @@ pub struct BatchConfig {
     /// Maximum estimated bytes retained per table. Oversized requests bypass
     /// the accumulator and receive synchronous insert/spool backpressure.
     pub max_bytes: usize,
+    /// ClickHouse inserts that may run at once for one table.
+    pub insert_concurrency: usize,
+    /// Process-wide budget for accepted rows not yet in ClickHouse or the
+    /// spool (estimated bytes). Within it a request never waits for an insert;
+    /// 0 makes a request that fills a batch wait for that batch's insert.
+    pub buffer_bytes: usize,
 }
 
 impl BatchConfig {
-    /// Read `RUSH_INGEST_BATCH_ROWS` (5000), `RUSH_INGEST_BATCH_MS` (500), and
-    /// `RUSH_INGEST_BATCH_BYTES` (8 MiB per table). Zero bytes, `rows <= 1`, or `ms == 0` disables
-    /// batching (every `write` flushes immediately — today's behavior).
+    /// Read `RUSH_INGEST_BATCH_ROWS` (5000), `RUSH_INGEST_BATCH_MS` (500),
+    /// `RUSH_INGEST_BATCH_BYTES` (8 MiB per table), and
+    /// `RUSH_INGEST_INSERT_CONCURRENCY` (4 inserts per table, 1 to 64). Zero
+    /// bytes, `rows <= 1`, or `ms == 0` disables batching (every `write`
+    /// flushes immediately — today's behavior).
     pub fn from_env() -> Self {
         let max_rows = std::env::var("RUSH_INGEST_BATCH_ROWS")
             .ok()
@@ -603,7 +614,21 @@ impl BatchConfig {
                 .ok()
                 .and_then(|value| value.parse().ok())
                 .unwrap_or(8 * 1024 * 1024),
+            insert_concurrency: std::env::var("RUSH_INGEST_INSERT_CONCURRENCY")
+                .ok()
+                .and_then(|value| value.parse::<usize>().ok())
+                .unwrap_or(4)
+                .clamp(1, 64),
+            buffer_bytes: std::env::var("RUSH_INGEST_BUFFER_BYTES")
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(64 * 1024 * 1024),
         }
+    }
+
+    /// Insert permits per table (at least one).
+    fn permits(&self) -> usize {
+        self.insert_concurrency.max(1)
     }
 
     /// True when batching is effectively disabled (flush every write inline).
@@ -618,6 +643,8 @@ impl Default for BatchConfig {
             max_rows: 5_000,
             max_age: Duration::from_millis(500),
             max_bytes: 8 * 1024 * 1024,
+            insert_concurrency: 4,
+            buffer_bytes: 64 * 1024 * 1024,
         }
     }
 }
@@ -654,6 +681,9 @@ struct BatchHealth {
     bytes: AtomicU64,
     first_row_ms: AtomicU64,
     blocked: AtomicBool,
+    /// The table's last finished insert failed; set and cleared under the
+    /// slot lock. No new rows are admitted until an insert succeeds.
+    failing: AtomicBool,
 }
 
 fn unix_millis() -> u64 {
@@ -689,18 +719,24 @@ impl Drop for DeliveryObservation<'_> {
 
 /// The in-process batching layer: one buffer per ClickHouse table, each behind
 /// its own async mutex so independent ingest tasks contend only with same-table
-/// peers and the flusher.
+/// peers and the flusher. Each table runs up to `insert_concurrency` inserts at
+/// once, so its throughput is not capped by the latency of a single insert.
 pub struct BatchAccumulator {
     cfg: BatchConfig,
     /// Held only to move rows in or out, never across a ClickHouse insert.
     slots: [AsyncMutex<TableBuffer>; SpoolBatch::SLOTS],
-    /// One delivery per table at a time; held for the whole insert.
-    lanes: [Arc<AsyncMutex<()>>; SpoolBatch::SLOTS],
+    /// Insert permits per table; a delivery holds one for the whole insert.
+    lanes: [Arc<Semaphore>; SpoolBatch::SLOTS],
     health: [BatchHealth; SpoolBatch::SLOTS],
+    /// Estimated bytes accepted but not yet in ClickHouse or the spool, all
+    /// tables (slots plus inserts in flight); bounded by `buffer_bytes`.
+    buffered: AtomicU64,
+    /// Woken when an insert frees budget.
+    space: tokio::sync::Notify,
 }
 
-/// How long a request that needs a flush waits for the table's in-flight
-/// insert before getting 429. Bounded so waiting request bodies cannot become
+/// How long a request that needs a flush waits for a free insert permit on
+/// its table before getting 429. Bounded so waiting request bodies cannot become
 /// an unbounded second queue while ClickHouse is slow.
 const SLOT_WAIT: Duration = Duration::from_secs(1);
 
@@ -709,8 +745,10 @@ impl BatchAccumulator {
         BatchAccumulator {
             cfg,
             slots: std::array::from_fn(|_| AsyncMutex::new(TableBuffer::default())),
-            lanes: std::array::from_fn(|_| Arc::new(AsyncMutex::new(()))),
+            lanes: std::array::from_fn(|_| Arc::new(Semaphore::new(cfg.permits()))),
             health: std::array::from_fn(|_| BatchHealth::default()),
+            buffered: AtomicU64::new(0),
+            space: tokio::sync::Notify::new(),
         }
     }
 
@@ -722,7 +760,7 @@ impl BatchAccumulator {
             }
             // A delivery in flight holds its rows outside the slot; shutdown
             // must not treat them as drained or block on their network I/O.
-            if lane.try_lock().is_err() {
+            if lane.available_permits() < self.cfg.permits() {
                 return false;
             }
         }
@@ -854,9 +892,10 @@ impl ChWriter {
     /// limit flushes previously accepted rows before admitting this request;
     /// a failed flush rejects it without adding its rows to the queue. Requests
     /// exceeding either limit are written synchronously. A request that needs a
-    /// flush waits up to `SLOT_WAIT` for the table's in-flight insert. The age
-    /// flusher and shutdown share the same lane and preserve accepted rows
-    /// across failures.
+    /// flush has `SLOT_WAIT` in all to get an insert permit, flush, and fit;
+    /// it flushes again if others refilled the slot meanwhile. The age flusher
+    /// and shutdown use the same permits and preserve accepted rows across
+    /// failures.
     /// Disabling batching makes every request use synchronous insert/spool.
     pub async fn write(&self, batch: SpoolBatch) -> Result<(), WriteError> {
         // Metric firewall runs once here over the request's rows so the firewall
@@ -888,25 +927,48 @@ impl ChWriter {
             batch.len() >= self.batcher.cfg.max_rows || bytes >= self.batcher.cfg.max_bytes;
         let batch = if oversized {
             batch
+        } else if self.batcher.cfg.buffer_bytes > 0 {
+            // Within the budget a request never waits for an insert. A failing
+            // table hands the batch back for the synchronous retry below.
+            match self.buffer(index, batch, bytes).await? {
+                None => return Ok(()),
+                Some(batch) => batch,
+            }
         } else {
-            match self.admit(index, batch, bytes).await {
-                Ok(()) => return Ok(()),
+            match self.admit(index, batch, bytes, false).await {
+                Ok(_) => return Ok(()),
                 Err(batch) => batch,
             }
         };
-        let lane = tokio::time::timeout(SLOT_WAIT, self.batcher.lanes[index].clone().lock_owned())
+        // Requests admitted while an insert ran can refill the slot before
+        // this one gets in, so flush again while the wait budget lasts.
+        let deadline = tokio::time::Instant::now() + SLOT_WAIT;
+        let mut batch = batch;
+        loop {
+            let lane = match tokio::time::timeout_at(
+                deadline,
+                self.batcher.lanes[index].clone().acquire_owned(),
+            )
             .await
-            .map_err(|_| self.busy(&batch))?;
-        // Only previously accepted rows are retained on failure. The current
-        // request has not entered the accumulator and is safe to retry.
-        self.flush_slot(index, lane).await?;
-        if oversized {
-            return self.write_now(batch).await.map_err(|(error, _)| error);
+            {
+                Ok(Ok(permit)) => permit,
+                _ => return Err(self.busy(&batch)),
+            };
+            // Only previously accepted rows are retained on failure. The current
+            // request has not entered the accumulator and is safe to retry.
+            let delivered = self.flush_slot(index, lane).await?;
+            if oversized {
+                return self.write_now(batch).await.map_err(|(error, _)| error);
+            }
+            match self.admit(index, batch, bytes, false).await {
+                Ok(_) => return Ok(()),
+                // Rows went out, so the slot has room again unless others refilled it.
+                Err(returned) if delivered => batch = returned,
+                // Nothing to deliver and still no room: a failing table's retry
+                // holds the rows. Waiting would only spin.
+                Err(returned) => return Err(self.busy(&returned)),
+            }
         }
-        // Requests admitted while the insert ran may have refilled the slot.
-        self.admit(index, batch, bytes)
-            .await
-            .map_err(|batch| self.busy(&batch))
     }
 
     fn busy(&self, batch: &SpoolBatch) -> WriteError {
@@ -918,17 +980,34 @@ impl ChWriter {
         WriteError::Backpressure
     }
 
-    /// Add rows to the slot when they fit without a flush first; otherwise
-    /// hand the batch back untouched.
-    async fn admit(&self, index: usize, batch: SpoolBatch, bytes: usize) -> Result<(), SpoolBatch> {
+    /// Add rows to the slot; otherwise hand the batch back untouched. A table
+    /// retrying a failed flush admits nothing. `reserved`: the caller already
+    /// took the bytes from the budget, and the slot may grow past its flush
+    /// limits; otherwise the rows must fit the slot's limits. Ok(true) when
+    /// the slot is now due for an insert.
+    async fn admit(
+        &self,
+        index: usize,
+        batch: SpoolBatch,
+        bytes: usize,
+        reserved: bool,
+    ) -> Result<bool, SpoolBatch> {
         let cfg = self.batcher.cfg;
         let mut slot = self.batcher.slots[index].lock().await;
         let rows = slot.batch.as_ref().map_or(0, SpoolBatch::len);
-        if slot.needs_flush
-            || rows.saturating_add(batch.len()) >= cfg.max_rows
-            || slot.bytes.saturating_add(bytes) >= cfg.max_bytes
+        if slot.needs_flush || self.batcher.health[index].failing.load(Ordering::Relaxed) {
+            return Err(batch);
+        }
+        if !reserved
+            && (rows.saturating_add(batch.len()) >= cfg.max_rows
+                || slot.bytes.saturating_add(bytes) >= cfg.max_bytes)
         {
             return Err(batch);
+        }
+        if !reserved {
+            self.batcher
+                .buffered
+                .fetch_add(bytes as u64, Ordering::Relaxed);
         }
         let added = batch.len() as u64;
         match slot.batch.as_mut() {
@@ -950,13 +1029,117 @@ impl ChWriter {
             Ordering::Relaxed,
         );
         // The independent sampler publishes these atomics off the ingest hot path.
-        Ok(())
+        Ok(
+            slot.batch.as_ref().map_or(0, SpoolBatch::len) >= cfg.max_rows
+                || slot.bytes >= cfg.max_bytes,
+        )
+    }
+
+    /// Take `bytes` from the budget. An empty buffer always admits one request,
+    /// so a budget smaller than a request cannot stall the table.
+    fn reserve(&self, bytes: usize) -> bool {
+        let budget = self.batcher.cfg.buffer_bytes as u64;
+        self.batcher
+            .buffered
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                (used == 0 || used.saturating_add(bytes as u64) <= budget)
+                    .then(|| used.saturating_add(bytes as u64))
+            })
+            .is_ok()
+    }
+
+    fn release(&self, bytes: usize) {
+        let _ = self
+            .batcher
+            .buffered
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                Some(used.saturating_sub(bytes as u64))
+            });
+        self.batcher.space.notify_waiters();
+    }
+
+    /// Accept rows within the budget, waiting up to `SLOT_WAIT` for an insert
+    /// to free room, and start a background insert when the slot is due.
+    /// Some(batch): the table is retrying a failed flush; take the synchronous path.
+    async fn buffer(
+        &self,
+        index: usize,
+        batch: SpoolBatch,
+        bytes: usize,
+    ) -> Result<Option<SpoolBatch>, WriteError> {
+        let deadline = tokio::time::Instant::now() + SLOT_WAIT;
+        loop {
+            // Registered before the check, so a release in between still wakes us.
+            let freed = self.batcher.space.notified();
+            tokio::pin!(freed);
+            freed.as_mut().enable();
+            if self.reserve(bytes) {
+                break;
+            }
+            if tokio::time::timeout_at(deadline, freed).await.is_err() {
+                return Err(self.busy(&batch));
+            }
+        }
+        match self.admit(index, batch, bytes, true).await {
+            Ok(due) => {
+                if due {
+                    self.insert_in_background(index);
+                }
+                Ok(None)
+            }
+            Err(batch) => {
+                self.release(bytes);
+                Ok(Some(batch))
+            }
+        }
+    }
+
+    async fn slot_due(&self, index: usize) -> bool {
+        let cfg = self.batcher.cfg;
+        let slot = self.batcher.slots[index].lock().await;
+        slot.batch.as_ref().map_or(0, SpoolBatch::len) >= cfg.max_rows
+            || slot.bytes >= cfg.max_bytes
+    }
+
+    /// Insert the table's due rows on a free permit, without a caller waiting.
+    /// It keeps going while the slot refills to its limits. With no free permit,
+    /// a running insert or the age flusher takes the rows.
+    fn insert_in_background(&self, index: usize) {
+        let Ok(mut permit) = self.batcher.lanes[index].clone().try_acquire_owned() else {
+            return;
+        };
+        let me = self.clone();
+        tokio::spawn(async move {
+            loop {
+                if let Err(error) = me.deliver(index).await {
+                    tracing::warn!(%error, table = BATCH_TABLES[index], "background insert failed; buffered rows retained");
+                    return;
+                }
+                if me.slot_due(index).await {
+                    continue;
+                }
+                drop(permit);
+                // A request may have filled the slot after the check and found
+                // no free permit while this task still held one.
+                if !me.slot_due(index).await {
+                    return;
+                }
+                permit = match me.batcher.lanes[index].clone().try_acquire_owned() {
+                    Ok(permit) => permit,
+                    Err(_) => return, // another insert holds a permit
+                };
+            }
+        });
     }
 
     /// Deliver the slot's rows while holding the table's lane. The rows leave
     /// the slot for the insert so other requests keep being admitted; the insert
     /// runs in its own task so a caller that goes away cannot drop them.
-    async fn flush_slot(&self, index: usize, lane: OwnedMutexGuard<()>) -> Result<(), WriteError> {
+    async fn flush_slot(
+        &self,
+        index: usize,
+        lane: OwnedSemaphorePermit,
+    ) -> Result<bool, WriteError> {
         let me = self.clone();
         tokio::spawn(async move {
             let _lane = lane;
@@ -966,11 +1149,13 @@ impl ChWriter {
         .map_err(|error| WriteError::Fatal(format!("batch flush task: {error}")))?
     }
 
-    async fn deliver(&self, index: usize) -> Result<(), WriteError> {
+    /// Ok(false): the slot was empty, nothing was delivered.
+    async fn deliver(&self, index: usize) -> Result<bool, WriteError> {
         let mut taken = std::mem::take(&mut *self.batcher.slots[index].lock().await);
         let Some(batch) = taken.batch.take() else {
-            return Ok(());
+            return Ok(false);
         };
+        let rows = batch.len() as u64;
         let health = &self.batcher.health[index];
         health.blocked.store(true, Ordering::Relaxed);
         self.record_pending(index);
@@ -978,11 +1163,18 @@ impl ChWriter {
         let mut slot = self.batcher.slots[index].lock().await;
         match result {
             Ok(()) => {
-                health.rows.store(
-                    slot.batch.as_ref().map_or(0, SpoolBatch::len) as u64,
+                // Only this insert's rows leave: other inserts may still be in flight.
+                let less = |n: u64| move |v: u64| Some(v.saturating_sub(n));
+                let _ = health
+                    .rows
+                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, less(rows));
+                let _ = health.bytes.fetch_update(
                     Ordering::Relaxed,
+                    Ordering::Relaxed,
+                    less(taken.bytes as u64),
                 );
-                health.bytes.store(slot.bytes as u64, Ordering::Relaxed);
+                health.failing.store(false, Ordering::Relaxed);
+                self.release(taken.bytes);
                 health.first_row_ms.store(
                     slot.first_row_at.map_or(0, |at| {
                         unix_millis().saturating_sub(at.elapsed().as_millis() as u64)
@@ -991,7 +1183,7 @@ impl ChWriter {
                 );
                 health.blocked.store(false, Ordering::Relaxed);
                 self.record_pending(index);
-                Ok(())
+                Ok(true)
             }
             Err((error, batch)) => {
                 // Put the acknowledged rows back ahead of any admitted since,
@@ -1003,6 +1195,7 @@ impl ChWriter {
                 }
                 slot.bytes = slot.bytes.saturating_add(newer.bytes);
                 slot.needs_flush = true;
+                health.failing.store(true, Ordering::Relaxed);
                 Err(error)
             }
         }
@@ -1074,7 +1267,15 @@ impl ChWriter {
     pub async fn flush_all(&self) {
         stream::iter(0..SpoolBatch::SLOTS)
             .for_each_concurrent(4, |index| async move {
-                let lane = self.batcher.lanes[index].clone().lock_owned().await;
+                // Every permit: the table's in-flight inserts finish first.
+                let permits = self.batcher.cfg.permits() as u32;
+                let Ok(lane) = self.batcher.lanes[index]
+                    .clone()
+                    .acquire_many_owned(permits)
+                    .await
+                else {
+                    return;
+                };
                 if let Err(error) = self.flush_slot(index, lane).await {
                     tracing::warn!(%error, index, "flush_all: buffered rows retained");
                 }
@@ -1127,8 +1328,8 @@ impl ChWriter {
                     .for_each_concurrent(4, |index| {
                         let me = &me;
                         async move {
-                            // An insert already in flight owns this table; look again next tick.
-                            let Ok(lane) = me.batcher.lanes[index].clone().try_lock_owned() else {
+                            // Every insert permit is in use; look again next tick.
+                            let Ok(lane) = me.batcher.lanes[index].clone().try_acquire_owned() else {
                                 return;
                             };
                             let aged = me.batcher.slots[index].lock().await.first_row_at.is_some_and(|at| now.saturating_duration_since(at) >= me.batcher.cfg.max_age);
@@ -1859,6 +2060,7 @@ mod batch_tests {
             mock.url(),
             BatchConfig {
                 max_rows: 3,
+                buffer_bytes: 0, // the request that fills a batch inserts it
                 ..BatchConfig::default()
             },
         );
@@ -2023,8 +2225,13 @@ mod batch_tests {
     async fn rejected_retries_do_not_enter_the_buffer() {
         let test = TestWriter::new(
             "http://127.0.0.1:9",
+            // One insert permit: before the first failure is known, each permit's
+            // insert leaves a fresh slot behind, so the bound below is per permit.
+            // The concurrent case is no_rows_are_admitted_while_a_failed_table_retries.
             BatchConfig {
                 max_rows: 2,
+                insert_concurrency: 1,
+                buffer_bytes: 0, // the request that fills a batch inserts it
                 ..BatchConfig::default()
             },
         );
@@ -2070,6 +2277,7 @@ mod batch_tests {
             BatchConfig {
                 max_rows: 1000,
                 max_bytes: one + 1,
+                buffer_bytes: 0, // the request that fills a batch inserts it
                 ..BatchConfig::default()
             },
         );
@@ -2107,6 +2315,7 @@ mod batch_tests {
             mock.url(),
             BatchConfig {
                 max_rows: 3,
+                buffer_bytes: 0, // the request that fills a batch inserts it
                 ..BatchConfig::default()
             },
         );
@@ -2174,8 +2383,11 @@ mod batch_tests {
         });
         let test = TestWriter::new(
             &url,
+            // One insert permit: the table's only insert is the one held open.
             BatchConfig {
                 max_rows: 2,
+                insert_concurrency: 1,
+                buffer_bytes: 0, // the request that fills a batch inserts it
                 ..BatchConfig::default()
             },
         );
@@ -2226,6 +2438,304 @@ mod batch_tests {
             "rush_ingest_batch_rejections_total{reason=\"busy\",table=\"metrics_gauge\"} 1"
         ));
         server.abort();
+    }
+
+    /// With two insert permits per table, a second flush reaches ClickHouse
+    /// while the first insert is still in flight, instead of waiting for it.
+    #[tokio::test]
+    async fn second_flush_runs_while_first_insert_is_in_flight() {
+        let ch = HeldClickHouse::start(axum::http::StatusCode::OK).await;
+        let test = ch.writer(BatchConfig {
+            max_rows: 2,
+            insert_concurrency: 2,
+            buffer_bytes: 0, // the request that fills a batch inserts it
+            ..BatchConfig::default()
+        });
+        // Fill the slot, then a request that needs a flush starts insert 1.
+        test.0.write(gauge(1)).await.unwrap();
+        let first = tokio::spawn({
+            let writer = test.0.clone();
+            async move { writer.write(gauge(1)).await }
+        });
+        ch.until_arrived(1, Duration::from_secs(2)).await;
+        // Insert 1 is held open. The same again must start insert 2 now,
+        // well inside SLOT_WAIT, rather than queue behind insert 1.
+        test.0.write(gauge(1)).await.unwrap();
+        let second = tokio::spawn({
+            let writer = test.0.clone();
+            async move { writer.write(gauge(1)).await }
+        });
+        ch.until_arrived(2, SLOT_WAIT / 2).await;
+        // One insert finishes and its writer's row enters the slot. The other
+        // insert's row is still in flight and still counts as pending.
+        let index = gauge(1).slot();
+        ch.gate.add_permits(1);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while test.0.batcher.slots[index].lock().await.batch.is_none() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(test.0.batcher.health[index].rows.load(Ordering::SeqCst), 2);
+        ch.gate.add_permits(16);
+        first.await.unwrap().unwrap();
+        second.await.unwrap().unwrap();
+    }
+
+    /// After an insert fails, no new rows enter the table's buffer until an
+    /// insert succeeds, even while another permit's retry is in flight.
+    #[tokio::test]
+    async fn no_rows_are_admitted_while_a_failed_table_retries() {
+        let ch = HeldClickHouse::start(axum::http::StatusCode::SERVICE_UNAVAILABLE).await;
+        let test = ch.writer(BatchConfig {
+            max_rows: 2,
+            insert_concurrency: 4,
+            buffer_bytes: 0, // the request that fills a batch inserts it
+            ..BatchConfig::default()
+        });
+        let index = gauge(1).slot();
+        // Insert 1 fails: its row is restored and the table is failing.
+        test.0.write(gauge(1)).await.unwrap();
+        let first = tokio::spawn({
+            let writer = test.0.clone();
+            async move { writer.write(gauge(1)).await }
+        });
+        ch.until_arrived(1, Duration::from_secs(2)).await;
+        ch.gate.add_permits(1);
+        assert!(matches!(
+            first.await.unwrap(),
+            Err(WriteError::Backpressure)
+        ));
+        // A retry (insert 2) takes the restored row and is held open.
+        let retry = tokio::spawn({
+            let writer = test.0.clone();
+            async move { writer.write(gauge(1)).await }
+        });
+        ch.until_arrived(2, Duration::from_secs(2)).await;
+        // Meanwhile a new row finds an empty slot, but the table is failing.
+        let during = test.0.write(gauge(1)).await;
+        assert!(matches!(during, Err(WriteError::Backpressure)));
+        assert!(test.0.batcher.slots[index].lock().await.batch.is_none());
+        ch.gate.add_permits(1);
+        assert!(matches!(
+            retry.await.unwrap(),
+            Err(WriteError::Backpressure)
+        ));
+        // Only the one acknowledged row is retained.
+        let slot = test.0.batcher.slots[index].lock().await;
+        assert_eq!(slot.batch.as_ref().unwrap().len(), 1);
+    }
+
+    /// With the budget on, a failed background insert keeps its rows; the next
+    /// request retries them first, admits nothing new while the table fails,
+    /// and every accepted row is delivered exactly once after recovery.
+    #[tokio::test]
+    async fn failed_background_insert_is_retried_by_the_next_request() {
+        use clickhouse::test::{Mock, handlers};
+        let mock = Mock::new();
+        let test = TestWriter::new(
+            mock.url(),
+            BatchConfig {
+                max_rows: 3,
+                ..BatchConfig::default()
+            },
+        );
+        let index = gauge(1).slot();
+        mock.add(handlers::failure(
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+        ));
+        test.0.write(gauge(2)).await.unwrap();
+        test.0.write(gauge(1)).await.unwrap(); // the batch is due: insert in the background
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !test.0.batcher.health[index].failing.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the background insert fails");
+        assert_eq!(
+            test.0.batcher.slots[index]
+                .lock()
+                .await
+                .batch
+                .as_ref()
+                .unwrap()
+                .len(),
+            3
+        );
+        let old = mock.add(handlers::record::<GaugeRow>());
+        test.0.write(gauge(1)).await.unwrap();
+        assert_eq!(old.collect::<Vec<_>>().await.len(), 3);
+        let new = mock.add(handlers::record::<GaugeRow>());
+        test.0.flush_all().await;
+        assert_eq!(new.collect::<Vec<_>>().await.len(), 1);
+        assert!(!test.0.has_pending_batches().await);
+        assert_eq!(test.0.batcher.buffered.load(Ordering::SeqCst), 0);
+    }
+
+    /// A fake ClickHouse that holds each request until a permit is added to
+    /// `gate`, then answers `status`. `arrived` counts requests received.
+    struct HeldClickHouse {
+        url: String,
+        arrived: Arc<std::sync::atomic::AtomicUsize>,
+        gate: Arc<tokio::sync::Semaphore>,
+        server: tokio::task::JoinHandle<()>,
+    }
+
+    impl HeldClickHouse {
+        async fn start(status: axum::http::StatusCode) -> Self {
+            use axum::{Router, routing::any};
+            let arrived = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let gate = Arc::new(tokio::sync::Semaphore::new(0));
+            let (count, wait) = (arrived.clone(), gate.clone());
+            let router = Router::new().route(
+                "/",
+                any(move || {
+                    let (count, wait) = (count.clone(), wait.clone());
+                    async move {
+                        count.fetch_add(1, Ordering::SeqCst);
+                        let _ = wait.acquire().await.map(|permit| permit.forget());
+                        status
+                    }
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                axum::serve(listener, router).await.unwrap();
+            });
+            Self {
+                url,
+                arrived,
+                gate,
+                server,
+            }
+        }
+
+        /// A writer whose every request to this server is an insert (no schema
+        /// validation), with a zero-byte spool so failed inserts cannot spool.
+        fn writer(&self, cfg: BatchConfig) -> TestWriter {
+            let dir =
+                std::env::temp_dir().join(format!("rush-ingest-test-{}", uuid::Uuid::new_v4()));
+            TestWriter(
+                ChWriter::with_batch_config(
+                    Client::default()
+                        .with_url(&self.url)
+                        .with_validation(false)
+                        .with_compression(clickhouse::Compression::None),
+                    Arc::new(IngestBuffer::Disk(
+                        crate::spool::Spool::open(&dir, 0).unwrap(),
+                    )),
+                    cfg,
+                ),
+                dir,
+            )
+        }
+
+        async fn until_arrived(&self, n: usize, within: Duration) {
+            tokio::time::timeout(within, async {
+                while self.arrived.load(Ordering::SeqCst) < n {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{n} requests did not arrive within {within:?}"));
+        }
+    }
+
+    impl Drop for HeldClickHouse {
+        fn drop(&mut self) {
+            self.server.abort();
+        }
+    }
+
+    /// With a buffer budget, the request that fills the batch returns at once;
+    /// the insert runs in the background and later rows keep landing.
+    #[tokio::test]
+    async fn full_batch_is_inserted_in_the_background_and_the_request_returns() {
+        let ch = HeldClickHouse::start(axum::http::StatusCode::OK).await;
+        let test = ch.writer(BatchConfig {
+            max_rows: 2,
+            insert_concurrency: 1,
+            buffer_bytes: 1 << 20,
+            ..BatchConfig::default()
+        });
+        let index = gauge(1).slot();
+        test.0.write(gauge(1)).await.unwrap();
+        tokio::time::timeout(Duration::from_millis(200), test.0.write(gauge(1)))
+            .await
+            .expect("the request that fills the batch does not wait for its insert")
+            .unwrap();
+        ch.until_arrived(1, Duration::from_secs(2)).await;
+        // The only insert permit is busy; the next row still lands in memory.
+        tokio::time::timeout(Duration::from_millis(200), test.0.write(gauge(1)))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            test.0.batcher.slots[index]
+                .lock()
+                .await
+                .batch
+                .as_ref()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(test.0.batcher.health[index].rows.load(Ordering::SeqCst), 3);
+        ch.gate.add_permits(16);
+    }
+
+    /// While every insert permit is busy, rows land up to the budget; past it a
+    /// request waits up to SLOT_WAIT for room, then gets a retryable 429.
+    #[tokio::test]
+    async fn rows_land_up_to_the_buffer_budget_then_429() {
+        let ch = HeldClickHouse::start(axum::http::StatusCode::OK).await;
+        let row = batch_estimated_size(&gauge(1));
+        let test = ch.writer(BatchConfig {
+            max_rows: 2,
+            insert_concurrency: 1,
+            buffer_bytes: 3 * row,
+            ..BatchConfig::default()
+        });
+        test.0.write(gauge(1)).await.unwrap();
+        test.0.write(gauge(1)).await.unwrap(); // starts insert 1 with 2 rows
+        ch.until_arrived(1, Duration::from_secs(2)).await;
+        test.0.write(gauge(1)).await.unwrap(); // the third row fits the budget
+        let started = Instant::now();
+        let over = test.0.write(gauge(1)).await;
+        assert!(matches!(over, Err(WriteError::Backpressure)));
+        assert!(started.elapsed() >= SLOT_WAIT);
+        ch.gate.add_permits(16);
+    }
+
+    /// A request waiting for budget gets in as soon as an insert frees it, and
+    /// the rows that piled up meanwhile are inserted next.
+    #[tokio::test]
+    async fn waiting_request_gets_in_when_an_insert_frees_the_budget() {
+        let ch = HeldClickHouse::start(axum::http::StatusCode::OK).await;
+        let row = batch_estimated_size(&gauge(1));
+        let test = ch.writer(BatchConfig {
+            max_rows: 2,
+            insert_concurrency: 1,
+            buffer_bytes: 3 * row,
+            ..BatchConfig::default()
+        });
+        test.0.write(gauge(1)).await.unwrap();
+        test.0.write(gauge(1)).await.unwrap();
+        ch.until_arrived(1, Duration::from_secs(2)).await;
+        test.0.write(gauge(1)).await.unwrap();
+        let waiting = tokio::spawn({
+            let writer = test.0.clone();
+            async move { writer.write(gauge(1)).await }
+        });
+        tokio::time::sleep(SLOT_WAIT / 4).await;
+        ch.gate.add_permits(1); // insert 1 finishes and frees two rows of budget
+        waiting.await.unwrap().unwrap();
+        // Rows 3 and 4 fill the next batch, which goes out as insert 2.
+        ch.until_arrived(2, Duration::from_secs(2)).await;
+        ch.gate.add_permits(16);
     }
 
     fn tenant_gauge(tenant: &str, name: &str) -> SpoolBatch {
@@ -2283,6 +2793,7 @@ mod batch_tests {
                 max_rows: 1000,
                 max_age: Duration::from_secs(60),
                 max_bytes: 1 << 20,
+                ..BatchConfig::default()
             },
         );
         // Both tenants coalesce into one insert, which fails and is spooled.

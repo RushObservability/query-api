@@ -167,8 +167,13 @@ views. Send collector traffic to port `8080` to start ingesting data.
 | `RUSH_INGEST_MAX_LABELS_PER_SERIES` | `128` | maximum labels on one Prometheus series, OTLP metric data point or Datadog series |
 | `RUSH_INGEST_MAX_LABEL_NAME_BYTES` / `RUSH_INGEST_MAX_LABEL_VALUE_BYTES` | `256` / `4096` | UTF-8 byte limits for Prometheus, OTLP metric and Datadog metric label names and values |
 | `RUSH_INGEST_BATCH_ROWS` / `RUSH_INGEST_BATCH_MS` | `5000` / `500` | flush an in-memory table batch when either limit is reached; set rows to `1` or milliseconds to `0` for synchronous writes |
+| `RUSH_INGEST_INSERT_CONCURRENCY` | `4` | ClickHouse inserts that may run at once for one table (1 to 64); a request that needs a flush waits up to 1 second for a free insert, then receives a retryable 429 |
+| `RUSH_INGEST_BUFFER_BYTES` | `67108864` | estimated bytes of accepted rows not yet in ClickHouse or the spool, across all tables; within it a request never waits for an insert, past it a request waits up to 1 second for room, then receives a retryable 429. `0` makes the request that fills a batch wait for that batch's insert |
+| `RUSH_LOGS_NGRAM_INDEX` | `on` | `off` drops the logs `*substring*` (n-gram) index on ClickHouse 26.2+, about 30% of the logs part-write cost; whole-word search keeps the `text` index, but substring searches scan unpruned |
 | `RUSH_CLICKHOUSE_ASYNC_INSERT` | `true` | let ClickHouse buffer inserts server-side |
 | `RUSH_CLICKHOUSE_WAIT_FOR_ASYNC_INSERT` | `false` | wait for the ClickHouse async-insert flush; enable for stronger delivery confirmation at higher latency |
+| `RUSH_CLICKHOUSE_ASYNC_INSERT_BUSY_TIMEOUT_MS` | `500` | fixed ClickHouse async-insert flush interval for telemetry inserts, so it writes fewer, larger parts; `0` keeps ClickHouse's adaptive timeout (up to 200 ms) |
+| `RUSH_CLICKHOUSE_ASYNC_INSERT_MAX_DATA_SIZE` | `67108864` | bytes ClickHouse buffers per async insert before it flushes early; `0` keeps ClickHouse's default (10 MiB) |
 | `RUSH_INGEST_DECODE_CONCURRENCY` | number of CPU cores | process-wide CPU-heavy ingest decode slots; a request waits up to 2 seconds for a free slot, then receives a retryable 429 |
 | `RUSH_EXPORT_SYNC_MAX_ROWS` | `50000` | synchronous streaming ceiling; larger allowed exports become expiring jobs |
 | `RUSH_EXPORT_MAX_BYTES` | `268435456` | hard byte cap for synchronous downloads and asynchronous export objects |
