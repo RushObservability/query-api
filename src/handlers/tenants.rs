@@ -51,29 +51,32 @@ impl Default for SignalFlags {
 }
 
 /// Resolve the effective signal flags for a tenant id (defaulting each to true).
-async fn resolve_signal_flags(state: &AppState, tenant_id: &str) -> SignalFlags {
-    SignalFlags {
-        logs: state
-            .config_db
-            .tenant_signal_enabled(tenant_id, "logs")
-            .await,
-        apm: state
-            .config_db
-            .tenant_signal_enabled(tenant_id, "apm")
-            .await,
-        metrics: state
-            .config_db
-            .tenant_signal_enabled(tenant_id, "metrics")
-            .await,
-        rum: state
-            .config_db
-            .tenant_signal_enabled(tenant_id, "rum")
-            .await,
-        profiles: state
-            .config_db
-            .tenant_signal_enabled(tenant_id, "profiles")
-            .await,
+async fn resolve_signal_flags(
+    state: &AppState,
+    tenant_id: &str,
+) -> Result<SignalFlags, (StatusCode, String)> {
+    let stored = state
+        .config_db
+        .get_tenant_signals(tenant_id)
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "tenant signal policy unavailable".into(),
+            )
+        })?;
+    let mut flags = SignalFlags::default();
+    for (signal, enabled) in stored {
+        match signal.as_str() {
+            "logs" => flags.logs = enabled,
+            "apm" => flags.apm = enabled,
+            "metrics" => flags.metrics = enabled,
+            "rum" => flags.rum = enabled,
+            "profiles" => flags.profiles = enabled,
+            _ => {}
+        }
     }
+    Ok(flags)
 }
 
 #[derive(serde::Deserialize)]
@@ -117,16 +120,24 @@ pub struct TenantResponse {
 
 impl TenantResponse {
     /// Build a response, resolving the tenant's signal flags from config.
-    async fn build(state: &AppState, row: (String, String, bool, bool, String)) -> TenantResponse {
-        let signals = resolve_signal_flags(state, &row.0).await;
+    async fn build(
+        state: &AppState,
+        row: (String, String, bool, bool, String),
+    ) -> Result<TenantResponse, (StatusCode, String)> {
+        let signals = resolve_signal_flags(state, &row.0).await?;
         let ingest_auth_required = state
             .config_db
             .tenant_ingest_auth_required_checked(&row.0)
             .await
             .ok()
             .flatten()
-            .unwrap_or(true);
-        TenantResponse {
+            .ok_or_else(|| {
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "tenant ingest policy unavailable".into(),
+                )
+            })?;
+        Ok(TenantResponse {
             id: row.0,
             name: row.1,
             enabled: row.2,
@@ -134,7 +145,7 @@ impl TenantResponse {
             ingest_auth_required,
             created_at: row.4,
             signals,
-        }
+        })
     }
 }
 
@@ -184,7 +195,7 @@ pub async fn list_tenants(
 
     let mut tenants: Vec<TenantResponse> = Vec::with_capacity(visible.len());
     for row in visible {
-        tenants.push(TenantResponse::build(&state, row).await);
+        tenants.push(TenantResponse::build(&state, row).await?);
     }
 
     Ok(Json(serde_json::json!({ "tenants": tenants })))
@@ -253,9 +264,7 @@ pub async fn create_tenant(
 
     // Tenant names must be unique: telemetry rows and the X-Rush-Tenant header
     // are keyed by NAME, so duplicate names would silently merge/split data.
-    // Case-insensitive to avoid "Test" vs "test" confusion. ClickHouse has no
-    // transactions, so a concurrent create could still race past this check —
-    // acceptable for an admin-only config endpoint.
+    // Preflight for a friendly response. ConfigDb reserves the name atomically.
     let existing = state.config_db.list_tenants().await.map_err(|_| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -296,14 +305,33 @@ pub async fn create_tenant(
 
     let id = Uuid::new_v4().to_string();
 
-    state
+    if let Err(error) = state
         .config_db
         .create_tenant(&id, &name, req.auth_required, req.ingest_auth_required)
         .await
-        .map_err(|e| {
-            tracing::error!(error = %e, "internal error");
-            (StatusCode::INTERNAL_SERVER_ERROR, "internal error".into())
-        })?;
+    {
+        let conflict = error.is::<crate::clickhouse_config::TenantNameConflict>();
+        state
+            .audit
+            .log(
+                crate::audit::AuditEvent::new("tenant.create", "user")
+                    .actor(caller.0.clone(), caller.1.clone())
+                    .tenant(id.clone())
+                    .resource("tenant", &id)
+                    .outcome("failure")
+                    .changes(serde_json::json!({"name": name, "conflict": conflict}).to_string())
+                    .context(crate::audit::actor_context_from_headers(&headers)),
+            )
+            .await;
+        if conflict {
+            return Err((
+                StatusCode::CONFLICT,
+                "tenant name is already reserved".into(),
+            ));
+        }
+        tracing::error!(%error, "tenant creation failed");
+        return Err((StatusCode::INTERNAL_SERVER_ERROR, "internal error".into()));
+    }
 
     // Persist any explicitly-disabled signals. Default is enabled, so we only
     // need to write the ones turned off (writing enabled rows is harmless too).
@@ -368,7 +396,7 @@ pub async fn create_tenant(
 
     Ok((
         StatusCode::CREATED,
-        Json(TenantResponse::build(&state, tenant).await),
+        Json(TenantResponse::build(&state, tenant).await?),
     ))
 }
 
@@ -417,7 +445,7 @@ pub async fn toggle_tenant(
         )
         .await;
 
-    Ok(Json(TenantResponse::build(&state, tenant).await))
+    Ok(Json(TenantResponse::build(&state, tenant).await?))
 }
 
 pub async fn delete_tenant(
@@ -466,7 +494,6 @@ pub async fn delete_tenant(
             continue;
         }
         state.ingest_key_limiter.remove(&key_id);
-        state.api_key_cache.evict_key_id(&key_id);
         // AUDIT: API key revoked because its tenant is being deleted.
         state
             .audit
@@ -550,7 +577,7 @@ pub async fn set_auth_required(
         )
         .await;
 
-    Ok(Json(TenantResponse::build(&state, tenant).await))
+    Ok(Json(TenantResponse::build(&state, tenant).await?))
 }
 
 pub async fn set_ingest_auth_required(
@@ -610,7 +637,7 @@ pub async fn set_ingest_auth_required(
         )
         .await;
 
-    Ok(Json(TenantResponse::build(&state, tenant).await))
+    Ok(Json(TenantResponse::build(&state, tenant).await?))
 }
 
 // ── Per-tenant ingest signal enable/disable ────────────────────────────────
@@ -705,7 +732,7 @@ pub async fn get_tenant_signals(
         })?
         .ok_or_else(|| (StatusCode::NOT_FOUND, "tenant not found".to_string()))?;
 
-    let signals = resolve_signal_flags(&state, &id).await;
+    let signals = resolve_signal_flags(&state, &id).await?;
     let dropped = dropped_counts(&state, &id).await;
     Ok(Json(TenantSignalsResponse { signals, dropped }))
 }
@@ -772,7 +799,7 @@ pub async fn set_tenant_signals(
         )
         .await;
 
-    let signals = resolve_signal_flags(&state, &id).await;
+    let signals = resolve_signal_flags(&state, &id).await?;
     let dropped = dropped_counts(&state, &id).await;
     Ok(Json(TenantSignalsResponse { signals, dropped }))
 }
@@ -829,7 +856,6 @@ mod tests {
         );
         for wiring in [
             ".delete_api_key(&key_id)",
-            "api_key_cache.evict_key_id(&key_id)",
             "ingest_key_limiter.remove(&key_id)",
             "AuditEvent::new(\"apikey.revoke\"",
         ] {

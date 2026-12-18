@@ -338,11 +338,7 @@ pub async fn ingest(
             ),
             WriteError::Fatal(e) => crate::api_error::internal_legacy("profiles.write", e),
         })?;
-    if state
-        .config_db
-        .tenant_signal_enabled(&tenant.tenant_id, "profiles")
-        .await
-    {
+    if crate::request_auth::ingest_policy(&tenant.tenant_id).is_some_and(|p| p.allows("profiles")) {
         state.usage_accumulator.record(
             &tenant.tenant_id,
             "profiles",

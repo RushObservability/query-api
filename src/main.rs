@@ -604,8 +604,15 @@ async fn tenant_middleware_scoped(state: AppState, mut req: Request, next: Next)
         if tenant.is_empty() || tenant.eq_ignore_ascii_case(rush_api::audit::AUDIT_TENANT) {
             return (StatusCode::FORBIDDEN, "invalid SRE agent tenant scope").into_response();
         }
-        if !state.config_db.is_tenant_enabled(tenant).await {
-            return (StatusCode::FORBIDDEN, "SRE agent tenant is not enabled").into_response();
+        match state.config_db.tenant_access_checked(tenant).await {
+            Ok(Some((true, _))) => {}
+            Ok(_) => {
+                return (StatusCode::FORBIDDEN, "SRE agent tenant is not enabled").into_response();
+            }
+            Err(_) => {
+                return (StatusCode::SERVICE_UNAVAILABLE, "tenant policy unavailable")
+                    .into_response();
+            }
         }
         TenantResolution {
             tenant_id: tenant.to_string(),
@@ -620,6 +627,7 @@ async fn tenant_middleware_scoped(state: AppState, mut req: Request, next: Next)
             agent_key,
             rush_tenant,
             session_token.clone(),
+            ingest_signal_for_route(req.method(), req.uri().path()),
         )
         .await
     };
@@ -1909,14 +1917,6 @@ fn credential_route_denial(
     }
 }
 
-/// Credentials that resolve without checking whether their tenant is enabled.
-fn disabled_tenant_blocks(credential: &CredentialKind) -> bool {
-    matches!(
-        credential,
-        CredentialKind::QueryKey | CredentialKind::IngestKey
-    )
-}
-
 /// SRE agent routes that need the investigating caller's delegated access.
 /// Only the LLM readiness probe, which reads no tenant data, goes without.
 fn sre_route_needs_delegation(method: &Method, path: &str) -> bool {
@@ -2048,19 +2048,6 @@ async fn audit_api_key_denial(
         event = event.resource("tenant", resolution.tenant_id.clone());
     }
     state.audit.log(event).await;
-}
-
-async fn same_tenant(state: &AppState, key_tenant: &str, requested: &str) -> bool {
-    if key_tenant == requested {
-        return true;
-    }
-    match state.config_db.get_tenant_id_by_name(requested).await {
-        Ok(Some(id)) if id == key_tenant => true,
-        _ => matches!(
-            state.config_db.get_tenant_id_by_name(key_tenant).await,
-            Ok(Some(id)) if id == requested
-        ),
-    }
 }
 
 /// These handlers authenticate independently of a telemetry tenant. In
@@ -2248,18 +2235,43 @@ async fn enforce_tenant_auth_middleware(
     }
 
     let ingest_signal = ingest_signal_for_route(&method, &path);
-    // Neither tenant policy changes the outcome for an ingest key on an ingest
-    // route, so a policy lookup error must not block it (spool during outages).
-    let ingest_key_route =
-        ingest_signal.is_some() && resolution.credential == CredentialKind::IngestKey;
-    let policy_started = std::time::Instant::now();
-    let policy_result = state
-        .config_db
-        .tenant_auth_required_checked(&tenant_id)
-        .await;
+    // One current snapshot covers admission and every batch in this request.
+    // Only the scoped ingest-key outage path can have supplied a prior snapshot.
+    let started = std::time::Instant::now();
+    let policy_result = if ingest_signal.is_some() {
+        let policy = match state.config_db.ingest_policy(&tenant_id).await {
+            Err(_) if resolution.credential == CredentialKind::IngestKey => {
+                rush_api::request_auth::ingest_policy(&tenant_id)
+                    .map(Some)
+                    .ok_or_else(|| anyhow::anyhow!("ingest policy unavailable"))
+            }
+            other => other,
+        };
+        policy.map(|policy| {
+            policy.map(|policy| {
+                let flags = (
+                    policy.enabled,
+                    policy.auth_required,
+                    policy.ingest_auth_required,
+                );
+                rush_api::request_auth::set_ingest_policy(policy);
+                flags
+            })
+        })
+    } else {
+        state
+            .config_db
+            .tenant_access_checked(&tenant_id)
+            .await
+            .map(|flags| flags.map(|(enabled, auth)| (enabled, auth, true)))
+    };
     state.self_metrics.record_auth_lookup(
-        "tenant_policy",
-        policy_started.elapsed().as_secs_f64() * 1_000.0,
+        if ingest_signal.is_some() {
+            "tenant_ingest_policy"
+        } else {
+            "tenant_policy"
+        },
+        started.elapsed().as_secs_f64() * 1_000.0,
         u64::from(matches!(policy_result, Ok(Some(_)))),
         match &policy_result {
             Ok(Some(_)) => "ok",
@@ -2267,36 +2279,11 @@ async fn enforce_tenant_auth_middleware(
             Err(_) => "error",
         },
     );
-    let policy_found = matches!(policy_result, Ok(Some(_)));
-    let stored_auth_required = match policy_result {
-        Ok(Some(required)) => required,
-        Ok(None) => {
-            tracing::error!(tenant_id = %tenant_id, "resolved tenant has no policy record");
-            return (
-                axum::http::StatusCode::SERVICE_UNAVAILABLE,
-                "tenant policy unavailable",
-            )
-                .into_response();
-        }
-        Err(error) => {
-            tracing::error!(tenant_id = %tenant_id, %error, "tenant auth policy lookup failed");
-            if !ingest_key_route {
-                return (
-                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
-                    "tenant policy unavailable",
-                )
-                    .into_response();
-            }
-            true
-        }
+    let Ok(Some((enabled, stored_auth_required, stored_ingest_required))) = policy_result else {
+        tracing::warn!(tenant_id = %tenant_id, "tenant policy unavailable");
+        return (StatusCode::SERVICE_UNAVAILABLE, "tenant policy unavailable").into_response();
     };
-    // Sessions, explicit anonymous selections and the SRE agent check `enabled`
-    // during resolution; keys are checked here. The policy lookup above just
-    // cached the tenant's flags. When it failed, ingest keys keep spooling.
-    if policy_found
-        && disabled_tenant_blocks(&resolution.credential)
-        && !state.config_db.is_tenant_enabled(&tenant_id).await
-    {
+    if !enabled {
         audit_api_key_denial(
             &state,
             req.headers(),
@@ -2305,56 +2292,16 @@ async fn enforce_tenant_auth_middleware(
             ingest_signal,
         )
         .await;
-        return (axum::http::StatusCode::FORBIDDEN, "tenant is disabled").into_response();
+        return (StatusCode::FORBIDDEN, "tenant is disabled").into_response();
     }
     let default_compatibility =
         tenant_id == "default" && rush_api::api_key_auth::allow_anonymous_default();
     let auth_required = stored_auth_required && !default_compatibility;
-    // Collector control routes can expose queued SQL and accept execution
-    // results, so they are never covered by open telemetry-ingest policy.
-    let ingest_auth_required = if ingest_signal.is_some() {
-        let ingest_policy_started = std::time::Instant::now();
-        let ingest_policy_result = state
-            .config_db
-            .tenant_ingest_auth_required_checked(&tenant_id)
-            .await;
-        state.self_metrics.record_auth_lookup(
-            "tenant_ingest_policy",
-            ingest_policy_started.elapsed().as_secs_f64() * 1_000.0,
-            u64::from(matches!(ingest_policy_result, Ok(Some(_)))),
-            match &ingest_policy_result {
-                Ok(Some(_)) => "ok",
-                Ok(None) => "not_found",
-                Err(_) => "error",
-            },
-        );
-        match ingest_policy_result {
-            Ok(Some(required)) => {
-                effective_route_ingest_auth_required(ingest_signal, required, default_compatibility)
-            }
-            Ok(None) => {
-                tracing::error!(tenant_id = %tenant_id, "resolved tenant has no ingest policy record");
-                return (
-                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
-                    "tenant ingest policy unavailable",
-                )
-                    .into_response();
-            }
-            Err(error) => {
-                tracing::error!(tenant_id = %tenant_id, %error, "tenant ingest auth policy lookup failed");
-                if !ingest_key_route {
-                    return (
-                        axum::http::StatusCode::SERVICE_UNAVAILABLE,
-                        "tenant ingest policy unavailable",
-                    )
-                        .into_response();
-                }
-                true
-            }
-        }
-    } else {
-        true
-    };
+    let ingest_auth_required = effective_route_ingest_auth_required(
+        ingest_signal,
+        stored_ingest_required,
+        default_compatibility,
+    );
     let anonymous_ingest = ingest_signal.is_some()
         && resolution.credential == CredentialKind::Anonymous
         && !ingest_auth_required;
@@ -2376,7 +2323,9 @@ async fn enforce_tenant_auth_middleware(
         // The explicit-tenant handlers write to the path tenant, so it must be
         // the tenant this request authenticated for, keyed or open ingest.
         if let Some(requested_tenant) = explicit_ingest_tenant_mismatch(&path, &tenant_id) {
-            if !same_tenant(&state, &tenant_id, &requested_tenant).await {
+            if !rush_api::request_auth::ingest_policy(&tenant_id)
+                .is_some_and(|policy| policy.matches(&requested_tenant))
+            {
                 audit_api_key_denial(
                     &state,
                     req.headers(),
@@ -2485,6 +2434,17 @@ async fn enforce_tenant_auth_middleware(
             .into_response();
     }
 
+    if let (Some(signal), Some(grant), Some(pending), Some(policy)) = (
+        ingest_signal,
+        resolution.api_key.as_ref(),
+        rush_api::request_auth::take_pending_grant(),
+        rush_api::request_auth::ingest_policy(&tenant_id),
+    ) {
+        state
+            .config_db
+            .api_key_cache
+            .remember(pending, grant, &policy, signal);
+    }
     next.run(req).await
 }
 
@@ -2494,9 +2454,17 @@ async fn resolve_tenant_from_headers(
     dd_key: Option<String>,
     rush_tenant: Option<String>,
     session_token: Option<String>,
+    signal: Option<&'static str>,
 ) -> TenantResolution {
-    let resolved =
-        resolve_tenant_inner(state, auth_header, dd_key, rush_tenant, session_token).await;
+    let resolved = resolve_tenant_inner(
+        state,
+        auth_header,
+        dd_key,
+        rush_tenant,
+        session_token,
+        signal,
+    )
+    .await;
     // No credential may authorize the reserved audit tenant through the normal
     // telemetry routes. Preserve the denial instead of falling back to default.
     if resolved
@@ -2508,19 +2476,17 @@ async fn resolve_tenant_from_headers(
     resolved
 }
 
-async fn resolve_api_key_credential(state: &AppState, key: &str) -> KeyLookup {
+async fn resolve_api_key_credential(
+    state: &AppState,
+    key: &str,
+    signal: Option<&'static str>,
+) -> KeyLookup {
     if key.is_empty() {
         return KeyLookup::NotFound;
     }
     let key_hash = handlers::settings::hash_api_key(key);
-    if let Some(grant) = state.api_key_cache.fresh(&key_hash) {
-        state.self_metrics.record_auth_cache("api_key_grant", "hit");
-        return KeyLookup::Found(Box::new(TenantResolution::api_key(grant)));
-    }
-    state
-        .self_metrics
-        .record_auth_cache("api_key_grant", "miss");
-    let generation = state.api_key_cache.generation();
+    let cache = &state.config_db.api_key_cache;
+    let pending = cache.begin(&key_hash);
     let started = std::time::Instant::now();
     let result = state.config_db.resolve_api_key(&key_hash).await;
     state.self_metrics.record_auth_lookup(
@@ -2535,23 +2501,31 @@ async fn resolve_api_key_credential(state: &AppState, key: &str) -> KeyLookup {
     );
     match result {
         Ok(Some(grant)) => {
-            state
-                .api_key_cache
-                .insert(&key_hash, grant.clone(), generation);
+            if let Some(pending) = pending.filter(|_| grant.key_type == "ingest") {
+                rush_api::request_auth::set_pending_grant(pending);
+            }
             KeyLookup::Found(Box::new(TenantResolution::api_key(grant)))
         }
         Ok(None) => {
-            state.api_key_cache.remove(&key_hash);
+            cache.remove(&key_hash);
             KeyLookup::NotFound
         }
-        Err(error) => {
-            // Ingest keys keep their last good grant so telemetry reaches the
-            // spool during a ClickHouse outage; every other key fails closed.
-            if let Some(grant) = state.api_key_cache.stale_ingest(&key_hash) {
-                tracing::warn!(%error, key_id = %grant.id, "API key check unavailable; using last good ingest grant");
+        Err(_) => {
+            if let Some((grant, policy, age)) = signal.and_then(|s| cache.fallback(&key_hash, s)) {
+                // No pending grant on this path. Using the fallback cannot extend it.
+                rush_api::request_auth::set_ingest_policy(policy);
+                state.self_metrics.observe_histogram(
+                    "rush_ingest_auth_fallback_age_seconds",
+                    &[],
+                    age.as_secs_f64(),
+                );
+                tracing::warn!(
+                    age_ms = age.as_millis() as u64,
+                    "using bounded ingest authorization during an outage"
+                );
                 return KeyLookup::Found(Box::new(TenantResolution::api_key(grant)));
             }
-            tracing::warn!(%error, "API key resolution failed");
+            tracing::warn!("API key resolution unavailable");
             KeyLookup::Unavailable
         }
     }
@@ -2559,8 +2533,12 @@ async fn resolve_api_key_credential(state: &AppState, key: &str) -> KeyLookup {
 
 /// Resolution for a presented key: a live key, a rejection for unknown or
 /// uncheckable `rush_` keys, or `None` to continue with the next credential.
-async fn resolve_presented_key(state: &AppState, key: &str) -> Option<TenantResolution> {
-    presented_key_resolution(resolve_api_key_credential(state, key).await, key)
+async fn resolve_presented_key(
+    state: &AppState,
+    key: &str,
+    signal: Option<&'static str>,
+) -> Option<TenantResolution> {
+    presented_key_resolution(resolve_api_key_credential(state, key, signal).await, key)
 }
 
 fn presented_key_resolution(lookup: KeyLookup, key: &str) -> Option<TenantResolution> {
@@ -2582,13 +2560,14 @@ async fn resolve_tenant_inner(
     dd_key: Option<String>,
     rush_tenant: Option<String>,
     session_token: Option<String>,
+    signal: Option<&'static str>,
 ) -> TenantResolution {
     // ── Priority 1: Bearer token → fixed to the key's tenant ──
     // API keys are scoped to one tenant (for collectors, CI, Grafana).
     if let Some(val) = auth_header {
         if val.len() > 7 && val[..7].eq_ignore_ascii_case("bearer ") {
             let key = val[7..].trim();
-            if let Some(resolution) = resolve_presented_key(state, key).await {
+            if let Some(resolution) = resolve_presented_key(state, key, signal).await {
                 return resolution;
             }
             tracing::debug!(method = "api_key", "API key not found");
@@ -2601,7 +2580,7 @@ async fn resolve_tenant_inner(
     if let Some(dd_key_val) = dd_key {
         let key = dd_key_val.trim();
         if !key.is_empty() {
-            if let Some(resolution) = resolve_presented_key(state, key).await {
+            if let Some(resolution) = resolve_presented_key(state, key, signal).await {
                 return resolution;
             }
             tracing::debug!(method = "agent_api_key", "API key not found");
@@ -2639,10 +2618,13 @@ async fn resolve_tenant_inner(
         .map(str::trim)
         .filter(|value| !value.is_empty())
     {
-        if tenant.eq_ignore_ascii_case(rush_api::audit::AUDIT_TENANT)
-            || !state.config_db.is_tenant_enabled(tenant).await
-        {
+        if tenant.eq_ignore_ascii_case(rush_api::audit::AUDIT_TENANT) {
             return TenantResolution::tenant_denied(tenant, false);
+        }
+        match state.config_db.tenant_access_checked(tenant).await {
+            Ok(Some((true, _))) => {}
+            Ok(_) => return TenantResolution::tenant_denied(tenant, false),
+            Err(_) => return TenantResolution::tenant_denied(tenant, true),
         }
         return TenantResolution::anonymous(tenant);
     }
@@ -3628,7 +3610,6 @@ async fn main() -> anyhow::Result<()> {
         login_ip_limit_per_minute,
         trusted_proxy_cidrs,
         ingest_key_limiter,
-        api_key_cache: Default::default(),
         audit,
         self_metrics,
         query_governor,
@@ -6401,17 +6382,14 @@ mod tenant_auth_tests {
     }
 
     #[test]
-    fn api_keys_stop_when_their_tenant_is_disabled() {
-        assert!(super::disabled_tenant_blocks(&CredentialKind::QueryKey));
-        assert!(super::disabled_tenant_blocks(&CredentialKind::IngestKey));
-        // These already check `enabled` while resolving the tenant.
-        for kind in [
-            CredentialKind::Session,
-            CredentialKind::Anonymous,
-            CredentialKind::InternalSre,
-        ] {
-            assert!(!super::disabled_tenant_blocks(&kind));
-        }
+    fn disabled_tenants_are_rejected_before_any_route_grant() {
+        let handler = include_str!("main.rs")
+            .split_once("async fn enforce_tenant_auth_middleware")
+            .unwrap()
+            .1;
+        let disabled = handler.find("if !enabled {").unwrap();
+        assert!(disabled < handler.find("credential_route_denial(").unwrap());
+        assert!(disabled < handler.find("api_key_cache").unwrap());
     }
 
     #[test]
@@ -6612,26 +6590,17 @@ mod tenant_auth_tests {
         }
     }
 
-    // Grants are now cached for a short TTL (behaviour is tested in
-    // api_key_cache.rs); this pins the wiring so a revoke still evicts locally.
     #[test]
-    fn api_key_grants_are_cached_and_revocation_evicts_them() {
-        let source = include_str!("main.rs");
-        let resolver = source
+    fn live_key_check_precedes_any_ingest_fallback() {
+        let resolver = include_str!("main.rs")
             .split_once("async fn resolve_api_key_credential")
-            .expect("API key resolver must exist")
-            .1
-            .split("async fn resolve_tenant_inner")
-            .next()
-            .expect("tenant resolver must follow API key resolver");
-        assert!(resolver.contains("api_key_cache.fresh(&key_hash)"));
-        assert!(resolver.contains("config_db.resolve_api_key"));
-        assert!(resolver.contains("api_key_cache.stale_ingest(&key_hash)"));
-        let revoke = include_str!("handlers/settings.rs")
-            .split_once("pub async fn delete_api_key")
-            .expect("API key revoke handler must exist")
+            .unwrap()
             .1;
-        assert!(revoke.contains("api_key_cache.evict_key_id(&id)"));
+        assert!(
+            resolver.find("config_db.resolve_api_key").unwrap()
+                < resolver.find("cache.fallback").unwrap()
+        );
+        assert!(resolver.contains("cache.remove(&key_hash)"));
     }
 
     #[test]

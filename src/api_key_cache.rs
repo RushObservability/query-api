@@ -1,123 +1,159 @@
-//! Process-local cache of resolved API key grants, keyed by key hash. Only
-//! found grants are stored, so unknown keys cannot grow it.
-
+//! Optional single-replica outage buffer authorization. Healthy requests always
+//! check the shared store. Only a completed, scoped telemetry authorization can
+//! be reused, for the same key and signal and only after a backend error.
+use crate::clickhouse_config::{ApiKeyGrant, IngestPolicy};
 use std::{
     collections::HashMap,
     sync::Mutex,
     time::{Duration, Instant},
 };
 
-use crate::clickhouse_config::ApiKeyGrant;
-
-/// Grants are re-read after this long. A key revoked on another replica stops
-/// working here within this window; revokes on this replica evict at once.
-pub const FRESH_TTL: Duration = Duration::from_secs(30);
-/// While ClickHouse is unreachable, ingest-only keys keep their last good
-/// grant this long so telemetry still reaches the ingest spool.
-pub const INGEST_STALE_TTL: Duration = Duration::from_secs(15 * 60);
 const MAX_ENTRIES: usize = 8_192;
+const TELEMETRY: [&str; 5] = ["logs", "metrics", "traces", "rum", "profiles"];
+const GRACE_ENV: &str = "RUSH_INGEST_AUTH_GRACE_SECS";
 
 #[derive(Default)]
 struct Inner {
-    grants: HashMap<String, (ApiKeyGrant, Instant)>,
-    /// Bumped whenever a cached grant is revoked or evicted, so a lookup that
-    /// started before that cannot re-insert the revoked grant.
+    entries: HashMap<(String, &'static str), Entry>,
     generation: u64,
 }
 
-pub struct ApiKeyCache {
-    inner: Mutex<Inner>,
-    max_entries: usize,
+struct Entry {
+    grant: ApiKeyGrant,
+    policy: IngestPolicy,
+    checked_at: Instant,
 }
 
-impl Default for ApiKeyCache {
-    fn default() -> Self {
-        Self {
-            inner: Default::default(),
-            max_entries: MAX_ENTRIES,
-        }
-    }
+/// Kept in the current request until all scope, source and rate checks pass.
+pub struct PendingGrant {
+    hash: String,
+    generation: u64,
+    started: Instant,
+}
+
+#[derive(Default)]
+pub struct ApiKeyCache {
+    inner: Mutex<Inner>,
+    grace: Duration,
+}
+
+fn grace_period(raw: Option<&str>, replicas: usize) -> anyhow::Result<Duration> {
+    let secs = raw
+        .unwrap_or("0")
+        .parse::<u64>()
+        .ok()
+        .filter(|n| *n <= 300)
+        .ok_or_else(|| anyhow::anyhow!("{GRACE_ENV} must be an integer from 0 through 300"))?;
+    anyhow::ensure!(
+        secs == 0 || replicas == 1,
+        "{GRACE_ENV} requires a single API replica"
+    );
+    Ok(Duration::from_secs(secs))
 }
 
 impl ApiKeyCache {
+    pub(crate) fn from_env(replicas: usize) -> anyhow::Result<Self> {
+        let grace = grace_period(std::env::var(GRACE_ENV).ok().as_deref(), replicas)?;
+        if !grace.is_zero() {
+            tracing::warn!(
+                grace_secs = grace.as_secs(),
+                "Single-replica ingest authorization fallback enabled"
+            );
+        }
+        Ok(Self {
+            grace,
+            ..Self::default()
+        })
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Take this before the ClickHouse lookup and pass it to [`Self::insert`].
-    pub fn generation(&self) -> u64 {
-        self.lock().generation
+    pub fn begin(&self, hash: &str) -> Option<PendingGrant> {
+        (!self.grace.is_zero()).then(|| PendingGrant {
+            hash: hash.to_owned(),
+            generation: self.lock().generation,
+            started: Instant::now(),
+        })
     }
 
-    pub fn fresh(&self, key_hash: &str) -> Option<ApiKeyGrant> {
-        self.get(key_hash, Instant::now(), FRESH_TTL, false)
-    }
-
-    /// Last good grant for an ingest-only key, for use only when the lookup
-    /// failed. Query and legacy keys always fail closed.
-    pub fn stale_ingest(&self, key_hash: &str) -> Option<ApiKeyGrant> {
-        self.get(key_hash, Instant::now(), INGEST_STALE_TTL, true)
-    }
-
-    fn get(
+    pub fn remember(
         &self,
-        key_hash: &str,
-        now: Instant,
-        ttl: Duration,
-        ingest_only: bool,
-    ) -> Option<ApiKeyGrant> {
-        self.lock()
-            .grants
-            .get(key_hash)
-            .filter(|(grant, at)| {
-                now.saturating_duration_since(*at) < ttl
-                    && (!ingest_only || grant.key_type == "ingest")
-            })
-            .map(|(grant, _)| grant.clone())
-    }
-
-    pub fn insert(&self, key_hash: &str, grant: ApiKeyGrant, generation: u64) {
-        self.insert_at(key_hash, grant, generation, Instant::now());
-    }
-
-    fn insert_at(&self, key_hash: &str, grant: ApiKeyGrant, generation: u64, now: Instant) {
-        let mut inner = self.lock();
-        if inner.generation != generation {
+        pending: PendingGrant,
+        grant: &ApiKeyGrant,
+        policy: &IngestPolicy,
+        signal: &'static str,
+    ) {
+        if grant.key_type != "ingest"
+            || !policy.matches(&grant.tenant_id)
+            || !TELEMETRY.contains(&signal)
+            || !grant.signals.iter().any(|s| s == signal)
+            || !policy.allows(if signal == "traces" { "apm" } else { signal })
+        {
             return;
         }
-        if !inner.grants.contains_key(key_hash) && inner.grants.len() >= self.max_entries {
+        let mut inner = self.lock();
+        if inner.generation != pending.generation || pending.started.elapsed() >= self.grace {
+            return;
+        }
+        let key = (pending.hash, signal);
+        if inner.entries.len() >= MAX_ENTRIES && !inner.entries.contains_key(&key) {
             inner
-                .grants
-                .retain(|_, (_, at)| now.saturating_duration_since(*at) < INGEST_STALE_TTL);
-            if inner.grants.len() >= self.max_entries {
-                let oldest = inner
-                    .grants
-                    .iter()
-                    .min_by_key(|(_, (_, at))| *at)
-                    .map(|(hash, _)| hash.clone());
-                if let Some(oldest) = oldest {
-                    inner.grants.remove(&oldest);
-                }
+                .entries
+                .retain(|_, e| e.checked_at.elapsed() < self.grace);
+            if inner.entries.len() >= MAX_ENTRIES {
+                return;
             }
         }
-        inner.grants.insert(key_hash.to_string(), (grant, now));
+        inner.entries.insert(
+            key,
+            Entry {
+                grant: grant.clone(),
+                policy: policy.clone(),
+                checked_at: pending.started,
+            },
+        );
     }
 
-    /// The key no longer resolves (revoked on another replica). Unknown keys
-    /// were never cached, so they leave the generation alone; otherwise a flood
-    /// of random keys would refuse every real grant's insert.
-    pub fn remove(&self, key_hash: &str) {
+    pub fn fallback(
+        &self,
+        hash: &str,
+        signal: &'static str,
+    ) -> Option<(ApiKeyGrant, IngestPolicy, Duration)> {
+        if self.grace.is_zero() {
+            return None;
+        }
+        let inner = self.lock();
+        let e = inner.entries.get(&(hash.to_owned(), signal))?;
+        let age = e.checked_at.elapsed();
+        (age < self.grace).then(|| (e.grant.clone(), e.policy.clone(), age))
+    }
+
+    pub fn remove(&self, hash: &str) {
+        if self.grace.is_zero() {
+            return;
+        }
         let mut inner = self.lock();
-        if inner.grants.remove(key_hash).is_some() {
+        let before = inner.entries.len();
+        for signal in TELEMETRY {
+            inner.entries.remove(&(hash.to_owned(), signal));
+        }
+        if inner.entries.len() != before {
             inner.generation = inner.generation.wrapping_add(1);
         }
     }
 
-    /// Drop a revoked or changed key from this replica's cache.
     pub fn evict_key_id(&self, id: &str) {
         let mut inner = self.lock();
         inner.generation = inner.generation.wrapping_add(1);
-        inner.grants.retain(|_, (grant, _)| grant.id != id);
+        inner.entries.retain(|_, entry| entry.grant.id != id);
+    }
+
+    pub fn clear(&self) {
+        let mut inner = self.lock();
+        inner.generation = inner.generation.wrapping_add(1);
+        inner.entries.clear();
     }
 }
 
@@ -125,100 +161,123 @@ impl ApiKeyCache {
 mod tests {
     use super::*;
 
-    fn grant(id: &str, key_type: &str) -> ApiKeyGrant {
-        ApiKeyGrant {
-            id: id.into(),
+    fn fixture() -> (ApiKeyCache, ApiKeyGrant, IngestPolicy) {
+        let cache = ApiKeyCache {
+            grace: Duration::from_secs(60),
+            ..Default::default()
+        };
+        let grant = ApiKeyGrant {
+            id: "key1".into(),
             name: String::new(),
             tenant_id: "default".into(),
-            key_type: key_type.into(),
+            key_type: "ingest".into(),
             role: String::new(),
             agent: false,
-            signals: vec!["logs".into()],
-            rate_limit_per_minute: 0,
-            source_cidrs: Vec::new(),
+            signals: vec!["logs".into(), "collector".into()],
+            rate_limit_per_minute: 25,
+            source_cidrs: vec!["127.0.0.1/32".into()],
+        };
+        let policy = IngestPolicy {
+            id: "tenant1".into(),
+            name: "default".into(),
+            enabled: true,
+            auth_required: true,
+            ingest_auth_required: true,
+            disabled_signals: vec![],
+        };
+        (cache, grant, policy)
+    }
+
+    #[test]
+    fn grace_is_opt_in_bounded_and_single_replica_only() {
+        assert!(ApiKeyCache::default().begin("hash").is_none());
+        assert_eq!(grace_period(None, 2).unwrap(), Duration::ZERO);
+        assert_eq!(
+            grace_period(Some("300"), 1).unwrap(),
+            Duration::from_secs(300)
+        );
+        for value in ["-1", "301", "bad"] {
+            assert!(grace_period(Some(value), 1).is_err());
+        }
+        assert!(grace_period(Some("1"), 2).is_err());
+    }
+
+    #[test]
+    fn fallback_cannot_expand_scope_or_renew_itself() {
+        let (cache, grant, policy) = fixture();
+        cache.remember(cache.begin("h").unwrap(), &grant, &policy, "logs");
+        assert_eq!(cache.fallback("h", "logs").unwrap().0, grant);
+        assert!(cache.fallback("unknown", "logs").is_none());
+        assert!(cache.fallback("h", "metrics").is_none());
+        assert!(cache.fallback("h", "collector").is_none());
+        cache
+            .lock()
+            .entries
+            .get_mut(&("h".into(), "logs"))
+            .unwrap()
+            .checked_at -= cache.grace;
+        assert!(cache.fallback("h", "logs").is_none());
+    }
+
+    #[test]
+    fn revoked_or_disabled_permissions_cannot_be_reinserted() {
+        let (cache, grant, policy) = fixture();
+        for change in 0..3 {
+            cache.remember(cache.begin("h").unwrap(), &grant, &policy, "logs");
+            let pending = cache.begin("h").unwrap();
+            match change {
+                0 => cache.evict_key_id(&grant.id),
+                1 => cache.remove("h"),
+                _ => cache.clear(),
+            }
+            cache.remember(pending, &grant, &policy, "logs");
+            assert!(cache.fallback("h", "logs").is_none());
         }
     }
 
-    fn fresh_at(cache: &ApiKeyCache, key_hash: &str, now: Instant) -> Option<ApiKeyGrant> {
-        cache.get(key_hash, now, FRESH_TTL, false)
-    }
-
-    fn stale_at(cache: &ApiKeyCache, key_hash: &str, now: Instant) -> Option<ApiKeyGrant> {
-        cache.get(key_hash, now, INGEST_STALE_TTL, true)
-    }
-
     #[test]
-    fn grants_expire_after_the_fresh_ttl() {
-        let cache = ApiKeyCache::default();
-        let start = Instant::now();
-        cache.insert_at("h", grant("k1", "ingest"), cache.generation(), start);
-        assert_eq!(cache.fresh("h").unwrap().id, "k1");
-        assert!(fresh_at(&cache, "h", start + FRESH_TTL - Duration::from_secs(1)).is_some());
-        assert!(fresh_at(&cache, "h", start + FRESH_TTL).is_none());
-    }
-
-    #[test]
-    fn only_ingest_keys_fall_back_to_a_stale_grant() {
-        let cache = ApiKeyCache::default();
-        let start = Instant::now();
-        let generation = cache.generation();
-        cache.insert_at("ingest", grant("k1", "ingest"), generation, start);
-        cache.insert_at("query", grant("k2", "query"), generation, start);
-        cache.insert_at("legacy", grant("k3", "legacy"), generation, start);
-        let later = start + Duration::from_secs(10 * 60);
-        assert_eq!(stale_at(&cache, "ingest", later).unwrap().id, "k1");
-        assert!(stale_at(&cache, "query", later).is_none());
-        assert!(stale_at(&cache, "legacy", later).is_none());
-        assert!(stale_at(&cache, "query", start).is_none());
-        assert!(stale_at(&cache, "ingest", start + INGEST_STALE_TTL).is_none());
-    }
-
-    #[test]
-    fn revoke_evicts_and_blocks_racing_inserts() {
-        let cache = ApiKeyCache::default();
-        cache.insert("h", grant("k1", "ingest"), cache.generation());
-        let before_revoke = cache.generation();
-        cache.evict_key_id("k1");
-        assert!(cache.fresh("h").is_none());
-        assert!(cache.stale_ingest("h").is_none());
-        // A lookup that read the key before the revoke must not re-cache it.
-        cache.insert("h", grant("k1", "ingest"), before_revoke);
-        assert!(cache.fresh("h").is_none());
-
-        cache.insert("h", grant("k1", "ingest"), cache.generation());
+    fn each_signal_needs_its_own_prior_grant_and_revocation_clears_them_together() {
+        let (cache, mut grant, policy) = fixture();
+        grant.signals.push("metrics".into());
+        cache.remember(cache.begin("h").unwrap(), &grant, &policy, "logs");
+        assert!(cache.fallback("h", "metrics").is_none());
+        cache.remember(cache.begin("h").unwrap(), &grant, &policy, "metrics");
+        assert!(cache.fallback("h", "logs").is_some());
+        assert!(cache.fallback("h", "metrics").is_some());
         cache.remove("h");
-        assert!(cache.stale_ingest("h").is_none());
+        assert!(cache.lock().entries.is_empty());
     }
 
     #[test]
-    fn unknown_key_misses_do_not_block_caching_real_keys() {
-        let cache = ApiKeyCache::default();
-        let generation = cache.generation(); // a real key's lookup starts
-        cache.remove("unknown"); // a random key misses meanwhile
-        cache.insert("real", grant("k1", "ingest"), generation);
-        assert_eq!(cache.fresh("real").unwrap().id, "k1");
-
-        // A cached key that stops resolving still blocks racing inserts.
-        let before_miss = cache.generation();
-        cache.remove("real");
-        cache.insert("real", grant("k1", "ingest"), before_miss);
-        assert!(cache.fresh("real").is_none());
+    fn fallback_storage_has_a_hard_cap_and_reclaims_expired_entries() {
+        let (cache, grant, policy) = fixture();
+        for i in 0..=MAX_ENTRIES {
+            cache.remember(
+                cache.begin(&i.to_string()).unwrap(),
+                &grant,
+                &policy,
+                "logs",
+            );
+        }
+        assert_eq!(cache.lock().entries.len(), MAX_ENTRIES);
+        cache.lock().entries.values_mut().next().unwrap().checked_at -= cache.grace;
+        cache.remember(cache.begin("new").unwrap(), &grant, &policy, "logs");
+        assert!(cache.fallback("new", "logs").is_some());
+        assert_eq!(cache.lock().entries.len(), MAX_ENTRIES);
     }
 
     #[test]
-    fn size_is_bounded_by_evicting_the_oldest_grant() {
-        let cache = ApiKeyCache {
-            inner: Default::default(),
-            max_entries: 2,
-        };
-        let start = Instant::now();
-        cache.insert_at("a", grant("a", "ingest"), 0, start);
-        cache.insert_at("b", grant("b", "ingest"), 0, start + Duration::from_secs(1));
-        cache.insert_at("c", grant("c", "ingest"), 0, start + Duration::from_secs(2));
-        assert_eq!(cache.lock().grants.len(), 2);
-        let now = start + Duration::from_secs(3);
-        assert!(fresh_at(&cache, "a", now).is_none());
-        assert!(fresh_at(&cache, "b", now).is_some());
-        assert!(fresh_at(&cache, "c", now).is_some());
+    fn no_grace_for_read_keys_control_routes_or_disabled_signals() {
+        let (cache, mut grant, mut policy) = fixture();
+        for key_type in ["query", "legacy"] {
+            grant.key_type = key_type.into();
+            cache.remember(cache.begin("h").unwrap(), &grant, &policy, "logs");
+        }
+        grant.key_type = "ingest".into();
+        cache.remember(cache.begin("h").unwrap(), &grant, &policy, "collector");
+        cache.remember(cache.begin("h").unwrap(), &grant, &policy, "metrics");
+        policy.disabled_signals.push("logs".into());
+        cache.remember(cache.begin("h").unwrap(), &grant, &policy, "logs");
+        assert!(cache.lock().entries.is_empty());
     }
 }
