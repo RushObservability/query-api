@@ -129,6 +129,26 @@ jobs:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: Install the release Rust toolchain
+        uses: dtolnay/rust-toolchain@2c7215f132e9ebf062739d9130488b56d53c060c # master, reviewed 2026-08-02
+        with:
+          toolchain: 1.89.0
+
+      - name: Inventory the locked Rust release graph
+        env:
+          ARCH: ${{ matrix.arch }}
+          VERSION: ${{ needs.security-gate.outputs.version }}
+        run: python3 scripts/rust_sbom.py --version "$VERSION" --arch "$ARCH" --output-dir "$RUNNER_TEMP/rust-sbom"
+
+      - name: Upload Rust SBOM
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rust-sbom-${{ matrix.arch }}
+          path: ${{ runner.temp }}/rust-sbom/rush-api-${{ needs.security-gate.outputs.tag }}-linux-${{ matrix.arch }}.cargo.cdx.json
+          if-no-files-found: error
+          retention-days: 90
+          overwrite: true
+
       # github.repository keeps the owner's casing (RushObservability/query-api),
       # but an OCI reference must be lowercase.
       - name: Normalise the image name to lower case
@@ -194,9 +214,16 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # Lowercase for the hand-built references below: the index, the SBOM, and
-      # both attestations. Keeps working if the repository is ever renamed.
+      # attestations. Keeps working if the repository is ever renamed.
       - name: Normalise the image name to lower case
         run: echo "IMAGE_NAME=$(echo '${{ github.repository }}' | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_ENV"
+
+      - name: Download Rust inventories
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: rust-sboms
+          pattern: rust-sbom-*
+          merge-multiple: true
 
       - name: Download digests
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -270,6 +297,37 @@ jobs:
           sbom-path: rush-api-${{ needs.security-gate.outputs.tag }}.spdx.json
           push-to-registry: true
 
+      - name: Resolve each platform image from the published index
+        id: platforms
+        env:
+          IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ steps.push.outputs.digest }}
+        run: |
+          set -euo pipefail
+          index="$(docker buildx imagetools inspect "$IMAGE" --raw)"
+          for arch in amd64 arm64; do
+            digest="$(jq -er --arg arch "$arch" '
+              [.manifests[] | select(.platform.os == "linux" and .platform.architecture == $arch) | .digest]
+              | select(length == 1) | .[0] | select(test("^sha256:[0-9a-f]{64}$"))
+            ' <<< "$index")"
+            echo "$arch=$digest" >> "$GITHUB_OUTPUT"
+          done
+
+      - name: Attest amd64 Rust SBOM
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-name: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          subject-digest: ${{ steps.platforms.outputs.amd64 }}
+          sbom-path: rust-sboms/rush-api-${{ needs.security-gate.outputs.tag }}-linux-amd64.cargo.cdx.json
+          push-to-registry: true
+
+      - name: Attest arm64 Rust SBOM
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-name: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          subject-digest: ${{ steps.platforms.outputs.arm64 }}
+          sbom-path: rust-sboms/rush-api-${{ needs.security-gate.outputs.tag }}-linux-arm64.cargo.cdx.json
+          push-to-registry: true
+
       - name: Record immutable release coordinates
         env:
           IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
@@ -281,6 +339,7 @@ jobs:
             echo
             echo "- Image: \`${IMAGE}@${DIGEST}\`"
             echo "- SBOM artifact: \`${SBOM_ARTIFACT}\` (SPDX JSON, retained 90 days)"
+            echo "- Rust SBOMs: rust-sbom-amd64 and rust-sbom-arm64 (CycloneDX JSON, retained 90 days)"
             echo "- Provenance and SBOM attestations: GitHub artifact attestations and OCI registry referrers"
             echo
             echo '```sh'
@@ -318,6 +377,8 @@ jobs:
           release_args=(
             "$RELEASE_TAG"
             "$SBOM_PATH"
+            "rust-sboms/rush-api-${RELEASE_TAG}-linux-amd64.cargo.cdx.json"
+            "rust-sboms/rush-api-${RELEASE_TAG}-linux-arm64.cargo.cdx.json"
             --verify-tag
             --title "$RELEASE_TAG"
             --generate-notes
