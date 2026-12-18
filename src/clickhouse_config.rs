@@ -4147,14 +4147,7 @@ impl ConfigDb {
             // explicit development compatibility switch. Existing tenant rows
             // are never silently rewritten; startup/readiness reports an open
             // tenant so operators can plan the migration.
-            let allow_anonymous = std::env::var("RUSH_ALLOW_ANONYMOUS_DEFAULT")
-                .map(|value| {
-                    matches!(
-                        value.trim().to_ascii_lowercase().as_str(),
-                        "1" | "true" | "yes"
-                    )
-                })
-                .unwrap_or(false);
+            let allow_anonymous = crate::api_key_auth::allow_anonymous_default();
             self.client
                 .query("INSERT INTO config_tenants (id, name, enabled, auth_required, created_at, version, is_deleted) VALUES (?, ?, 1, ?, ?, ?, 0)")
                 .bind("default")

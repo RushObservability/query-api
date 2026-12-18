@@ -2700,6 +2700,11 @@ async fn main() -> anyhow::Result<()> {
     // migrations, background work, or the HTTP listener can start.
     rush_api::edition::validate_startup()?;
     let production = rush_api::api_key_auth::production_mode();
+    rush_api::api_key_auth::validate_anonymous_default(
+        rush_api::api_key_auth::anonymous_default_requested(),
+        production,
+    )
+    .map_err(anyhow::Error::msg)?;
     let api_key_secret = std::env::var("RUSH_API_KEY_SECRET").ok();
     rush_api::handlers::auth::validate_cookie_security()
         .map_err(|error| anyhow::anyhow!("invalid cookie security configuration: {error}"))?;
@@ -3211,6 +3216,26 @@ async fn main() -> anyhow::Result<()> {
             .map_err(|error| anyhow::anyhow!("invalid SSO-only break-glass account: {error}"))?;
     }
     config_db.ensure_default_templates().await?;
+    // An older development install may have persisted the bootstrap override.
+    // Check both settings even for a disabled default tenant, without changing
+    // an administrator's explicit choices on upgrade.
+    if production && !default_tenant_created {
+        let (_, _, _, query_auth, _) = config_db
+            .get_tenant("default")
+            .await?
+            .context("missing default tenant during authentication review")?;
+        let ingest_auth = config_db
+            .tenant_ingest_auth_required_checked("default")
+            .await?
+            .context("missing default tenant ingest policy during authentication review")?;
+        if !query_auth || !ingest_auth {
+            tracing::warn!(
+                query_auth_required = query_auth,
+                ingest_auth_required = ingest_auth,
+                "Review the default tenant in Settings > Tenants. Removing RUSH_ALLOW_ANONYMOUS_DEFAULT does not change stored query or ingest authentication."
+            );
+        }
+    }
     let tenants = config_db.list_tenants().await?;
     let anonymous_query_tenants = tenants
         .iter()
@@ -3232,7 +3257,7 @@ async fn main() -> anyhow::Result<()> {
         tracing::warn!(
             query_tenants = ?anonymous_query_tenants,
             ingest_tenants = ?anonymous_ingest_tenants,
-            "enabled tenants intentionally permit anonymous access; review tenant authentication settings"
+            "enabled tenants permit anonymous access. Review tenant authentication settings"
         );
     }
     if rush_api::api_key_auth::allow_anonymous_default() {

@@ -16,8 +16,22 @@ pub fn env_flag(name: &str) -> bool {
         .unwrap_or(false)
 }
 
-pub fn allow_anonymous_default() -> bool {
+pub fn anonymous_default_requested() -> bool {
     env_flag("RUSH_ALLOW_ANONYMOUS_DEFAULT")
+}
+
+pub fn validate_anonymous_default(requested: bool, production: bool) -> Result<bool, &'static str> {
+    if requested && production {
+        return Err(
+            "RUSH_ALLOW_ANONYMOUS_DEFAULT requires an explicit development, local or test environment. Remove the override and review both query and ingest authentication for the default tenant.",
+        );
+    }
+    Ok(requested)
+}
+
+/// Bootstrap and request handling also fail closed if called outside normal startup.
+pub fn allow_anonymous_default() -> bool {
+    validate_anonymous_default(anonymous_default_requested(), production_mode()).unwrap_or(false)
 }
 
 pub fn allow_insecure_tenant_reads() -> bool {
@@ -217,6 +231,26 @@ mod tests {
     fn explicit_development_mode_allows_a_weak_api_key_secret() {
         assert!(validate_api_key_secret(None, false).is_ok());
         assert!(validate_api_key_secret(Some("development-only"), false).is_ok());
+    }
+
+    #[test]
+    fn anonymous_default_requires_explicit_development() {
+        for env in [
+            None,
+            Some(""),
+            Some("prod"),
+            Some("production"),
+            Some("typo"),
+        ] {
+            let production = is_production_environment(env);
+            assert!(validate_anonymous_default(true, production).is_err());
+            assert_eq!(validate_anonymous_default(false, production), Ok(false));
+        }
+        for env in ["development", "dev", "local", "test"] {
+            let production = is_production_environment(Some(env));
+            assert_eq!(validate_anonymous_default(true, production), Ok(true));
+            assert_eq!(validate_anonymous_default(false, production), Ok(false));
+        }
     }
 
     #[test]
