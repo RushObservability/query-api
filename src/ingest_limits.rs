@@ -4,6 +4,8 @@
 //! same compressed/decompressed byte ceilings, entity budgets, decode semaphore,
 //! stable public errors, and low-cardinality rejection metrics.
 
+mod body;
+
 use axum::http::StatusCode;
 use bytes::Bytes;
 use serde::de::{Deserialize, DeserializeSeed, Deserializer, SeqAccess, Visitor};
@@ -33,6 +35,7 @@ pub struct IngestLimits {
     pub max_labels_per_series: usize,
     pub max_label_name_bytes: usize,
     pub max_label_value_bytes: usize,
+    buffer: body::Budget,
     decode: Arc<Semaphore>,
     decode_wait: Duration,
     metrics: Arc<SelfMetrics>,
@@ -65,7 +68,15 @@ impl IngestLimits {
         let decode_concurrency =
             env_limit("RUSH_INGEST_DECODE_CONCURRENCY", cores.min(1024), 1, 1024)?;
 
+        let buffer_bytes = env_limit(
+            "RUSH_INGEST_MAX_BUFFERED_BYTES",
+            (128 * MIB).max(2 * max_compressed_bytes),
+            2 * max_compressed_bytes,
+            1024 * MIB,
+        )?;
+        let read_secs = env_limit("RUSH_INGEST_BODY_TIMEOUT_SECS", 15, 1, 120)?;
         Ok(Self {
+            buffer: body::Budget::new(buffer_bytes, Duration::from_secs(read_secs as u64)),
             max_compressed_bytes,
             max_decompressed_bytes,
             max_entities,
@@ -84,6 +95,7 @@ impl IngestLimits {
     #[cfg(test)]
     pub fn for_test(metrics: Arc<SelfMetrics>) -> Self {
         Self {
+            buffer: body::Budget::new(128 * MIB, Duration::from_secs(15)),
             max_compressed_bytes: 1024,
             max_decompressed_bytes: 4096,
             max_entities: 100,
@@ -458,7 +470,7 @@ fn bounded_source(source: &'static str) -> &'static str {
 fn bounded_reason(reason: &'static str) -> &'static str {
     match reason {
         "compressed_bytes" | "decompressed_bytes" | "entity_count" | "decode_concurrency"
-        | "malformed" => reason,
+        | "buffer_capacity" | "body_timeout" | "rate_store" | "malformed" => reason,
         _ => "other",
     }
 }

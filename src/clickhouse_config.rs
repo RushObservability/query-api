@@ -3033,6 +3033,10 @@ impl ConfigDb {
         Ok(db)
     }
 
+    pub(crate) fn uses_keeper(&self) -> bool {
+        self.sso_claim_store_mode == SsoClaimStoreMode::Keeper
+    }
+
     async fn initialize_sso_claim_store(&self) -> anyhow::Result<()> {
         if self.sso_claim_store_mode == SsoClaimStoreMode::Local {
             tracing::warn!(
