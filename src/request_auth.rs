@@ -12,7 +12,8 @@ use std::future::Future;
 use std::time::Instant;
 
 use crate::AppState;
-use crate::clickhouse_config::{ApiKeyGrant, SessionUser};
+use crate::api_key_cache::PendingGrant;
+use crate::clickhouse_config::{ApiKeyGrant, IngestPolicy, SessionUser};
 
 #[derive(Default)]
 struct RequestSessionCache {
@@ -21,6 +22,37 @@ struct RequestSessionCache {
     entry: Option<(String, Option<SessionUser>)>,
     /// Query API key that tenant middleware resolved for this request, if any.
     api_key: Option<ApiKeyGrant>,
+    pending_grant: Option<PendingGrant>,
+    ingest_policy: Option<IngestPolicy>,
+}
+
+pub fn set_pending_grant(grant: PendingGrant) {
+    let _ = REQUEST_SESSION_CACHE.try_with(|cache| cache.borrow_mut().pending_grant = Some(grant));
+}
+
+pub fn take_pending_grant() -> Option<PendingGrant> {
+    REQUEST_SESSION_CACHE
+        .try_with(|cache| cache.borrow_mut().pending_grant.take())
+        .ok()
+        .flatten()
+}
+
+pub fn set_ingest_policy(policy: IngestPolicy) {
+    let _ = REQUEST_SESSION_CACHE.try_with(|cache| cache.borrow_mut().ingest_policy = Some(policy));
+}
+
+pub fn ingest_policy(tenant: &str) -> Option<IngestPolicy> {
+    REQUEST_SESSION_CACHE
+        .try_with(|cache| {
+            cache
+                .borrow()
+                .ingest_policy
+                .as_ref()
+                .filter(|p| p.matches(tenant))
+                .cloned()
+        })
+        .ok()
+        .flatten()
 }
 
 /// Set only after a signed notebook delegation is revalidated for this request.
@@ -199,6 +231,25 @@ mod tests {
             rate_limit_per_minute: 0,
             source_cidrs: Vec::new(),
         }
+    }
+
+    #[tokio::test]
+    async fn ingest_policy_is_bound_to_the_request_and_both_tenant_identifiers() {
+        scope(async {
+            set_ingest_policy(IngestPolicy {
+                id: "tenant1".into(),
+                name: "team".into(),
+                enabled: true,
+                auth_required: true,
+                ingest_auth_required: false,
+                disabled_signals: vec!["logs".into()],
+            });
+            assert!(!ingest_policy("team").unwrap().allows("logs"));
+            assert!(ingest_policy("tenant1").unwrap().allows("metrics"));
+            assert!(ingest_policy("other").is_none());
+        })
+        .await;
+        scope(async { assert!(ingest_policy("team").is_none()) }).await;
     }
 
     #[tokio::test]

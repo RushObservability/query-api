@@ -40,7 +40,24 @@ pub async fn write_gated(
     let signal = signal_label(cat);
     let bytes = batch.approx_bytes();
 
-    if !state.config_db.tenant_signal_enabled(tenant_id, cat).await {
+    let enabled = state
+        .config_db
+        .tenant_signal_enabled(tenant_id, cat)
+        .await
+        .map_err(|_| {
+            // Normal HTTP admission returns 503 before decoding. A write without
+            // that request scope must still be retried instead of acknowledged.
+            record_ingest(
+                state,
+                signal,
+                "rejected",
+                n as u64,
+                bytes,
+                started.elapsed().as_secs_f64() * 1000.0,
+            );
+            WriteError::Backpressure
+        })?;
+    if !enabled {
         // Accepted-but-dropped: no error to the sender, but count it so the
         // tenant-signals endpoint can surface the blocked volume.
         state

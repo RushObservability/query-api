@@ -20,9 +20,7 @@ use std::time::{Duration, Instant};
 pub type SessionUser = (String, String, String, String, String);
 /// (id, name, enabled, auth_required) for a tenant; None = tenant not found.
 type TenantFlags = Option<(String, String, bool, bool)>;
-type ApiKeyLookupResult = Result<Option<ApiKeyGrant>, String>;
-type ApiKeyLookupCell = Arc<tokio::sync::OnceCell<ApiKeyLookupResult>>;
-/// The one in-flight read for a tenant config cache key and its shared result.
+/// Only concurrent requests share a read. Completed results cannot authorize a later request.
 type ConfigFlight<V> = Arc<tokio::sync::OnceCell<Result<V, String>>>;
 
 /// Credential bounds are enforced both at the HTTP boundary and immediately
@@ -689,30 +687,45 @@ pub struct ApiKeyRecord {
     pub created_at: String,
 }
 
-/// Resolve a key hash to its grant. The hash table drives the lookup; name and
-/// role live only on `config_api_keys`, so they are joined by key id. A missing
-/// row there yields empty strings, which [`ApiKeyGrant::query_role`] treats as
-/// `viewer`.
-const API_KEY_RESOLVE_SQL: &str = "SELECT h.id AS id, h.tenant_id AS tenant_id, h.key_type AS key_type, h.signals AS signals, h.rate_limit_per_minute AS rate_limit_per_minute, h.source_cidrs AS source_cidrs, h.is_deleted AS is_deleted, k.name AS name, k.role AS role, k.agent AS agent FROM config_api_keys_by_hash AS h FINAL LEFT JOIN (SELECT id, name, role, agent FROM config_api_keys FINAL WHERE is_deleted = 0) AS k ON k.id = h.id WHERE h.key_hash = ? LIMIT 1";
+/// Require a live source row with the same hash. An outdated lookup index
+/// cannot restore a revoked key or the previous scope of a rotated key.
+const API_KEY_RESOLVE_SQL: &str = "SELECT h.id AS id, k.tenant_id AS tenant_id, k.key_type AS key_type,
+    k.signals AS signals, k.rate_limit_per_minute AS rate_limit_per_minute,
+    k.source_cidrs AS source_cidrs, h.is_deleted AS is_deleted, k.name AS name,
+    k.role AS role, k.agent AS agent
+    FROM config_api_keys_by_hash AS h FINAL
+    INNER JOIN (SELECT id, key_hash, tenant_id, key_type, signals, rate_limit_per_minute,
+                       source_cidrs, name, role, agent FROM config_api_keys FINAL WHERE is_deleted = 0) AS k
+      ON k.id = h.id AND k.key_hash = h.key_hash
+    WHERE h.key_hash = ? LIMIT 1";
 
-/// TTL for the config-plane read caches below. Mutations through this process
-/// clear the caches immediately; mutations from another replica are visible
-/// after at most this long. Keep it short — these exist to absorb the
-/// per-request auth fan-out, not to be a long-lived cache.
-const CONFIG_CACHE_TTL: Duration = Duration::from_secs(30);
-/// Ingest admission reads tenant config first, so a hung ClickHouse must not
-/// hold requests (and their bodies) forever.
 const CONFIG_LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
-/// When a refresh fails or times out, a cached value up to this old is served
-/// so ingest keeps spooling through an outage. With nothing cached the lookup
-/// fails as before, so callers that fail closed still do.
-const CONFIG_CACHE_STALE_TTL: Duration = Duration::from_secs(300);
-/// Keep attacker-controlled tenant names and user ids from growing the
-/// process-local config caches without bound. Entries are still refreshed on
-/// demand when a cache is full, so this limit changes memory use, not auth
-/// semantics.
-const MAX_CONFIG_CACHE_ENTRIES: usize = 8_192;
-const CONFIG_CACHE_MAINTENANCE_EVERY: u64 = 1_024;
+
+/// One authoritative decision per ingest request. Missing signal rows are
+/// enabled, but a failed lookup never produces a snapshot.
+#[derive(Clone, Debug, PartialEq, Eq, clickhouse::Row, serde::Deserialize)]
+pub struct IngestPolicy {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub auth_required: bool,
+    pub ingest_auth_required: bool,
+    pub disabled_signals: Vec<String>,
+}
+
+impl IngestPolicy {
+    pub fn matches(&self, tenant: &str) -> bool {
+        self.id == tenant || self.name == tenant
+    }
+
+    pub fn allows(&self, signal: &str) -> bool {
+        self.enabled && !self.disabled_signals.iter().any(|s| s == signal)
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("tenant name is already reserved")]
+pub struct TenantNameConflict;
 
 /// Run `lookup` once for every concurrent caller with the same `key`, bounded
 /// by `CONFIG_LOOKUP_TIMEOUT`, and hand each of them the result.
@@ -754,17 +767,6 @@ impl<K: Eq + std::hash::Hash, V> Drop for Landed<'_, K, V> {
         self.flights
             .remove_if(self.key, |_, current| Arc::ptr_eq(current, &self.cell));
     }
-}
-
-/// A cached value no older than `CONFIG_CACHE_STALE_TTL`.
-fn stale<K: Eq + std::hash::Hash, V: Clone>(
-    cache: &DashMap<K, (V, Instant)>,
-    key: &K,
-) -> Option<V> {
-    cache
-        .get(key)
-        .filter(|entry| entry.1.elapsed() < CONFIG_CACHE_STALE_TTL)
-        .map(|entry| entry.0.clone())
 }
 
 const SSO_CLAIM_STORE_ENV: &str = "RUSH_SSO_REPLAY_STORE";
@@ -989,25 +991,21 @@ fn sso_claim_store_mode(
     }
 }
 
-fn configured_sso_claim_store_mode() -> anyhow::Result<SsoClaimStoreMode> {
-    let replicas = std::env::var(QUERY_API_REPLICAS_ENV)
-        .ok()
-        .map(|value| {
-            value
+// Both the coordination and ingest-buffer settings can declare a shared
+// deployment. Use the stricter value for all authorization decisions.
+fn configured_replicas() -> anyhow::Result<usize> {
+    let mut replicas = 1;
+    for env in [QUERY_API_REPLICAS_ENV, "RUSH_EXPECTED_QUERY_API_REPLICAS"] {
+        if let Ok(value) = std::env::var(env) {
+            let count = value
                 .parse::<usize>()
                 .ok()
-                .filter(|count| *count > 0)
-                .ok_or_else(|| {
-                    anyhow::anyhow!("{QUERY_API_REPLICAS_ENV} must be a positive integer")
-                })
-        })
-        .transpose()?
-        .unwrap_or(1);
-    sso_claim_store_mode(
-        std::env::var(SSO_CLAIM_STORE_ENV).ok().as_deref(),
-        replicas,
-        crate::api_key_auth::production_mode(),
-    )
+                .filter(|n| *n > 0)
+                .ok_or_else(|| anyhow::anyhow!("{env} must be a positive integer"))?;
+            replicas = replicas.max(count);
+        }
+    }
+    Ok(replicas)
 }
 
 fn sso_claim_storage_key(key: &str) -> String {
@@ -1291,10 +1289,9 @@ mod auth_storage_tests {
         assert!(source.contains("FROM config_api_keys_by_hash AS h FINAL"));
         assert!(source.contains("WHERE h.key_hash = ? LIMIT 1"));
         assert!(source.contains("Ok(row) if row.is_deleted == 0"));
-        // Role and name come from config_api_keys so the materialized view is unchanged.
-        assert!(source.contains(
-            "SELECT id, name, role, agent FROM config_api_keys FINAL WHERE is_deleted = 0"
-        ));
+        assert!(API_KEY_RESOLVE_SQL.contains("INNER JOIN"));
+        assert!(API_KEY_RESOLVE_SQL.contains("FROM config_api_keys FINAL WHERE is_deleted = 0"));
+        assert!(API_KEY_RESOLVE_SQL.contains("k.id = h.id AND k.key_hash = h.key_hash"));
     }
 
     #[test]
@@ -1337,15 +1334,6 @@ mod auth_storage_tests {
         ));
         assert!(source.contains("FROM config_sso_active_provider FINAL"));
         assert!(source.contains("ifNull(roles.role, 'viewer') AS role"));
-    }
-
-    #[test]
-    fn config_plane_caches_have_expiry_maintenance_and_a_hard_insert_cap() {
-        let source = include_str!("clickhouse_config.rs");
-        assert!(source.contains("const MAX_CONFIG_CACHE_ENTRIES: usize = 8_192"));
-        assert!(source.contains("fn maintain_config_caches(&self)"));
-        assert!(source.contains(".retain(|_, (_, cached_at)| Self::cache_fresh(*cached_at))"));
-        assert!(source.contains("self.signal_cache.len() < MAX_CONFIG_CACHE_ENTRIES"));
     }
 
     #[test]
@@ -2809,25 +2797,11 @@ mod default_detection_rule_tests {
 pub struct ConfigDb {
     metrics: std::sync::OnceLock<std::sync::Arc<crate::self_metrics::SelfMetrics>>,
     pub client: Client,
-    /// Tenant name-or-id → flags. Negative results are cached too so unknown
-    /// tenants on the ingest path don't hammer ClickHouse.
-    tenant_cache: DashMap<String, (TenantFlags, Instant)>,
-    /// Tenant name-or-id → whether ingest requires a scoped key. Tenants with
-    /// no explicit row inherit their legacy `auth_required` value.
-    ingest_auth_cache: DashMap<String, (bool, Instant)>,
-    /// (tenant_id_or_name, signal) → (enabled, cached_at). Hit on every ingest
-    /// request to decide drop-vs-write, so it mirrors the tenant_flags TTL cache.
-    /// Defaults (no stored row) are cached too so all-enabled tenants stay cheap.
-    signal_cache: DashMap<(String, String), (bool, Instant)>,
-    /// One ClickHouse read at a time per key for the three caches above, so
-    /// an expiry under load does not stampede.
     tenant_flags_inflight: DashMap<String, ConfigFlight<TenantFlags>>,
-    ingest_auth_inflight: DashMap<String, ConfigFlight<Option<bool>>>,
-    signal_inflight: DashMap<(String, String), ConfigFlight<bool>>,
-    /// Identical API-key hashes being validated at the same instant share one
-    /// ClickHouse lookup. Completed results are removed immediately, so key
-    /// revocation remains visible on the next request without a cache TTL.
-    api_key_inflight: DashMap<String, ApiKeyLookupCell>,
+    ingest_policy_inflight: DashMap<String, ConfigFlight<Option<IngestPolicy>>>,
+    api_key_inflight: DashMap<String, ConfigFlight<Option<ApiKeyGrant>>>,
+    pub api_key_cache: crate::api_key_cache::ApiKeyCache,
+    tenant_creation_lock: tokio::sync::Mutex<()>,
     /// Serializes canonical username checks and inserts inside one replica.
     /// Authentication also fails closed if separately racing replicas ever
     /// produce a collision.
@@ -2837,7 +2811,6 @@ pub struct ConfigDb {
     sso_claim_store_mode: SsoClaimStoreMode,
     local_sso_claims: DashMap<String, i64>,
     sso_claim_cleanup_counter: AtomicU64,
-    config_cache_maintenance_counter: AtomicU64,
     session_policy: SessionPolicy,
     /// Global administrator policy, shared through config_settings. Reload at
     /// most every 30 seconds on each replica; user/session validity is uncached.
@@ -3012,7 +2985,12 @@ impl ConfigDb {
     }
 
     pub async fn open(url: &str, user: &str, password: &str) -> anyhow::Result<Self> {
-        let sso_claim_store_mode = configured_sso_claim_store_mode()?;
+        let replicas = configured_replicas()?;
+        let sso_claim_store_mode = sso_claim_store_mode(
+            std::env::var(SSO_CLAIM_STORE_ENV).ok().as_deref(),
+            replicas,
+            crate::api_key_auth::production_mode(),
+        )?;
         let session_policy = SessionPolicy::from_env()?;
         let session_hmac_secret = session_hmac_secret_from_env()?;
         let client = crate::clickhouse_client::connect(url)?
@@ -3022,24 +3000,32 @@ impl ConfigDb {
         let db = Self {
             metrics: std::sync::OnceLock::new(),
             client,
-            tenant_cache: DashMap::new(),
-            ingest_auth_cache: DashMap::new(),
-            signal_cache: DashMap::new(),
             tenant_flags_inflight: DashMap::new(),
-            ingest_auth_inflight: DashMap::new(),
-            signal_inflight: DashMap::new(),
+            ingest_policy_inflight: DashMap::new(),
             api_key_inflight: DashMap::new(),
+            api_key_cache: crate::api_key_cache::ApiKeyCache::from_env(replicas)?,
+            tenant_creation_lock: tokio::sync::Mutex::new(()),
             username_mutation_lock: tokio::sync::Mutex::new(()),
             sso_claim_store_mode,
             local_sso_claims: DashMap::new(),
             sso_claim_cleanup_counter: AtomicU64::new(0),
-            config_cache_maintenance_counter: AtomicU64::new(0),
             session_policy,
             session_policy_cache: tokio::sync::Mutex::new(None),
             session_hmac_secret,
         };
         db.run_migrations().await?;
         db.initialize_sso_claim_store().await?;
+        if db.sso_claim_store_mode == SsoClaimStoreMode::Keeper {
+            // Reservations have no expiry and must never share the SSO cleanup job.
+            db.client
+                .query(
+                    "CREATE TABLE IF NOT EXISTS config_tenant_name_reservations (
+                normalized_name String, tenant_id String
+            ) ENGINE = KeeperMap('tenant_name_reservations') PRIMARY KEY normalized_name",
+                )
+                .execute()
+                .await?;
+        }
         // Do this at startup so the first unknown-user login has no one-time
         // initialization cost that could become a timing signal.
         password_work(dummy_password_hash).await?;
@@ -3072,49 +3058,6 @@ impl ConfigDb {
             "SSO replay protection uses the shared ClickHouse Keeper claim store"
         );
         Ok(())
-    }
-
-    /// Drop all config-plane caches. Called by every tenant/user/group mutation:
-    /// coarse but cheap (the caches rebuild on next request), and it guarantees
-    /// permission changes made through this process take effect immediately.
-    fn invalidate_config_caches(&self) {
-        self.tenant_cache.clear();
-        self.ingest_auth_cache.clear();
-        self.signal_cache.clear();
-    }
-
-    fn cache_fresh(at: Instant) -> bool {
-        at.elapsed() < CONFIG_CACHE_TTL
-    }
-
-    /// Opportunistically discard expired entries. The fast path is one relaxed
-    /// atomic increment; a full scan happens infrequently or whenever a cache
-    /// reaches its cap.
-    fn maintain_config_caches(&self) {
-        let maintenance_due = self
-            .config_cache_maintenance_counter
-            .fetch_add(1, Ordering::Relaxed)
-            % CONFIG_CACHE_MAINTENANCE_EVERY
-            == 0;
-        let cache_full = self.tenant_cache.len() >= MAX_CONFIG_CACHE_ENTRIES
-            || self.ingest_auth_cache.len() >= MAX_CONFIG_CACHE_ENTRIES
-            || self.signal_cache.len() >= MAX_CONFIG_CACHE_ENTRIES;
-        if !maintenance_due && !cache_full {
-            return;
-        }
-
-        // Stale entries are outage fallbacks; under pressure only fresh ones stay.
-        let keep = if cache_full {
-            CONFIG_CACHE_TTL
-        } else {
-            CONFIG_CACHE_STALE_TTL
-        };
-        self.tenant_cache
-            .retain(|_, (_, cached_at)| cached_at.elapsed() < keep);
-        self.ingest_auth_cache
-            .retain(|_, (_, cached_at)| cached_at.elapsed() < keep);
-        self.signal_cache
-            .retain(|_, (_, cached_at)| cached_at.elapsed() < keep);
     }
 
     async fn run_migrations(&self) -> anyhow::Result<()> {
@@ -4252,30 +4195,11 @@ impl ConfigDb {
     }
 
     pub async fn resolve_api_key(&self, key_hash: &str) -> anyhow::Result<Option<ApiKeyGrant>> {
-        let cell = self
-            .api_key_inflight
-            .entry(key_hash.to_string())
-            .or_insert_with(|| Arc::new(tokio::sync::OnceCell::new()))
-            .clone();
-        let result = cell
-            .get_or_init(|| async {
-                self.resolve_api_key_uncached(key_hash)
-                    .await
-                    .map_err(|error| error.to_string())
-            })
-            .await
-            .clone();
-        self.api_key_inflight
-            .remove_if(key_hash, |_, current| Arc::ptr_eq(current, &cell));
-        result.map_err(anyhow::Error::msg)
-    }
-
-    async fn resolve_api_key_uncached(
-        &self,
-        key_hash: &str,
-    ) -> anyhow::Result<Option<ApiKeyGrant>> {
-        self.resolve_api_key_lookup(API_KEY_RESOLVE_SQL, key_hash)
-            .await
+        single_flight(&self.api_key_inflight, &key_hash.to_owned(), || {
+            self.resolve_api_key_lookup(API_KEY_RESOLVE_SQL, key_hash)
+        })
+        .await
+        .map_err(anyhow::Error::msg)
     }
 
     pub(crate) async fn resolve_agent_key_by_id(
@@ -4304,7 +4228,13 @@ impl ConfigDb {
             role: String,
             agent: u8,
         }
-        let result = self.client.query(sql).bind(lookup).fetch_one::<Row>().await;
+        let result = self
+            .client
+            .query(sql)
+            .with_setting("use_query_cache", "0")
+            .bind(lookup)
+            .fetch_one::<Row>()
+            .await;
         match result {
             Ok(row) if row.is_deleted == 0 => Ok(Some(ApiKeyGrant {
                 id: row.id,
@@ -4374,6 +4304,35 @@ impl ConfigDb {
         Ok(count > 0)
     }
 
+    /// Keeper serializes competing replicas. A name stays reserved even after
+    /// deletion or an ambiguous insert failure. Never attach old telemetry to
+    /// a new owner by releasing a claim on an unconfirmed write.
+    async fn reserve_tenant_name(&self, id: &str, name: &str) -> anyhow::Result<()> {
+        let normalized = name.trim().to_ascii_lowercase();
+        if self.tenant_name_ever_used(&normalized).await? {
+            return Err(TenantNameConflict.into());
+        }
+        if self.sso_claim_store_mode == SsoClaimStoreMode::Local {
+            // Single-process development holds tenant_creation_lock through insert.
+            return Ok(());
+        }
+        let insert = self.client.query(
+            "INSERT INTO config_tenant_name_reservations (normalized_name, tenant_id) VALUES (?, ?)"
+        ).with_setting("keeper_map_strict_mode", "1")
+            .with_setting("async_insert", "0")
+            .bind(&normalized).bind(id).execute().await;
+        if let Err(error) = insert {
+            let owner = self.client.query(
+                "SELECT tenant_id FROM config_tenant_name_reservations WHERE normalized_name = ?"
+            ).bind(&normalized).fetch_optional::<String>().await?;
+            if owner.is_some_and(|owner| owner != id) {
+                return Err(TenantNameConflict.into());
+            }
+            return Err(error.into());
+        }
+        Ok(())
+    }
+
     pub async fn create_tenant(
         &self,
         id: &str,
@@ -4381,7 +4340,8 @@ impl ConfigDb {
         auth_required: bool,
         ingest_auth_required: bool,
     ) -> anyhow::Result<()> {
-        self.invalidate_config_caches();
+        let _guard = self.tenant_creation_lock.lock().await;
+        self.reserve_tenant_name(id, name).await?;
         let ver = Self::next_version();
         let now = Self::now_str();
         self.client
@@ -4428,25 +4388,22 @@ impl ConfigDb {
         }
     }
 
-    /// Cached tenant flag lookup by name OR id. One query feeds
-    /// `is_tenant_enabled`, `is_tenant_auth_required` and `get_tenant_id_by_name`,
-    /// which the tenant middleware may call several times per request.
-    /// Negative results (unknown tenant) are cached too. Storage errors and
-    /// timeouts are never cached: they fall back to a value cached within
-    /// `CONFIG_CACHE_STALE_TTL`, else are returned so security callers fail closed.
     async fn tenant_flags(&self, name_or_id: &str) -> anyhow::Result<TenantFlags> {
-        if let Some(entry) = self.tenant_cache.get(name_or_id) {
-            let (flags, at) = entry.value();
-            if Self::cache_fresh(*at) {
-                return Ok(flags.clone());
-            }
-        }
-        let key = name_or_id.to_string();
-        single_flight(&self.tenant_flags_inflight, &key, || {
+        single_flight(&self.tenant_flags_inflight, &name_or_id.to_string(), || {
             self.query_tenant_flags(name_or_id)
         })
         .await
-        .or_else(|error| stale(&self.tenant_cache, &key).ok_or_else(|| anyhow::Error::msg(error)))
+        .map_err(anyhow::Error::msg)
+    }
+
+    pub async fn tenant_access_checked(
+        &self,
+        tenant: &str,
+    ) -> anyhow::Result<Option<(bool, bool)>> {
+        Ok(self
+            .tenant_flags(tenant)
+            .await?
+            .map(|(_, _, enabled, auth)| (enabled, auth)))
     }
 
     async fn query_tenant_flags(&self, name_or_id: &str) -> anyhow::Result<TenantFlags> {
@@ -4459,6 +4416,7 @@ impl ConfigDb {
         }
         let result = self.client
             .query("SELECT id, name, enabled, auth_required FROM config_tenants FINAL WHERE (id = ? OR name = ?) AND is_deleted = 0 LIMIT 1")
+            .with_setting("use_query_cache", "0")
             .bind(name_or_id)
             .bind(name_or_id)
             .fetch_one::<Row>()
@@ -4468,13 +4426,6 @@ impl ConfigDb {
             Err(clickhouse::error::Error::RowNotFound) => None,
             Err(error) => return Err(error.into()),
         };
-        self.maintain_config_caches();
-        if self.tenant_cache.len() < MAX_CONFIG_CACHE_ENTRIES
-            || self.tenant_cache.contains_key(name_or_id)
-        {
-            self.tenant_cache
-                .insert(name_or_id.to_string(), (flags.clone(), Instant::now()));
-        }
         Ok(flags)
     }
 
@@ -4542,7 +4493,6 @@ impl ConfigDb {
     }
 
     pub async fn set_tenant_enabled(&self, id: &str, enabled: bool) -> anyhow::Result<bool> {
-        self.invalidate_config_caches();
         let existing = self.get_tenant(id).await?;
         let (_, name, _, auth_required, created_at) = match existing {
             Some(t) => t,
@@ -4559,6 +4509,7 @@ impl ConfigDb {
             .bind(ver)
             .execute()
             .await?;
+        self.api_key_cache.clear();
         Ok(true)
     }
 
@@ -4572,12 +4523,11 @@ impl ConfigDb {
     }
 
     pub async fn is_tenant_auth_required(&self, name_or_id: &str) -> bool {
-        self.tenant_flags(name_or_id)
+        self.tenant_auth_required_checked(name_or_id)
             .await
             .ok()
             .flatten()
-            .map(|(_, _, _, auth_required)| auth_required)
-            .unwrap_or(false)
+            .unwrap_or(true)
     }
 
     /// Resolve a tenant's authentication policy without collapsing storage
@@ -4600,61 +4550,40 @@ impl ConfigDb {
         &self,
         name_or_id: &str,
     ) -> anyhow::Result<Option<bool>> {
-        if let Some(entry) = self.ingest_auth_cache.get(name_or_id) {
-            let (required, at) = entry.value();
-            if Self::cache_fresh(*at) {
-                return Ok(Some(*required));
-            }
-        }
-        let key = name_or_id.to_string();
-        single_flight(&self.ingest_auth_inflight, &key, || {
-            self.query_tenant_ingest_auth_required(name_or_id)
-        })
-        .await
-        .or_else(|error| {
-            stale(&self.ingest_auth_cache, &key)
-                .map(Some)
-                .ok_or_else(|| anyhow::Error::msg(error))
-        })
+        Ok(self
+            .ingest_policy(name_or_id)
+            .await?
+            .map(|policy| policy.ingest_auth_required))
     }
 
-    async fn query_tenant_ingest_auth_required(
-        &self,
-        name_or_id: &str,
-    ) -> anyhow::Result<Option<bool>> {
-        let Some((tenant_id, tenant_name, _, legacy_auth_required)) =
-            self.tenant_flags(name_or_id).await?
-        else {
-            return Ok(None);
-        };
-
-        #[derive(clickhouse::Row, serde::Deserialize)]
-        struct Row {
-            ingest_auth_required: u8,
-        }
-        let explicit = match self
-            .client
-            .query("SELECT ingest_auth_required FROM config_tenant_ingest_auth FINAL WHERE tenant_id = ? AND is_deleted = 0 LIMIT 1")
-            .bind(&tenant_id)
-            .fetch_one::<Row>()
-            .await
-        {
-            Ok(row) => Some(row.ingest_auth_required != 0),
-            Err(clickhouse::error::Error::RowNotFound) => None,
-            Err(error) => return Err(error.into()),
-        };
-        let required =
-            crate::api_key_auth::effective_ingest_auth_required(explicit, legacy_auth_required);
-        let now = Instant::now();
-        self.maintain_config_caches();
-        for cache_key in [tenant_id, tenant_name] {
-            if self.ingest_auth_cache.len() < MAX_CONFIG_CACHE_ENTRIES
-                || self.ingest_auth_cache.contains_key(&cache_key)
-            {
-                self.ingest_auth_cache.insert(cache_key, (required, now));
-            }
-        }
-        Ok(Some(required))
+    /// Fetch flags, inherited ingest auth and signal settings together. An
+    /// empty disabled list is meaningful only after a successful read.
+    pub async fn ingest_policy(&self, tenant: &str) -> anyhow::Result<Option<IngestPolicy>> {
+        single_flight(&self.ingest_policy_inflight, &tenant.to_owned(), || async {
+            Ok(self
+                .client
+                .query(
+                    "SELECT t.id AS id, t.name AS name, t.enabled AS enabled,
+                        t.auth_required AS auth_required,
+                        ifNull(a.required, t.auth_required) AS ingest_auth_required,
+                        s.disabled AS disabled_signals
+                 FROM config_tenants AS t FINAL
+                 LEFT JOIN (SELECT tenant_id, toNullable(ingest_auth_required) AS required
+                            FROM config_tenant_ingest_auth FINAL WHERE is_deleted = 0) AS a
+                   ON a.tenant_id = t.id
+                 LEFT JOIN (SELECT tenant_id, groupArray(signal) AS disabled
+                            FROM config_tenant_signals FINAL WHERE is_deleted = 0 AND enabled = 0
+                            GROUP BY tenant_id) AS s ON s.tenant_id = t.id
+                 WHERE (t.id = ? OR t.name = ?) AND t.is_deleted = 0 LIMIT 1
+                 SETTINGS join_use_nulls = 0, use_query_cache = 0",
+                )
+                .bind(tenant)
+                .bind(tenant)
+                .fetch_optional::<IngestPolicy>()
+                .await?)
+        })
+        .await
+        .map_err(anyhow::Error::msg)
     }
 
     pub async fn is_tenant_ingest_auth_required(&self, name_or_id: &str) -> bool {
@@ -4670,7 +4599,6 @@ impl ConfigDb {
         id: &str,
         ingest_auth_required: bool,
     ) -> anyhow::Result<bool> {
-        self.invalidate_config_caches();
         if self.get_tenant(id).await?.is_none() {
             return Ok(false);
         }
@@ -4682,6 +4610,7 @@ impl ConfigDb {
             .bind(Self::next_version())
             .execute()
             .await?;
+        self.api_key_cache.clear();
         Ok(true)
     }
 
@@ -4690,7 +4619,6 @@ impl ConfigDb {
         id: &str,
         auth_required: bool,
     ) -> anyhow::Result<bool> {
-        self.invalidate_config_caches();
         let existing = self.get_tenant(id).await?;
         let (_, name, enabled, _, created_at) = match existing {
             Some(t) => t,
@@ -4715,11 +4643,11 @@ impl ConfigDb {
             .bind(ver)
             .execute()
             .await?;
+        self.api_key_cache.clear();
         Ok(true)
     }
 
     pub async fn delete_tenant(&self, id: &str) -> anyhow::Result<bool> {
-        self.invalidate_config_caches();
         let existing = self.get_tenant(id).await?;
         let (_, name, enabled, auth_required, created_at) = match existing {
             Some(t) => t,
@@ -4736,6 +4664,7 @@ impl ConfigDb {
             .bind(ver)
             .execute()
             .await?;
+        self.api_key_cache.clear();
         Ok(true)
     }
 
@@ -4819,62 +4748,15 @@ impl ConfigDb {
 
     // ── Tenant ingest-signal operations ────────────────────────────────────────
 
-    /// Whether `signal` ingest is enabled for `tenant_id_or_name`. Accepts a
-    /// tenant id OR name (cloudwatch/dd URL paths pass a name), resolving the id
-    /// the same way `tenant_flags` does. Defaults to TRUE when no explicit row
-    /// exists, so existing tenants keep ingesting everything. Cached per
-    /// (tenant, signal) with CONFIG_CACHE_TTL since this is hit on every ingest.
-    /// A failed read serves a recently cached value, else the same default.
-    pub async fn tenant_signal_enabled(&self, tenant_id_or_name: &str, signal: &str) -> bool {
-        let key = (tenant_id_or_name.to_string(), signal.to_string());
-        if let Some(entry) = self.signal_cache.get(&key) {
-            let (enabled, at) = entry.value();
-            if Self::cache_fresh(*at) {
-                return *enabled;
-            }
+    pub async fn tenant_signal_enabled(&self, tenant: &str, signal: &str) -> anyhow::Result<bool> {
+        if let Some(policy) = crate::request_auth::ingest_policy(tenant) {
+            return Ok(policy.allows(signal));
         }
-        single_flight(&self.signal_inflight, &key, || {
-            self.query_tenant_signal_enabled(&key)
-        })
-        .await
-        .unwrap_or_else(|_| stale(&self.signal_cache, &key).unwrap_or(true))
-    }
-
-    async fn query_tenant_signal_enabled(&self, key: &(String, String)) -> anyhow::Result<bool> {
-        let (tenant_id_or_name, signal) = (key.0.as_str(), key.1.as_str());
-        // Resolve to a canonical id (name-or-id → id). Unknown tenant → keep the
-        // passed value as the key; default-enabled still applies.
-        let resolved = self
-            .tenant_flags(tenant_id_or_name)
-            .await
-            .ok()
-            .flatten()
-            .map(|(id, ..)| id)
-            .unwrap_or_else(|| tenant_id_or_name.to_string());
-
-        #[derive(clickhouse::Row, serde::Deserialize)]
-        struct Row {
-            enabled: u8,
-        }
-        let result = self.client
-            .query("SELECT enabled FROM config_tenant_signals FINAL WHERE tenant_id = ? AND signal = ? AND is_deleted = 0 LIMIT 1")
-            .bind(&resolved)
-            .bind(signal)
-            .fetch_one::<Row>()
-            .await;
-        let enabled = match result {
-            Ok(r) => r.enabled != 0,
-            // No row → default enabled (backward compatible).
-            Err(clickhouse::error::Error::RowNotFound) => true,
-            Err(error) => return Err(error.into()),
-        };
-        self.maintain_config_caches();
-        if self.signal_cache.len() < MAX_CONFIG_CACHE_ENTRIES || self.signal_cache.contains_key(key)
-        {
-            self.signal_cache
-                .insert(key.clone(), (enabled, Instant::now()));
-        }
-        Ok(enabled)
+        let policy = self
+            .ingest_policy(tenant)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("tenant policy missing"))?;
+        Ok(policy.allows(signal))
     }
 
     /// Explicitly stored signal flags for a tenant (no defaults filled in).
@@ -4911,7 +4793,7 @@ impl ConfigDb {
             .bind(ver)
             .execute()
             .await?;
-        self.invalidate_config_caches();
+        self.api_key_cache.clear();
         Ok(())
     }
 
@@ -5896,7 +5778,6 @@ impl ConfigDb {
         password: &str,
         display_name: &str,
     ) -> anyhow::Result<String> {
-        self.invalidate_config_caches();
         let _username_guard = self.username_mutation_lock.lock().await;
         self.ensure_username_available(username).await?;
         let id = uuid::Uuid::new_v4().to_string();
@@ -5917,7 +5798,6 @@ impl ConfigDb {
     }
 
     pub async fn delete_user(&self, id: &str) -> anyhow::Result<bool> {
-        self.invalidate_config_caches();
         let existing = self.get_user(id).await?;
         if existing.is_none() {
             return Ok(false);
@@ -6111,7 +5991,6 @@ impl ConfigDb {
     }
 
     pub async fn set_user_enabled(&self, user_id: &str, enabled: bool) -> anyhow::Result<bool> {
-        self.invalidate_config_caches();
         #[derive(clickhouse::Row, serde::Deserialize)]
         struct Row {
             username: String,
@@ -6416,7 +6295,6 @@ impl ConfigDb {
         scopes: &str,
         permissions: &str,
     ) -> anyhow::Result<String> {
-        self.invalidate_config_caches();
         let id = uuid::Uuid::new_v4().to_string();
         let now = Self::now_str();
         let ver = Self::next_version();
@@ -6441,7 +6319,6 @@ impl ConfigDb {
         scopes: &str,
         permissions: &str,
     ) -> anyhow::Result<bool> {
-        self.invalidate_config_caches();
         let existing = self.get_group(id).await?;
         let (_, name, _, _, _, system, created_at, _) = match existing {
             Some(g) => g,
@@ -6464,7 +6341,6 @@ impl ConfigDb {
     }
 
     pub async fn delete_group(&self, id: &str) -> anyhow::Result<Result<bool, String>> {
-        self.invalidate_config_caches();
         let existing = self.get_group(id).await?;
         let (_, name, description, scopes, permissions, system, created_at, _) = match existing {
             Some(g) => g,
@@ -6493,7 +6369,6 @@ impl ConfigDb {
         group_id: &str,
         tenant_ids: &[String],
     ) -> anyhow::Result<()> {
-        self.invalidate_config_caches();
         // Soft-delete existing bindings
         let existing_tids = self.get_group_tenant_ids(group_id).await?;
         for tid in &existing_tids {
@@ -6534,7 +6409,6 @@ impl ConfigDb {
     }
 
     pub async fn set_user_groups(&self, user_id: &str, group_ids: &[String]) -> anyhow::Result<()> {
-        self.invalidate_config_caches();
         let existing = self.get_user_groups(user_id).await?;
         for gid in &existing {
             let ver = Self::next_version();
@@ -7439,6 +7313,7 @@ impl ConfigDb {
             .bind(&row.created_at).bind(ver)
             .execute()
             .await?;
+        self.api_key_cache.evict_key_id(id);
         Ok(true)
     }
 
@@ -12951,18 +12826,15 @@ pub(crate) mod session_tenant_regressions {
             client: Client::default()
                 .with_url(mock.url())
                 .with_compression(clickhouse::Compression::None),
-            tenant_cache: DashMap::new(),
-            ingest_auth_cache: DashMap::new(),
-            signal_cache: DashMap::new(),
             tenant_flags_inflight: DashMap::new(),
-            ingest_auth_inflight: DashMap::new(),
-            signal_inflight: DashMap::new(),
+            ingest_policy_inflight: DashMap::new(),
             api_key_inflight: DashMap::new(),
+            api_key_cache: Default::default(),
+            tenant_creation_lock: tokio::sync::Mutex::new(()),
             username_mutation_lock: tokio::sync::Mutex::new(()),
             sso_claim_store_mode: SsoClaimStoreMode::Local,
             local_sso_claims: DashMap::new(),
             sso_claim_cleanup_counter: AtomicU64::new(0),
-            config_cache_maintenance_counter: AtomicU64::new(0),
             session_policy: SessionPolicy::new(3600, 86400, 300).unwrap(),
             session_policy_cache: tokio::sync::Mutex::new(None),
             session_hmac_secret: vec![42; 32],
@@ -13184,7 +13056,7 @@ pub(crate) mod session_tenant_regressions {
     }
 
     #[tokio::test]
-    async fn hung_tenant_lookups_time_out_once_and_serve_the_cached_value() {
+    async fn hung_tenant_lookups_share_a_timeout_and_never_reuse_an_open_policy() {
         // A server that accepts connections and never answers.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -13199,18 +13071,25 @@ pub(crate) mod session_tenant_regressions {
         });
         let mock = Mock::new();
         let mut db = config(&mock);
+        mock.add(handlers::provide([(
+            "t".to_owned(),
+            "t".to_owned(),
+            1u8,
+            0u8,
+        )]));
+        assert_eq!(
+            db.tenant_access_checked("t").await.unwrap(),
+            Some((true, false))
+        );
         db.client = Client::default().with_url(url);
-        let flags: TenantFlags = Some(("t".into(), "t".into(), true, false));
-        let expired = Instant::now() - CONFIG_CACHE_TTL * 2;
-        db.tenant_cache.insert("t".into(), (flags.clone(), expired));
-
         let (a, b) = tokio::time::timeout(Duration::from_secs(5), async {
             tokio::join!(db.tenant_flags("t"), db.tenant_flags("t"))
         })
         .await
         .expect("tenant lookup hung");
-        assert_eq!(a.unwrap(), flags);
-        assert_eq!(b.unwrap(), flags);
+        assert!(a.is_err());
+        assert!(b.is_err());
+        assert!(db.tenant_flags_inflight.is_empty());
         assert_eq!(accepted.load(Ordering::Relaxed), 1);
         // With nothing cached the timeout is still an error, never an open tenant.
         assert!(db.tenant_flags("other").await.is_err());
