@@ -30,6 +30,8 @@ pub struct ApiKeyListEntry {
     pub signals: Vec<String>,
     pub rate_limit_per_minute: u64,
     pub source_cidrs: Vec<String>,
+    /// RUM keys only: browser origins allowed to use the key (empty = any).
+    pub allowed_origins: Vec<String>,
     pub created_at: String,
 }
 
@@ -46,6 +48,7 @@ pub struct ApiKeyCreated {
     pub signals: Vec<String>,
     pub rate_limit_per_minute: u64,
     pub source_cidrs: Vec<String>,
+    pub allowed_origins: Vec<String>,
     pub created_at: String,
 }
 
@@ -67,6 +70,31 @@ pub struct CreateApiKeyRequest {
     pub rate_limit_per_minute: u64,
     #[serde(default)]
     pub source_cidrs: Vec<String>,
+    /// RUM keys only: exact browser origins (`https://shop.example.com`).
+    #[serde(default)]
+    pub allowed_origins: Vec<String>,
+}
+
+/// Browser-safe RUM keys default to the highest ingest rate.
+const DEFAULT_RUM_RATE_LIMIT_PER_MINUTE: u64 = 1_000_000;
+const MAX_ALLOWED_ORIGINS: usize = 50;
+
+/// Canonical `scheme://host[:port]` origins (default ports dropped), sorted.
+fn normalize_allowed_origins(origins: &[String]) -> Result<Vec<String>, String> {
+    if origins.len() > MAX_ALLOWED_ORIGINS {
+        return Err(format!("at most {MAX_ALLOWED_ORIGINS} allowed_origins"));
+    }
+    let mut normalized = origins
+        .iter()
+        .map(|raw| {
+            crate::cors::parse_web_origin(raw.trim())
+                .map(|url| url.origin().ascii_serialization())
+                .ok_or_else(|| format!("invalid origin '{}': use scheme://host[:port]", raw.trim()))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    normalized.sort();
+    normalized.dedup();
+    Ok(normalized)
 }
 
 fn default_api_key_type() -> String {
@@ -74,10 +102,10 @@ fn default_api_key_type() -> String {
 }
 
 /// Validate the requested role for a new key. Query keys default to `viewer`;
-/// ingest keys carry no role.
+/// ingest and RUM keys carry no role.
 fn api_key_role(key_type: &str, requested: Option<&str>) -> Result<String, String> {
     let requested = requested.map(|role| role.trim().to_ascii_lowercase());
-    if key_type == "ingest" {
+    if key_type != "query" {
         return match requested.as_deref() {
             None | Some("") => Ok(String::new()),
             Some(_) => Err("role applies only to query keys".to_string()),
@@ -99,10 +127,12 @@ fn generate_api_key(key_type: &str) -> String {
     let random: String = (0..64)
         .map(|_| chars[rng.random_range(0..chars.len())])
         .collect();
-    format!(
-        "rush_{}_{random}",
-        if key_type == "ingest" { "ing" } else { "qry" }
-    )
+    let kind = match key_type {
+        "ingest" => "ing",
+        "rum" => "rum",
+        _ => "qry",
+    };
+    format!("rush_{kind}_{random}")
 }
 
 /// Hash an API key using HMAC-SHA256 keyed with RUSH_API_KEY_SECRET.
@@ -149,18 +179,19 @@ pub async fn list_api_keys(
             prefix: row.prefix,
             tenant_id: row.tenant_id,
             // Keys created before roles existed act as viewers.
-            role: if row.key_type == "ingest" {
+            role: if matches!(row.key_type.as_str(), "ingest" | "rum") {
                 String::new()
             } else if crate::clickhouse_config::API_KEY_ROLES.contains(&row.role.as_str()) {
                 row.role
             } else {
                 "viewer".to_string()
             },
-            agent: row.key_type != "ingest" && row.agent,
+            agent: !matches!(row.key_type.as_str(), "ingest" | "rum") && row.agent,
             key_type: row.key_type,
             signals: row.signals,
             rate_limit_per_minute: row.rate_limit_per_minute,
             source_cidrs: row.source_cidrs,
+            allowed_origins: row.allowed_origins,
             created_at: row.created_at,
         })
         .collect();
@@ -182,46 +213,67 @@ pub async fn create_api_key(
         ));
     }
     let key_type = req.key_type.trim().to_ascii_lowercase();
-    if !matches!(key_type.as_str(), "query" | "ingest") {
+    if !matches!(key_type.as_str(), "query" | "ingest" | "rum") {
         return Err((
             StatusCode::BAD_REQUEST,
-            "key_type must be 'query' or 'ingest'".to_string(),
+            "key_type must be 'query', 'ingest' or 'rum'".to_string(),
         ));
     }
     let role = api_key_role(&key_type, req.role.as_deref())
         .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
-    if req.agent && key_type == "ingest" {
+    if req.agent && key_type != "query" {
         return Err((
             StatusCode::BAD_REQUEST,
             "agent access applies only to query keys".to_string(),
         ));
     }
     let agent = req.agent;
-    let signals = if key_type == "ingest" {
-        crate::api_key_auth::normalize_signals(&req.signals)
-            .map_err(|message| (StatusCode::BAD_REQUEST, message))?
-    } else {
-        if !req.signals.is_empty() || req.rate_limit_per_minute != 0 || !req.source_cidrs.is_empty()
-        {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                "signal, rate, and source restrictions apply only to ingest keys".to_string(),
-            ));
+    let signals = match key_type.as_str() {
+        "ingest" => crate::api_key_auth::normalize_signals(&req.signals)
+            .map_err(|message| (StatusCode::BAD_REQUEST, message))?,
+        // Browser-safe and write-only: RUM ingest, replay and config routes.
+        "rum" => {
+            if req.signals.iter().any(|signal| signal.trim() != "rum") {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "RUM keys carry only the rum signal".to_string(),
+                ));
+            }
+            vec!["rum".to_string()]
         }
-        Vec::new()
+        _ => {
+            if !req.signals.is_empty()
+                || req.rate_limit_per_minute != 0
+                || !req.source_cidrs.is_empty()
+            {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "signal, rate, and source restrictions apply only to ingest keys".to_string(),
+                ));
+            }
+            Vec::new()
+        }
     };
-    let rate_limit_per_minute = if key_type == "ingest" {
-        if !(1..=1_000_000).contains(&req.rate_limit_per_minute) {
+    let rate_limit_per_minute = match (key_type.as_str(), req.rate_limit_per_minute) {
+        ("query", _) => 0,
+        ("rum", 0) => DEFAULT_RUM_RATE_LIMIT_PER_MINUTE,
+        (_, rate) if (1..=1_000_000).contains(&rate) => rate,
+        _ => {
             return Err((
                 StatusCode::BAD_REQUEST,
                 "ingest rate_limit_per_minute must be between 1 and 1000000".to_string(),
             ));
         }
-        req.rate_limit_per_minute
-    } else {
-        0
     };
     let source_cidrs = crate::api_key_auth::normalize_source_cidrs(&req.source_cidrs)
+        .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+    if key_type != "rum" && !req.allowed_origins.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "allowed_origins applies only to rum keys".to_string(),
+        ));
+    }
+    let allowed_origins = normalize_allowed_origins(&req.allowed_origins)
         .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
     let id = uuid::Uuid::new_v4().to_string();
     let key = generate_api_key(&key_type);
@@ -242,6 +294,7 @@ pub async fn create_api_key(
             &signals,
             rate_limit_per_minute,
             &source_cidrs,
+            &allowed_origins,
         )
         .await
         .map_err(|e| {
@@ -277,6 +330,7 @@ pub async fn create_api_key(
                         "signals": signals,
                         "rate_limit_per_minute": rate_limit_per_minute,
                         "source_restricted": !source_cidrs.is_empty(),
+                        "allowed_origins": allowed_origins,
                     })
                     .to_string(),
                 )
@@ -298,6 +352,7 @@ pub async fn create_api_key(
         signals,
         rate_limit_per_minute,
         source_cidrs,
+        allowed_origins,
         created_at: time::OffsetDateTime::now_utc().utc_seconds(),
     }))
 }
@@ -1113,7 +1168,7 @@ pub async fn set_session_policy(
 
 #[cfg(test)]
 mod api_key_role_tests {
-    use super::api_key_role;
+    use super::{api_key_role, generate_api_key, normalize_allowed_origins};
 
     #[test]
     fn query_keys_default_to_viewer_and_accept_only_known_roles() {
@@ -1129,6 +1184,31 @@ mod api_key_role_tests {
     fn ingest_keys_carry_no_role() {
         assert_eq!(api_key_role("ingest", None).unwrap(), "");
         assert!(api_key_role("ingest", Some("write")).is_err());
+    }
+
+    #[test]
+    fn rum_keys_carry_no_role_and_canonical_origins() {
+        assert_eq!(api_key_role("rum", None).unwrap(), "");
+        assert!(api_key_role("rum", Some("viewer")).is_err());
+        assert!(generate_api_key("rum").starts_with("rush_rum_"));
+        assert_eq!(
+            normalize_allowed_origins(&[
+                "https://Shop.example.com:443".into(),
+                " http://localhost:5173 ".into(),
+                "https://shop.example.com".into(),
+            ])
+            .unwrap(),
+            ["http://localhost:5173", "https://shop.example.com"]
+        );
+        for bad in [
+            "*",
+            "https://*.example.com",
+            "https://x.test/path",
+            "null",
+            "ftp://x.test",
+        ] {
+            assert!(normalize_allowed_origins(&[bad.into()]).is_err(), "{bad}");
+        }
     }
 }
 
@@ -2074,6 +2154,13 @@ pub async fn delete_api_key(
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
     let caller = require_admin(&state, &headers).await?;
+    // For the audit record only; a failed lookup does not block revocation.
+    let record = state
+        .config_db
+        .list_api_keys()
+        .await
+        .ok()
+        .and_then(|keys| keys.into_iter().find(|key| key.id == id));
     let deleted = state.config_db.delete_api_key(&id).await.map_err(|e| {
         tracing::error!(error = %e, "internal error");
         (StatusCode::INTERNAL_SERVER_ERROR, "internal error".into())
@@ -2097,6 +2184,13 @@ pub async fn delete_api_key(
                 .actor(caller.0.clone(), caller.1.clone())
                 .tenant(caller.3.clone())
                 .resource("api_key", id.clone())
+                .changes(
+                    serde_json::json!({
+                        "key_type": record.as_ref().map(|key| key.key_type.as_str()),
+                        "allowed_origins": record.as_ref().map(|key| &key.allowed_origins),
+                    })
+                    .to_string(),
+                )
                 .description("api key revoked")
                 .context(crate::audit::actor_context_from_headers(&headers)),
         )
