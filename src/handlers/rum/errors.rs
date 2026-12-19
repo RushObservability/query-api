@@ -25,8 +25,7 @@ type ApiError = (StatusCode, String);
 const FINGERPRINT: &str = "if(ErrorFingerprint != '', ErrorFingerprint, \
     concat('legacy-', lower(hex(cityHash64(ErrorType, ErrorMessage)))))";
 const STATUSES: [&str; 3] = ["active", "resolved", "ignored"];
-/// Largest source map accepted, in bytes of map JSON.
-pub const MAX_SOURCEMAP_BYTES: usize = 20 * 1024 * 1024;
+use sourcemap::MAX_SOURCEMAP_BYTES;
 /// Upload body cap: the map is a JSON string inside JSON, so it is escaped.
 pub const MAX_SOURCEMAP_BODY_BYTES: usize = 48 * 1024 * 1024;
 const MAX_MAPS_PER_STACK: usize = 5;

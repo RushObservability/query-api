@@ -5,6 +5,8 @@ use super::stack::Frame;
 
 /// Longest original source line returned with a symbolicated frame.
 const MAX_SOURCE_LINE_CHARS: usize = 300;
+/// Largest source map accepted, in bytes of map JSON.
+pub(crate) const MAX_SOURCEMAP_BYTES: usize = 20 * 1024 * 1024;
 
 #[derive(Debug, serde::Deserialize)]
 pub(crate) struct SourceMap {
@@ -19,8 +21,12 @@ pub(crate) struct SourceMap {
     mappings: String,
 }
 
-/// Parse a source map, or None when it is not a standard v3 map.
+/// Parse a source map, or None when it is not a standard v3 map or exceeds
+/// the size cap. Maps are user uploads; the cap bounds what parsing allocates.
 pub(crate) fn parse(json: &str) -> Option<SourceMap> {
+    if json.len() > MAX_SOURCEMAP_BYTES {
+        return None;
+    }
     serde_json::from_str(json).ok()
 }
 
@@ -175,6 +181,19 @@ mod tests {
         assert_eq!(symbolicate(&map, &frame(1, 1)).unwrap().column, 1);
         assert!(symbolicate(&map, &frame(9, 1)).is_none());
         assert!(symbolicate(&map, &frame(0, 1)).is_none());
+    }
+
+    #[test]
+    fn maps_over_the_size_cap_are_rejected_before_parsing() {
+        let json = |mappings: usize| {
+            format!(
+                r#"{{"version":3,"sources":["a.js"],"mappings":"{}"}}"#,
+                ";".repeat(mappings)
+            )
+        };
+        let overhead = json(0).len();
+        assert!(parse(&json(MAX_SOURCEMAP_BYTES - overhead)).is_some());
+        assert!(parse(&json(MAX_SOURCEMAP_BYTES - overhead + 1)).is_none());
     }
 
     #[test]
