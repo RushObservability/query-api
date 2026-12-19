@@ -2221,7 +2221,13 @@ mod tests {
             queries: Mutex<Vec<String>>,
             fail_insert: AtomicBool,
         }
-        async fn respond(State(f): State<Arc<Fixture>>, uri: Uri) -> (StatusCode, &'static str) {
+        // Drain the streamed insert before replying. An early response can
+        // close the request channel before the client finishes sending it.
+        async fn respond(
+            State(f): State<Arc<Fixture>>,
+            uri: Uri,
+            _body: axum::body::Bytes,
+        ) -> (StatusCode, &'static str) {
             let query = uri.query().unwrap_or_default().to_string();
             let is_insert = query.contains("INSERT");
             f.queries.lock().await.push(query);
@@ -2434,7 +2440,22 @@ mod tests {
             assert_eq!(moved[1].timestamp, b3.timestamp);
             assert_eq!(moved[2].action, "audit.outbox_rechain");
             assert!(moved[2].changes.contains(&b2.hash));
-            assert_eq!(crate::handlers::audit::verify_rows(&moved, |_| Some(TEST_SECRET))["intact"], true);
+            // The new writer signs a chain-start record referencing the earlier
+            // legacy tail. Verify it with the intact history it actually anchors.
+            assert!(moved.iter().any(|r| r.action == CHAIN_START_ACTION
+                && chain_start_tails(&r.changes).iter().any(|t| t.chain_id.is_empty() && t.seq == 2)));
+            let verify = |rows: &[AuditRow]| crate::handlers::audit::verify_rows(rows, |_| Some(TEST_SECRET));
+            assert_eq!(verify(&moved)["intact"], false, "missing anchored history must be detected");
+            let mut history = vec![a1, a2];
+            history.extend_from_slice(&moved);
+            assert_eq!(verify(&history)["intact"], true);
+            // Recovery must not hide the original fork in a full verification.
+            let all = ch.query(&select.replace(" WHERE chain_id != ''", ""))
+                .fetch_all::<AuditRow>().await?;
+            let report = verify(&all);
+            assert_eq!(report["intact"], false);
+            assert_eq!(report["first_broken_chain_id"], "");
+            assert_eq!(report["first_broken_seq"], 1);
             // A crash after the insert but before the delete must not duplicate.
             stage(&b2)?;
             open_test_logger(ch.clone(), spool.clone()).await?;

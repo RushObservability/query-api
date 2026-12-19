@@ -45,7 +45,11 @@ echo "trivy $*" >> "$DOCKER_LOG"
 case "$*" in *--exit-code*) exit "${SCAN_RESULT:-0}" ;; esac
 exit 0
 """)
-        (stubs / "make").write_text(f"#!/bin/sh\nexit {0 if publish else STOP}\n")
+        (stubs / "make").write_text(f"""#!/bin/sh
+echo "make $*" >> "$DOCKER_LOG"
+if [ "$1" = release-integration ]; then exit "${{INTEGRATION_RESULT:-0}}"; fi
+exit {0 if publish else STOP}
+""")
         for stub in stubs.iterdir():
             stub.chmod(0o755)
         return subprocess.run(
@@ -130,6 +134,17 @@ exit 0
             self.assertIn("image-linux-arm64.tar", calls)
             self.assertEqual(calls.count("--exit-code 1"), 2)
             self.assertNotIn("--push", calls)
+
+    def test_database_regression_stops_release_before_build_or_publish(self):
+        for rc in ("0", "1"):
+            with self.subTest(rc=rc), tempfile.TemporaryDirectory() as tmp:
+                tmp = Path(tmp)
+                run = self.run_release(tmp, ["v0.1.8"], publish=True, RC=rc, INTEGRATION_RESULT="1")
+                self.assertNotEqual(run.returncode, 0)
+                self.assertEqual((tmp / "docker.log").read_text().splitlines(),
+                                 ["make security", "make release-integration"])
+                self.assertEqual(git(tmp / "origin.git", "tag", "--list"), "v0.1.8\n")
+                self.assertEqual(git(tmp / "origin.git", "branch", "--list", "release/*"), "")
 
     def test_candidate_scans_only_selected_platforms(self):
         with tempfile.TemporaryDirectory() as tmp:

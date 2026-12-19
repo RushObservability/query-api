@@ -37,6 +37,48 @@ async fn row_policy_blocks_cross_tenant_query_shapes() -> anyhow::Result<()> {
 
     let admin = client(&url, &database, &write_user, &write_password);
     let read = client(&url, &database, &read_user, &read_password);
+    check_isolation(admin, read, read_user).await
+}
+
+/// Exercise the production migrations on a fresh, disposable server. The
+/// externally provisioned reader test above remains independently runnable.
+#[tokio::test]
+#[ignore = "creates a reader and row policies on disposable ClickHouse"]
+async fn fresh_reader_blocks_cross_tenant_queries() -> anyhow::Result<()> {
+    let url = std::env::var("RUSH_TEST_CLICKHOUSE_URL")?;
+    let password = std::env::var("RUSH_TEST_CLICKHOUSE_PASSWORD").unwrap_or_default();
+    rush_api::migrations::run(&url, "default", &password, &Default::default()).await?;
+    let admin = client(&url, "observability", "default", &password);
+    let user = format!("isolated_{}", uuid::Uuid::new_v4().simple());
+    let secret = uuid::Uuid::new_v4().simple().to_string();
+    admin
+        .query("CREATE USER ? IDENTIFIED WITH sha256_password BY ?")
+        .bind(clickhouse::sql::Identifier(&user))
+        .bind(&secret)
+        .execute()
+        .await?;
+    rush_api::migrations::apply_row_policies(&admin, &user).await?;
+    let tables = admin.query("SELECT table FROM system.row_policies WHERE database = 'observability' AND short_name = 'tenant_isolation'")
+        .fetch_all::<String>().await?;
+    for table in tables {
+        admin
+            .query("GRANT SELECT ON observability.? TO ?")
+            .bind(clickhouse::sql::Identifier(&table))
+            .bind(clickhouse::sql::Identifier(&user))
+            .execute()
+            .await?;
+    }
+    let read = client(&url, "observability", &user, &secret);
+    let result = check_isolation(admin.clone(), read, user.clone()).await;
+    admin
+        .query("DROP USER ?")
+        .bind(clickhouse::sql::Identifier(&user))
+        .execute()
+        .await?;
+    result
+}
+
+async fn check_isolation(admin: Client, read: Client, read_user: String) -> anyhow::Result<()> {
     let suffix = uuid::Uuid::new_v4().simple().to_string();
     let tenant_a = format!("policy_a_{suffix}");
     let tenant_b = format!("policy_b_{suffix}");

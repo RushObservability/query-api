@@ -24,7 +24,7 @@ DEV_ALLOW_PRIVATE_NOTIFICATION_URLS := true
 DEV_ALLOWED_ORIGINS           := http://localhost:5173,http://localhost:8080
 DEV_ALLOW_ANONYMOUS_DEFAULT  := true
 
-.PHONY: build build-release release release-rc run run-anomaly dev check test fmt lint security security-scripts security-secrets security-audit security-policy clean docker package \
+.PHONY: build build-release release release-rc release-integration run run-anomaly dev check test fmt lint security security-scripts security-secrets security-audit security-policy clean docker package \
         up up-full down deps logs run-local watch watch-anomaly licensed-check licensed-test licensed-build licensed-dev dev-license
 
 ## Development — local binary + ClickHouse in Docker
@@ -166,6 +166,9 @@ security-policy:      ## Enforce deny.toml advisory, license, source, and depend
 	cargo deny check --hide-inclusion-graph advisories bans licenses sources
 
 ## Release
+
+release-integration:  ## Run the release regressions against disposable ClickHouse and Keeper
+	bash tests/run-release-security.sh
 
 release:              ## Open a version-bump PR; VERSION=x.y.z overrides the automatic patch bump
 	@VERSION="$(if $(filter command line,$(origin VERSION)),$(VERSION),)" DRY_RUN="$(DRY_RUN)" ./scripts/release.sh
