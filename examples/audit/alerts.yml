@@ -1,0 +1,40 @@
+groups:
+  - name: rush-query-api-audit
+    rules:
+      - alert: RushAuditBacklogGrowing
+        expr: delta(rush_audit_outbox_events[5m]) > 0 and rush_audit_outbox_events > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: Audit events are arriving faster than replay can deliver them.
+      - alert: RushAuditOutboxNearCapacity
+        expr: rush_audit_outbox_bytes >= 0.8 * rush_audit_outbox_max_bytes
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: The audit outbox has used at least 80% of its payload limit.
+      - alert: RushAuditDiskLow
+        expr: rush_audit_disk_available_bytes <= rush_audit_disk_reserve_bytes + 16777216
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: The audit volume has at most 16 MiB above its disk reserve.
+      - alert: RushAuditWriteFailure
+        expr: increase(rush_audit_write_failures_total[5m]) > 0 or rush_audit_degraded == 1
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: Check audit storage and ClickHouse delivery on this replica.
+      - alert: RushAuditEventUnconfirmed
+        # Also catch a nonzero initial sample before a baseline exists.
+        expr: |
+          increase(rush_audit_unconfirmed_events_total[15m]) > 0
+          or (rush_audit_unconfirmed_events_total > 0 unless rush_audit_unconfirmed_events_total offset 15m)
+        labels:
+          severity: critical
+        annotations:
+          summary: Audit persistence was not confirmed. Investigate a possible gap immediately.

@@ -183,6 +183,9 @@ pub async fn diagnostics(
                 "pending_bytes": audit.pending_bytes,
                 "max_bytes": audit.max_bytes,
                 "write_failures": audit.write_failures,
+                "unconfirmed_events": audit.unconfirmed_events,
+                "disk_available_bytes": audit.disk_available_bytes,
+                "disk_reserve_bytes": audit.disk_reserve_bytes,
             },
             "secure": secure,
             "engines": crate::leader::status(),
@@ -240,26 +243,7 @@ pub async fn metrics(State(state): State<AppState>, headers: HeaderMap) -> Respo
 /// Prometheus text exposition (0.0.4) of the process-global self-metrics registry,
 /// shared by the `/metrics` scrape route and [`system_metrics`].
 pub fn self_metrics_response(state: &AppState) -> Response {
-    let audit = state.audit.health();
-    state.self_metrics.set_gauge(
-        "rush_audit_degraded",
-        &[],
-        if audit.ready { 0.0 } else { 1.0 },
-    );
-    state
-        .self_metrics
-        .set_gauge("rush_audit_outbox_events", &[], audit.pending_events as f64);
-    state
-        .self_metrics
-        .set_gauge("rush_audit_outbox_bytes", &[], audit.pending_bytes as f64);
-    state
-        .self_metrics
-        .set_gauge("rush_audit_outbox_max_bytes", &[], audit.max_bytes as f64);
-    state.self_metrics.set_gauge(
-        "rush_audit_write_failures_total",
-        &[],
-        audit.write_failures as f64,
-    );
+    state.audit.publish_metrics();
     let body = state.self_metrics.render_prometheus();
     (
         [(
