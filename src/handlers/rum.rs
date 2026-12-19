@@ -1076,7 +1076,8 @@ pub struct ReplayIngestPayload {
 
 // ReplayChunkRow is now crate::models::ingest::RumReplayChunk (imported above)
 
-/// GET /api/v1/rum/replay/available/{app_name} — session IDs that have replay data
+/// GET /api/v1/rum/replay/available/{app_name} — sessions that have replay
+/// data: `session_ids` plus `sessions` with time span, size and chunk count.
 pub async fn list_replay_sessions(
     State(state): State<AppState>,
     Extension(tenant): Extension<TenantContext>,
@@ -1085,33 +1086,95 @@ pub async fn list_replay_sessions(
     let tenant_id = &tenant.tenant_id;
     let escaped_tenant = crate::query_builder::escape_string_literal(&tenant_id);
     let escaped_app = crate::query_builder::escape_string_literal(&app_name);
-    let sql = replay_sessions_sql(&escaped_tenant, &escaped_app);
-    let rows = crate::tenant_query(&state.ch, &sql, tenant_id)
-        .fetch_all::<ReplaySessionRow>()
+    let days = super::retention::rum_replay_retention_days(&state.config_db)
         .await
         .map_err(|e| {
-            tracing::error!(error = %e, "query failed");
-            (StatusCode::INTERNAL_SERVER_ERROR, "query failed".into())
+            tracing::error!(error = %e, signal = "rum", "replay retention unavailable");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "query failed".to_string(),
+            )
         })?;
-    let ids: Vec<String> = rows.into_iter().map(|r| r.session_id).collect();
-    Ok(Json(serde_json::json!({ "session_ids": ids })))
+    let sql = replay_sessions_sql(&escaped_tenant, &escaped_app, days);
+    let sessions = crate::tenant_query(&state.ch, &sql, tenant_id)
+        .fetch_all::<ReplaySessionRow>()
+        .await
+        .map_err(query_failed("list_replay_sessions"))?;
+    let ids: Vec<&str> = sessions.iter().map(|r| r.session_id.as_str()).collect();
+    Ok(Json(
+        serde_json::json!({ "session_ids": ids, "sessions": sessions }),
+    ))
 }
 
-/// Most recently recorded replay sessions of an app, over the replay TTL (7 days).
-fn replay_sessions_sql(escaped_tenant: &str, escaped_app: &str) -> String {
+/// Most recently recorded replay sessions of an app, over the replay retention.
+fn replay_sessions_sql(escaped_tenant: &str, escaped_app: &str, days: u32) -> String {
     format!(
-        "SELECT session_id FROM rum_replay \
+        "SELECT session_id, toString(min(chunk_ts)) AS start_time, \
+         toString(max(chunk_ts)) AS end_time, sum(events_bytes) AS bytes, count() AS chunks \
+         FROM rum_replay \
          WHERE tenant_id = '{escaped_tenant}' AND app_name = '{escaped_app}' \
-           AND chunk_ts >= now() - INTERVAL 7 DAY \
+           AND chunk_ts >= now() - INTERVAL {days} DAY \
          GROUP BY session_id \
          ORDER BY max(chunk_ts) DESC \
          LIMIT 1000"
     )
 }
 
-#[derive(Debug, clickhouse::Row, serde::Deserialize)]
+#[derive(Debug, clickhouse::Row, serde::Deserialize, serde::Serialize)]
 struct ReplaySessionRow {
-    pub session_id: String,
+    session_id: String,
+    start: String,
+    end: String,
+    bytes: u64,
+    chunks: u64,
+}
+
+/// DELETE /api/v1/rum/replay/{id} — admin only; removes a session's chunks.
+pub async fn delete_replay(
+    State(state): State<AppState>,
+    Extension(tenant): Extension<TenantContext>,
+    headers: HeaderMap,
+    Path(session_id): Path<String>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let caller = super::users::require_admin(&state, &headers).await?;
+    let tenant_id = &tenant.tenant_id;
+    let scope = format!(
+        "WHERE tenant_id = '{}' AND session_id = '{}'",
+        crate::query_builder::escape_string_literal(tenant_id),
+        crate::query_builder::escape_string_literal(&session_id)
+    );
+    let chunks = crate::tenant_query(
+        &state.ch,
+        &format!("SELECT count() FROM rum_replay {scope}"),
+        tenant_id,
+    )
+    .fetch_one::<u64>()
+    .await
+    .map_err(query_failed("delete_replay"))?;
+    if chunks == 0 {
+        return Err((StatusCode::NOT_FOUND, "replay not found".into()));
+    }
+    // Lightweight delete through the write principal; the read user is SELECT-only.
+    state
+        .admin_ch
+        .query(&format!("DELETE FROM rum_replay {scope}"))
+        .execute()
+        .await
+        .map_err(query_failed("delete_replay"))?;
+    state
+        .audit
+        .log(
+            crate::audit::AuditEvent::new("rum_replay.delete", "user")
+                .actor(caller.0.clone(), caller.1.clone())
+                .tenant(tenant_id.clone())
+                .resource("rum_replay", &session_id)
+                .changes(
+                    serde_json::json!({ "session_id": session_id, "chunks": chunks }).to_string(),
+                )
+                .context(crate::audit::actor_context_from_headers(&headers)),
+        )
+        .await;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// POST /api/v1/rum/replay/ingest — SDK sends batched rrweb events
@@ -1287,8 +1350,12 @@ mod replay_tests {
 
     #[test]
     fn replay_session_list_is_bounded() {
-        let sql = replay_sessions_sql("t", "web");
-        assert!(sql.contains("chunk_ts >= now() - INTERVAL 7 DAY"), "{sql}");
+        let sql = replay_sessions_sql("t", "web", 14);
+        assert!(sql.contains("chunk_ts >= now() - INTERVAL 14 DAY"), "{sql}");
+        assert!(
+            sql.contains("sum(events_bytes) AS bytes, count() AS chunks"),
+            "{sql}"
+        );
         assert!(sql.trim_end().ends_with("LIMIT 1000"), "{sql}");
     }
 }

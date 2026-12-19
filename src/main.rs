@@ -4312,7 +4312,10 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/v1/rum/trace/{trace_id}/session", get(handlers::rum::trace_session))
         .route("/api/v1/rum/replay/ingest", post(handlers::rum::ingest_replay))
         .route("/api/v1/rum/replay/available/{app_name}", get(handlers::rum::list_replay_sessions))
-        .route("/api/v1/rum/replay/{id}", get(handlers::rum::get_replay))
+        .route(
+            "/api/v1/rum/replay/{id}",
+            get(handlers::rum::get_replay).delete(handlers::rum::delete_replay),
+        )
         // Browser CSP telemetry is intentionally public so login/SSO violations
         // can report before a session exists. Its body has a tighter route cap.
         .route(

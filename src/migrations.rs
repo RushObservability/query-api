@@ -672,6 +672,8 @@ TTL toDateTime(chunk_ts) + INTERVAL 7 DAY DELETE
 SETTINGS index_granularity = 8192, ttl_only_drop_parts = 1",
     // A codec-only change is metadata: new and merged parts use ZSTD(3).
     "ALTER TABLE observability.rum_replay MODIFY COLUMN events_json String CODEC(ZSTD(3))",
+    // Replay listings sum chunk sizes without reading the chunks.
+    "ALTER TABLE observability.rum_replay ADD COLUMN IF NOT EXISTS events_bytes UInt64 MATERIALIZED length(events_json)",
     RUM_SESSIONS_MV,
     // ── Tenant usage metering (per-tenant ingest volume tracking) ──
     r"CREATE TABLE IF NOT EXISTS observability.tenant_usage
