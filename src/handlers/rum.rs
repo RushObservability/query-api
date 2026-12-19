@@ -1,6 +1,8 @@
 mod cohorts;
+mod sessions;
 mod stack;
 pub use cohorts::returning_users;
+pub use sessions::{session_traces, sessions, summary, trace_session};
 
 use crate::timestamps::TimestampExt;
 use axum::{
@@ -251,6 +253,45 @@ fn default_limit() -> u64 {
     100
 }
 
+/// Body of the app-scoped RUM reads: `{app_name?, time_range, filters?, limit?, offset?}`.
+#[derive(Debug, serde::Deserialize)]
+pub struct RumAppQuery {
+    #[serde(default)]
+    pub app_name: String,
+    #[serde(flatten)]
+    pub query: RumQueryRequest,
+}
+
+impl RumAppQuery {
+    /// The query with `app_name` folded into its filters.
+    pub(crate) fn scoped(self) -> RumQueryRequest {
+        let mut query = self.query;
+        if !self.app_name.is_empty() {
+            query.filters.push(Filter {
+                field: "AppName".into(),
+                op: FilterOp::Eq,
+                value: self.app_name.into(),
+            });
+        }
+        query
+    }
+}
+
+/// Log a failed RUM read and hide the ClickHouse error from the caller.
+pub(crate) fn query_failed(
+    handler: &'static str,
+) -> impl Fn(clickhouse::error::Error) -> (StatusCode, String) {
+    move |e| {
+        tracing::error!(error = %e, signal = "rum", handler, "query failed");
+        (StatusCode::INTERNAL_SERVER_ERROR, "query failed".into())
+    }
+}
+
+/// `SessionId IN (...)` predicate for sessions with replay chunks in the tenant.
+pub(crate) fn has_replay_sql(escaped_tenant: &str) -> String {
+    format!("SessionId IN (SELECT session_id FROM rum_replay WHERE tenant_id = '{escaped_tenant}')")
+}
+
 #[derive(Debug, serde::Serialize, clickhouse::Row, serde::Deserialize)]
 pub struct RumAppRow {
     #[serde(rename = "AppName")]
@@ -289,19 +330,6 @@ pub struct RumErrorRow {
     pub affected_sessions: u64,
     pub last_seen: String,
     pub sample_stack: String,
-}
-
-#[derive(Debug, serde::Serialize, clickhouse::Row, serde::Deserialize)]
-pub struct RumSessionRow {
-    #[serde(rename = "SessionId")]
-    pub session_id: String,
-    #[serde(rename = "UserId")]
-    pub user_id: String,
-    pub browser: String,
-    pub page_count: u64,
-    pub error_count: u64,
-    pub duration_s: f64,
-    pub first_seen: String,
 }
 
 // ── Handlers ──
@@ -1071,50 +1099,6 @@ pub async fn errors(
         })?;
 
     Ok(Json(serde_json::json!({ "errors": rows })))
-}
-
-/// POST /api/v1/rum/sessions — session list
-pub async fn sessions(
-    State(state): State<AppState>,
-    Extension(tenant): Extension<TenantContext>,
-    Json(req): Json<RumQueryRequest>,
-) -> Result<impl IntoResponse, (StatusCode, String)> {
-    let tenant_id = &tenant.tenant_id;
-    let clauses = build_rum_where(
-        &req.filters,
-        &req.time_range.from,
-        &req.time_range.to,
-        tenant_id,
-    );
-
-    let sql = format!(
-        "SELECT \
-           SessionId, \
-           any(UserId) as UserId, \
-           concat(any(BrowserName), ' ', any(BrowserVersion)) as browser, \
-           countIf(EventType = 'pageview') as page_count, \
-           countIf(EventType = 'error') as error_count, \
-           (max(Timestamp) - min(Timestamp)) / 1e9 as duration_s, \
-           toString(min(Timestamp)) as first_seen \
-         FROM rum \
-         {} \
-         GROUP BY SessionId \
-         ORDER BY first_seen DESC \
-         LIMIT {} OFFSET {}",
-        clauses.with_where_extra("SessionId != ''").to_sql(),
-        req.limit.min(100),
-        req.offset.min(100_000),
-    );
-
-    let rows = crate::tenant_query(&state.ch, &sql, tenant_id)
-        .fetch_all::<RumSessionRow>()
-        .await
-        .map_err(|e| {
-            tracing::error!(error = %e, signal = "rum", handler = "sessions", "query failed");
-            (StatusCode::INTERNAL_SERVER_ERROR, "query failed".into())
-        })?;
-
-    Ok(Json(serde_json::json!({ "sessions": rows })))
 }
 
 /// GET /api/v1/rum/session/{id} — session timeline

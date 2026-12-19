@@ -893,35 +893,35 @@ const RUM_V2_COLUMNS: &str = "ALTER TABLE observability.rum \
 /// captured; there is no backfill.
 const RUM_SESSIONS_MV: &str = r"CREATE MATERIALIZED VIEW IF NOT EXISTS observability.rum_sessions_mv
 ENGINE = AggregatingMergeTree
-PARTITION BY day
+PARTITION BY event_day
 ORDER BY (tenant_id, AppName, SessionId)
-TTL day + INTERVAL 30 DAY DELETE
+TTL event_day + INTERVAL 30 DAY DELETE
 SETTINGS index_granularity = 8192, ttl_only_drop_parts = 1
 AS SELECT
-    tenant_id, AppName, SessionId, toDate(Timestamp) AS day,
+    tenant_id, AppName, SessionId, toDate(Timestamp) AS event_day,
     minSimpleState(Timestamp) AS first_seen,
     maxSimpleState(Timestamp) AS last_seen,
-    argMinIfState(PagePath, Timestamp, EventType = 'pageview') AS entry_page,
-    argMaxIfState(PagePath, Timestamp, EventType = 'pageview') AS exit_page,
-    sumSimpleState(toUInt64(EventType = 'pageview')) AS page_views,
-    sumSimpleState(toUInt64(EventType = 'error')) AS errors,
-    sumSimpleState(toUInt64(EventType = 'frustration')) AS frustrations,
-    sumSimpleState(toUInt64(EventType = 'console' AND EventName = 'error')) AS console_errors,
-    sumSimpleState(toUInt64(EventType = 'interaction' AND InteractionType = 'click')) AS clicks,
-    maxSimpleState(UserId) AS user_id,
-    maxSimpleState(AnonymousId) AS anonymous_id,
-    maxSimpleState(toString(BrowserName)) AS browser,
-    maxSimpleState(toString(OsName)) AS os,
-    maxSimpleState(toString(DeviceType)) AS device,
-    maxSimpleState(toString(Country)) AS country,
-    maxSimpleState(toString(Environment)) AS environment,
-    argMinState(Referrer, Timestamp) AS referrer,
-    argMinState(toString(UtmSource), Timestamp) AS utm_source,
-    argMinState(toString(UtmMedium), Timestamp) AS utm_medium,
-    argMinState(UtmCampaign, Timestamp) AS utm_campaign
+    argMinIfState(PagePath, Timestamp, EventType = 'pageview') AS entry_page_state,
+    argMaxIfState(PagePath, Timestamp, EventType = 'pageview') AS exit_page_state,
+    sumSimpleState(toUInt64(EventType = 'pageview')) AS pageview_events,
+    sumSimpleState(toUInt64(EventType = 'error')) AS error_events,
+    sumSimpleState(toUInt64(EventType = 'frustration')) AS frustration_events,
+    sumSimpleState(toUInt64(EventType = 'console' AND EventName = 'error')) AS console_error_events,
+    sumSimpleState(toUInt64(EventType = 'interaction' AND InteractionType = 'click')) AS click_events,
+    maxSimpleState(UserId) AS max_user_id,
+    maxSimpleState(AnonymousId) AS max_anonymous_id,
+    maxSimpleState(toString(BrowserName)) AS max_browser,
+    maxSimpleState(toString(OsName)) AS max_os,
+    maxSimpleState(toString(DeviceType)) AS max_device,
+    maxSimpleState(toString(Country)) AS max_country,
+    maxSimpleState(toString(Environment)) AS max_environment,
+    argMinState(Referrer, Timestamp) AS first_referrer,
+    argMinState(toString(UtmSource), Timestamp) AS first_utm_source,
+    argMinState(toString(UtmMedium), Timestamp) AS first_utm_medium,
+    argMinState(UtmCampaign, Timestamp) AS first_utm_campaign
 FROM observability.rum
 WHERE SessionId != ''
-GROUP BY tenant_id, AppName, SessionId, day";
+GROUP BY tenant_id, AppName, SessionId, event_day";
 
 const SERVICES_MV_QUERY: &str = r"ALTER TABLE observability.services MODIFY QUERY
 SELECT
@@ -2079,7 +2079,7 @@ pub async fn apply_retention_ttls(
     for (view, ts_expr) in [
         ("spans_by_trace", "toDateTime(timestamp)"),
         ("services", "toDateTime(last_seen)"),
-        ("rum_sessions_mv", "toDateTime(day)"),
+        ("rum_sessions_mv", "toDateTime(event_day)"),
     ] {
         match mv_inner_table(client, view).await {
             Some(inner) => targets.push((inner, ts_expr, apm_days)),
