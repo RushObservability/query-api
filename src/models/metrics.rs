@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 /// Raw sample from ClickHouse metrics_gauge or metrics_sum
 #[derive(Debug, Clone, Row, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
 pub struct MetricSample {
     #[serde(rename = "MetricName")]
     pub metric_name: String,
