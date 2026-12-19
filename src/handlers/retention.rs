@@ -20,10 +20,12 @@ pub struct GlobalRetentionResponse {
     pub effective_logs: i32,
     pub effective_metrics: i32,
     pub effective_apm: i32,
+    /// Session replay chunks; separate from the APM retention.
+    pub rum_replay_retention_days: u32,
 }
 
-impl From<GlobalRetention> for GlobalRetentionResponse {
-    fn from(g: GlobalRetention) -> Self {
+impl GlobalRetentionResponse {
+    fn new(g: GlobalRetention, rum_replay_retention_days: u32) -> Self {
         GlobalRetentionResponse {
             default_days: g.default_days,
             logs_days: g.logs_days,
@@ -32,8 +34,25 @@ impl From<GlobalRetention> for GlobalRetentionResponse {
             effective_logs: g.effective_logs(),
             effective_metrics: g.effective_metrics(),
             effective_apm: g.effective_apm(),
+            rum_replay_retention_days,
         }
     }
+}
+
+const RUM_REPLAY_RETENTION_KEY: &str = "rum_replay_retention_days";
+const DEFAULT_RUM_REPLAY_RETENTION_DAYS: u32 = 7;
+const MAX_RETENTION_DAYS: u32 = 3650;
+
+/// `rum_replay_retention_days` from the settings store (default 7).
+pub(crate) async fn rum_replay_retention_days(
+    config_db: &crate::clickhouse_config::ConfigDb,
+) -> anyhow::Result<u32> {
+    Ok(config_db
+        .get_setting(RUM_REPLAY_RETENTION_KEY)
+        .await?
+        .and_then(|value| value.parse::<u32>().ok())
+        .filter(|days| (1..=MAX_RETENTION_DAYS).contains(days))
+        .unwrap_or(DEFAULT_RUM_REPLAY_RETENTION_DAYS))
 }
 
 #[derive(serde::Deserialize)]
@@ -46,6 +65,9 @@ pub struct SetGlobalRetentionRequest {
     pub metrics_days: i32,
     #[serde(default)]
     pub apm_days: i32,
+    /// Omitted = unchanged.
+    #[serde(default)]
+    pub rum_replay_retention_days: Option<u32>,
 }
 
 /// GET /api/v1/retention/global
@@ -54,16 +76,17 @@ pub async fn get_global_retention(
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
     require_admin(&state, &headers).await?;
+    let internal = |_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal error".to_string(),
+        )
+    };
     let g = state
         .config_db
         .get_global_retention()
         .await
-        .map_err(|_| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "internal error".to_string(),
-            )
-        })?
+        .map_err(internal)?
         // Sane default if the store hasn't been seeded yet.
         .unwrap_or(GlobalRetention {
             default_days: 365,
@@ -71,7 +94,10 @@ pub async fn get_global_retention(
             metrics_days: 0,
             apm_days: 0,
         });
-    Ok(Json(GlobalRetentionResponse::from(g)))
+    let replay_days = rum_replay_retention_days(&state.config_db)
+        .await
+        .map_err(internal)?;
+    Ok(Json(GlobalRetentionResponse::new(g, replay_days)))
 }
 
 /// PUT /api/v1/retention/global
@@ -98,6 +124,40 @@ pub async fn set_global_retention(
                 format!("{label} must be >= 0 (0 = inherit default)"),
             ));
         }
+    }
+    if req
+        .rum_replay_retention_days
+        .is_some_and(|days| !(1..=MAX_RETENTION_DAYS).contains(&days))
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("rum_replay_retention_days must be between 1 and {MAX_RETENTION_DAYS}"),
+        ));
+    }
+    let replay_before = match req.rum_replay_retention_days {
+        Some(_) => Some(
+            rum_replay_retention_days(&state.config_db)
+                .await
+                .map_err(|_| {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "internal error".to_string(),
+                    )
+                })?,
+        ),
+        None => None,
+    };
+    if let Some(days) = req.rum_replay_retention_days {
+        state
+            .config_db
+            .set_setting(RUM_REPLAY_RETENTION_KEY, &days.to_string())
+            .await
+            .map_err(|_| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal error".to_string(),
+                )
+            })?;
     }
     state
         .config_db
@@ -129,7 +189,11 @@ pub async fn set_global_retention(
                         "default_days": req.default_days,
                         "logs_days": req.logs_days,
                         "metrics_days": req.metrics_days,
-                        "apm_days": req.apm_days
+                        "apm_days": req.apm_days,
+                        "rum_replay_retention_days": {
+                            "before": replay_before,
+                            "after": req.rum_replay_retention_days,
+                        },
                     })
                     .to_string(),
                 )

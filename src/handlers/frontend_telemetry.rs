@@ -215,6 +215,12 @@ fn sanitize_payload(mut payload: RumIngestPayload) -> Result<RumIngestPayload, R
     meta.page_url.clear();
     meta.referrer.clear();
     meta.view_name.clear();
+    meta.anonymous_id.clear();
+    meta.utm_source.clear();
+    meta.utm_medium.clear();
+    meta.utm_campaign.clear();
+    meta.utm_term.clear();
+    meta.utm_content.clear();
     // These optional metadata strings are not needed for operational health.
     meta.browser_name.clear();
     meta.browser_version.clear();

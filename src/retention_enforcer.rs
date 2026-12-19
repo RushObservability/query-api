@@ -222,6 +222,8 @@ async fn execute_or_log(ch: &Client, sql: &str, dry_run: bool) -> bool {
 /// Read the global-retention store and apply the effective per-signal caps as
 /// table-level TTLs. This makes the UI-editable caps the source of truth.
 async fn apply_global_retention_ttls(ch: &Client, config_db: &ConfigDb) -> anyhow::Result<()> {
+    let replay_days = crate::handlers::retention::rum_replay_retention_days(config_db).await?;
+    crate::migrations::apply_replay_retention_ttl(ch, replay_days).await?;
     let g = match config_db.get_global_retention().await? {
         Some(g) => g,
         None => return Ok(()), // not seeded yet; boot-time rush.toml TTLs stand
