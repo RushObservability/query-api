@@ -54,7 +54,8 @@ async fn load_issues(state: &AppState, tenant: &str, app: &str) -> Result<Vec<Is
         .query(
             "SELECT fingerprint, status, toUnixTimestamp64Milli(updated_at) AS updated_ms \
              FROM config_rum_issues FINAL \
-             WHERE tenant_id = ? AND (? = '' OR app_name = ?) AND status != 'active' LIMIT 10000",
+             WHERE tenant_id = ? AND (? = '' OR app_name = ?) AND status != 'active' \
+             ORDER BY updated_at DESC LIMIT 5000",
         )
         .bind(tenant)
         .bind(app)
@@ -66,29 +67,30 @@ async fn load_issues(state: &AppState, tenant: &str, app: &str) -> Result<Vec<Is
 
 /// Effective status of the group `fp`: stored ignored stays ignored; stored
 /// resolved reopens (active) once an occurrence is newer than the change.
+/// Each fingerprint is listed once to keep the query small.
 fn status_sql(issues: &[IssueRow]) -> String {
-    if issues.is_empty() {
+    let quote = |issue: &&IssueRow| format!("'{}'", escape_string_literal(&issue.fingerprint));
+    let ignored: Vec<&IssueRow> = issues.iter().filter(|i| i.status == "ignored").collect();
+    let resolved: Vec<&IssueRow> = issues.iter().filter(|i| i.status == "resolved").collect();
+    let mut branches = Vec::new();
+    if !ignored.is_empty() {
+        let fps: Vec<String> = ignored.iter().map(quote).collect();
+        branches.push(format!("has([{}], fp), 'ignored'", fps.join(",")));
+    }
+    if !resolved.is_empty() {
+        let fps: Vec<String> = resolved.iter().map(quote).collect();
+        let updated: Vec<String> = resolved.iter().map(|i| i.updated_ms.to_string()).collect();
+        branches.push(format!(
+            "(indexOf([{}], fp) AS resolved_idx) > 0 AND toUnixTimestamp64Milli(max(Timestamp)) <= \
+             arrayElement(CAST([{}] AS Array(Int64)), resolved_idx), 'resolved'",
+            fps.join(","),
+            updated.join(",")
+        ));
+    }
+    if branches.is_empty() {
         return "'active'".into();
     }
-    let quoted = |values: Vec<&str>| {
-        values
-            .iter()
-            .map(|v| format!("'{}'", escape_string_literal(v)))
-            .collect::<Vec<_>>()
-            .join(",")
-    };
-    let fps = quoted(issues.iter().map(|i| i.fingerprint.as_str()).collect());
-    let statuses = quoted(issues.iter().map(|i| i.status.as_str()).collect());
-    let updated = issues
-        .iter()
-        .map(|i| i.updated_ms.to_string())
-        .collect::<Vec<_>>()
-        .join(",");
-    format!(
-        "multiIf((transform(fp, [{fps}], [{statuses}], 'active') AS stored_status) = 'ignored', 'ignored', \
-         stored_status = 'resolved' AND toUnixTimestamp64Milli(max(Timestamp)) <= \
-         transform(fp, [{fps}], CAST([{updated}] AS Array(Int64)), toInt64(0)), 'resolved', 'active')"
-    )
+    format!("multiIf({}, 'active')", branches.join(", "))
 }
 
 /// Error groups in `clauses` (which select error events), optionally one
@@ -841,15 +843,22 @@ mod tests {
         let issues = [
             issue("f1", "resolved", 1_700_000_000_000),
             issue("f'2", "ignored", 5),
+            issue("f3", "resolved", 7),
         ];
         let sql = status_sql(&issues);
         assert!(
-            sql.contains(
-                "(transform(fp, ['f1','f''2'], ['resolved','ignored'], 'active') AS stored_status) = 'ignored'"
-            ),
+            sql.starts_with("multiIf(has(['f''2'], fp), 'ignored', "),
             "{sql}"
         );
-        assert!(sql.contains("toUnixTimestamp64Milli(max(Timestamp)) <= transform(fp, ['f1','f''2'], CAST([1700000000000,5] AS Array(Int64))"), "{sql}");
+        assert!(
+            sql.contains("(indexOf(['f1','f3'], fp) AS resolved_idx) > 0"),
+            "{sql}"
+        );
+        assert!(
+            sql.contains("arrayElement(CAST([1700000000000,7] AS Array(Int64)), resolved_idx), 'resolved', 'active')"),
+            "{sql}"
+        );
+        assert!(!status_sql(&[issue("a", "ignored", 1)]).contains("indexOf"));
         assert_eq!(status_sql(&[]), "'active'");
         assert!(parse_status(Some("bogus")).is_err());
         assert_eq!(parse_status(None).unwrap(), "active");
