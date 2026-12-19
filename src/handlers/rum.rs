@@ -1,8 +1,10 @@
+mod analytics;
 mod cohorts;
 mod errors;
 mod sessions;
 mod sourcemap;
 mod stack;
+pub use analytics::{analytics_breakdown, analytics_overview, heatmap, page_backend, vitals};
 pub use cohorts::returning_users;
 pub use errors::{
     MAX_SOURCEMAP_BODY_BYTES, delete_sourcemap, error_detail, errors, list_sourcemaps,
@@ -1007,25 +1009,6 @@ pub async fn query_events(
     }
     let total = rows.len();
     Ok(Json(Resp { rows, total }))
-}
-
-/// POST /api/v1/rum/vitals — web vitals aggregation
-pub async fn vitals(
-    State(state): State<AppState>,
-    Extension(tenant): Extension<TenantContext>,
-    Json(req): Json<RumQueryRequest>,
-) -> Result<impl IntoResponse, (StatusCode, String)> {
-    let tenant_id = &tenant.tenant_id;
-    let rows = state
-        .rum_rollups
-        .fetch_all::<RumVitalRow>(crate::rum_rollup::Kind::Vitals, &req, tenant_id, &state.ch)
-        .await
-        .map_err(|e| {
-            tracing::error!(error = %e, signal = "rum", handler = "vitals", "query failed");
-            (StatusCode::INTERNAL_SERVER_ERROR, "query failed".into())
-        })?;
-
-    Ok(Json(serde_json::json!({ "vitals": rows })))
 }
 
 /// POST /api/v1/rum/pages — page performance

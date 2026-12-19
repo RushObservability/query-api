@@ -17,7 +17,7 @@ use crate::{AppState, TenantContext};
 
 /// One row per session over raw events: visitor (anonymous id, else the
 /// session), user ids, page views, errors, clicks, load times and duration.
-const PER_SESSION: &str = "SELECT SessionId, \
+pub(crate) const PER_SESSION: &str = "SELECT SessionId, \
     if(max(AnonymousId) != '', max(AnonymousId), SessionId) AS visitor, \
     groupUniqArrayIf(UserId, UserId != '') AS uids, \
     countIf(EventType = 'pageview') AS pv, \
