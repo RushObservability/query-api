@@ -4289,6 +4289,18 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/v1/rum/vitals", post(handlers::rum::vitals))
         .route("/api/v1/rum/pages", post(handlers::rum::pages))
         .route("/api/v1/rum/errors", post(handlers::rum::errors))
+        .route("/api/v1/rum/errors/{fingerprint}", get(handlers::rum::error_detail))
+        .route(
+            "/api/v1/rum/errors/{fingerprint}/status",
+            post(handlers::rum::set_error_status),
+        )
+        .route(
+            "/api/v1/rum/sourcemaps",
+            get(handlers::rum::list_sourcemaps)
+                .post(handlers::rum::upload_sourcemap)
+                .delete(handlers::rum::delete_sourcemap)
+                .layer(DefaultBodyLimit::max(handlers::rum::MAX_SOURCEMAP_BODY_BYTES)),
+        )
         .route("/api/v1/rum/sessions", post(handlers::rum::sessions))
         .route("/api/v1/rum/summary", post(handlers::rum::summary))
         .route("/api/v1/rum/session/{id}", get(handlers::rum::session_detail))

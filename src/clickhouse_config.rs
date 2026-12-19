@@ -3929,6 +3929,31 @@ impl ConfigDb {
                 is_deleted              UInt8 DEFAULT 0
             ) ENGINE = ReplacingMergeTree(version)
             ORDER BY (id)",
+            // ── RUM error issue status (active | resolved | ignored) ──────────────
+            "CREATE TABLE IF NOT EXISTS config_rum_issues (
+                tenant_id   String,
+                app_name    String,
+                fingerprint String,
+                status      String,
+                updated_at  DateTime64(3),
+                updated_by  String DEFAULT '',
+                version     UInt64
+            ) ENGINE = ReplacingMergeTree(version)
+            ORDER BY (tenant_id, app_name, fingerprint)",
+            // ── RUM source maps, one per app version and bundle URL suffix ────────
+            "CREATE TABLE IF NOT EXISTS config_rum_sourcemaps (
+                tenant_id       String,
+                app_name        String,
+                app_version     String,
+                file_url_suffix String,
+                map             String CODEC(ZSTD(3)),
+                bytes           UInt64,
+                uploaded_at     String,
+                uploaded_by     String DEFAULT '',
+                version         UInt64,
+                is_deleted      UInt8 DEFAULT 0
+            ) ENGINE = ReplacingMergeTree(version)
+            ORDER BY (tenant_id, app_name, app_version, file_url_suffix)",
             // ── Trace funnels ─────────────────────────────────────────────────────
             "CREATE TABLE IF NOT EXISTS config_trace_funnels (
                 id         String,
@@ -3959,7 +3984,7 @@ impl ConfigDb {
         time::OffsetDateTime::now_utc().clickhouse_seconds()
     }
 
-    fn next_version() -> u64 {
+    pub(crate) fn next_version() -> u64 {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()

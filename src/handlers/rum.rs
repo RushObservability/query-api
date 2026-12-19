@@ -1,7 +1,13 @@
 mod cohorts;
+mod errors;
 mod sessions;
+mod sourcemap;
 mod stack;
 pub use cohorts::returning_users;
+pub use errors::{
+    MAX_SOURCEMAP_BODY_BYTES, delete_sourcemap, error_detail, errors, list_sourcemaps,
+    set_error_status, upload_sourcemap,
+};
 pub use sessions::{session_traces, sessions, summary, trace_session};
 
 use crate::timestamps::TimestampExt;
@@ -318,18 +324,6 @@ pub struct RumPageRow {
     pub unique_sessions: u64,
     pub avg_load_ms: f64,
     pub error_count: u64,
-}
-
-#[derive(Debug, serde::Serialize, clickhouse::Row, serde::Deserialize)]
-pub struct RumErrorRow {
-    #[serde(rename = "ErrorMessage")]
-    pub error_message: String,
-    #[serde(rename = "ErrorType")]
-    pub error_type: String,
-    pub count: u64,
-    pub affected_sessions: u64,
-    pub last_seen: String,
-    pub sample_stack: String,
 }
 
 // ── Handlers ──
@@ -1051,54 +1045,6 @@ pub async fn pages(
         })?;
 
     Ok(Json(serde_json::json!({ "pages": rows })))
-}
-
-/// POST /api/v1/rum/errors — error groups
-pub async fn errors(
-    State(state): State<AppState>,
-    Extension(tenant): Extension<TenantContext>,
-    Json(req): Json<RumQueryRequest>,
-) -> Result<impl IntoResponse, (StatusCode, String)> {
-    let tenant_id = &tenant.tenant_id;
-    let mut filters = req.filters.clone();
-    filters.push(Filter {
-        field: "EventType".to_string(),
-        op: FilterOp::Eq,
-        value: serde_json::Value::String("error".to_string()),
-    });
-    let clauses = build_rum_where(
-        &filters,
-        &req.time_range.from,
-        &req.time_range.to,
-        tenant_id,
-    );
-
-    let sql = format!(
-        "SELECT \
-           ErrorMessage, \
-           ErrorType, \
-           count() as count, \
-           uniqExact(SessionId) as affected_sessions, \
-           toString(max(Timestamp)) as last_seen, \
-           any(ErrorStack) as sample_stack \
-         FROM rum \
-         {} \
-         GROUP BY ErrorMessage, ErrorType \
-         ORDER BY count DESC \
-         LIMIT {}",
-        clauses.to_sql(),
-        req.limit.min(100),
-    );
-
-    let rows = crate::tenant_query(&state.ch, &sql, tenant_id)
-        .fetch_all::<RumErrorRow>()
-        .await
-        .map_err(|e| {
-            tracing::error!(error = %e, signal = "rum", handler = "errors", "query failed");
-            (StatusCode::INTERNAL_SERVER_ERROR, "query failed".into())
-        })?;
-
-    Ok(Json(serde_json::json!({ "errors": rows })))
 }
 
 /// GET /api/v1/rum/session/{id} — session timeline
