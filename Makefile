@@ -150,6 +150,7 @@ security-scripts:     ## Release workflow script tests and security policy check
 	python3 scripts/test-licensed-dispatch.py
 	python3 scripts/test-release-version.py
 	python3 scripts/test-openssl-packages.py
+	python3 scripts/test-rust-sbom.py
 	bash scripts/check-container-policy.sh
 	bash scripts/check-public-errors.sh
 	bash scripts/check-llm-gateway.sh
