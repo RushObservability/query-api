@@ -26,7 +26,7 @@ mod tests;
 const MIN_ROLLUP_SPAN_SECS: i64 = 6 * 3600;
 const PAGE_STATES: &str = "countIfState(EventType = 'pageview') AS views_state, \
     uniqExactState(SessionId) AS sessions_state, \
-    avgIfState(DurationMs, DurationMs > 0) AS load_state, \
+    avgIfState(DurationMs, EventType = 'pageview' AND DurationMs > 0) AS load_state, \
     countIfState(EventType = 'error') AS errors_state, countState() AS total_state";
 const VITAL_STATES: &str = "quantileState(0.75)(VitalValue) AS vital_state, \
     countIfState(VitalRating = 'good') AS good_state, \
@@ -328,7 +328,7 @@ fn raw_sql(kind: Kind, req: &RumQueryRequest, tenant: &str, filters: &[Filter]) 
         Kind::Pages => format!(
             "SELECT PagePath, countIf(EventType = 'pageview') AS views, \
              uniqExact(SessionId) AS unique_sessions, \
-             avgIf(DurationMs, DurationMs > 0) AS avg_load_ms, \
+             avgIf(DurationMs, EventType = 'pageview' AND DurationMs > 0) AS avg_load_ms, \
              countIf(EventType = 'error') AS error_count FROM rum {} \
              GROUP BY PagePath ORDER BY views DESC LIMIT {}",
             clauses.with_where_extra("PagePath != ''").to_sql(),

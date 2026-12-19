@@ -233,6 +233,8 @@ async fn rollups_preserve_sessions_bounds_filters_and_retention() -> anyhow::Res
               ('a',17,0,'shop','prod','/','shared','pageview',100,'',0,'','Chrome'),
               ('a',299,999999999,'shop','prod','/','shared','web_vital',0,'LCP',10,'good','Chrome'),
               ('a',300,0,'shop','prod','/','shared','pageview',300,'',0,'','Chrome'),
+              ('a',302,0,'shop','prod','/','shared','pageleave',30000,'',0,'','Chrome'),
+              ('a',303,0,'shop','prod','/','shared','resource',5000,'',0,'','Chrome'),
               ('a',300,1,'shop','prod','/','interior','error',0,'',0,'','DeleteMe'),
               ('a',601,0,'shop','prod','/','interior','web_vital',0,'LCP',20,'needs-improvement','Chrome'),
               ('a',800,0,'shop','prod','/','','web_vital',0,'LCP',90,'poor','Chrome'),
