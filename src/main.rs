@@ -911,6 +911,9 @@ fn query_workload_for_request(req: &Request) -> Option<WorkloadClass> {
                 | "/api/v1/kubernetes/gateway/ready"
         )
         || path == "/api/v1/investigate"
+        // Source maps are config uploads of up to 20 MiB, not telemetry
+        // queries; the query policy would cap the body at 512 KiB.
+        || path == "/api/v1/rum/sourcemaps"
     {
         return None;
     }
@@ -6669,6 +6672,21 @@ mod tenant_auth_tests {
             TenantResolution::api_key(grant("legacy")).credential,
             CredentialKind::QueryKey
         );
+    }
+
+    #[test]
+    fn source_map_uploads_bypass_the_query_body_cap() {
+        let request = |method: Method, path: &str| {
+            Request::builder()
+                .method(method)
+                .uri(path)
+                .body(Body::empty())
+                .unwrap()
+        };
+        assert!(
+            query_workload_for_request(&request(Method::POST, "/api/v1/rum/sourcemaps")).is_none()
+        );
+        assert!(query_workload_for_request(&request(Method::POST, "/api/v1/rum/errors")).is_some());
     }
 
     #[test]

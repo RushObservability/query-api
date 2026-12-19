@@ -27,6 +27,7 @@ async fn tenant_api_key_ids_match_name_and_id_only() -> anyhow::Result<()> {
                 &[],
                 0,
                 &[],
+                &[],
             )
             .await
             .map(|_| id)

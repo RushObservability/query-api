@@ -85,7 +85,7 @@ fn status_sql(issues: &[IssueRow]) -> String {
         .collect::<Vec<_>>()
         .join(",");
     format!(
-        "multiIf(transform(fp, [{fps}], [{statuses}], 'active') AS stored_status = 'ignored', 'ignored', \
+        "multiIf((transform(fp, [{fps}], [{statuses}], 'active') AS stored_status) = 'ignored', 'ignored', \
          stored_status = 'resolved' AND toUnixTimestamp64Milli(max(Timestamp)) <= \
          transform(fp, [{fps}], CAST([{updated}] AS Array(Int64)), toInt64(0)), 'resolved', 'active')"
     )
@@ -204,6 +204,7 @@ struct ErrorGroupOut {
     affected_sessions: u64,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn fetch_groups(
     state: &AppState,
     tenant: &str,
@@ -843,7 +844,9 @@ mod tests {
         ];
         let sql = status_sql(&issues);
         assert!(
-            sql.contains("transform(fp, ['f1','f''2'], ['resolved','ignored'], 'active')"),
+            sql.contains(
+                "(transform(fp, ['f1','f''2'], ['resolved','ignored'], 'active') AS stored_status) = 'ignored'"
+            ),
             "{sql}"
         );
         assert!(sql.contains("toUnixTimestamp64Milli(max(Timestamp)) <= transform(fp, ['f1','f''2'], CAST([1700000000000,5] AS Array(Int64))"), "{sql}");

@@ -326,7 +326,7 @@ fn session_traces_sql(tenant: &str, session_id: &str) -> String {
     );
     let root = "tuple(parent_span_id != '', timestamp)";
     format!(
-        "SELECT r.trace_id AS trace_id, toString(r.first_ts) AS timestamp, s.name AS name, \
+        "SELECT r.trace_id AS trace_id, toString(r.first_ts) AS ts, s.name AS name, \
          s.status AS status, s.http_status AS http_status, s.duration_ms AS duration_ms, \
          s.service AS service \
          FROM (SELECT TraceId AS trace_id, min(Timestamp) AS first_ts {session} \
@@ -389,7 +389,7 @@ fn trace_session_sql(tenant: &str, trace_id: &str) -> [String; 2] {
     [
         format!(
             "SELECT JSONExtractString(attributes, 'rum.session_id') AS session_id, \
-             toString(service_name) AS app_name, toString(timestamp) AS timestamp \
+             toString(service_name) AS app_name, toString(timestamp) AS ts \
              FROM spans WHERE tenant_id = '{tenant}' AND trace_id = '{trace}' AND kind = 'CLIENT' \
              AND timestamp >= (SELECT min(timestamp) {window}) - INTERVAL 1 MINUTE \
              AND timestamp <= (SELECT max(timestamp) {window}) + INTERVAL 1 MINUTE \
@@ -397,7 +397,7 @@ fn trace_session_sql(tenant: &str, trace_id: &str) -> [String; 2] {
         ),
         format!(
             "SELECT SessionId AS session_id, toString(AppName) AS app_name, \
-             toString(Timestamp) AS timestamp FROM rum \
+             toString(Timestamp) AS ts FROM rum \
              WHERE tenant_id = '{tenant}' AND TraceId = '{trace}' AND SessionId != '' \
              ORDER BY Timestamp LIMIT 1"
         ),
@@ -513,6 +513,10 @@ mod tests {
         let [spans, rum] = trace_session_sql("t1", "abc'?");
         assert!(spans.contains("trace_id = 'abc''\\x3F'"), "{spans}");
         assert!(spans.contains("kind = 'CLIENT'"));
+        assert!(
+            !spans.contains("AS timestamp"),
+            "alias must not shadow the column"
+        );
         assert!(rum.contains("TraceId = 'abc''\\x3F'"));
     }
 }
