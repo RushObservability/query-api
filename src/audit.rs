@@ -17,6 +17,8 @@
 //! a local ordered outbox. ClickHouse outages therefore retain events for later
 //! replay while readiness and metrics expose the degraded state.
 
+mod storage;
+
 use crate::timestamps::TimestampExt;
 use clickhouse::Client;
 use hmac::{Hmac, Mac};
@@ -66,6 +68,7 @@ pub struct AuditLogger {
     keys: Arc<HashMap<String, Vec<u8>>>,
     spool_dir: PathBuf,
     spool_max_bytes: u64,
+    storage: Arc<storage::Storage>,
     degraded: Arc<AtomicBool>,
     pending_events: Arc<AtomicU64>,
     pending_bytes: Arc<AtomicU64>,
@@ -219,6 +222,9 @@ pub struct AuditHealth {
     pub pending_bytes: u64,
     pub max_bytes: u64,
     pub write_failures: u64,
+    pub unconfirmed_events: u64,
+    pub disk_available_bytes: u64,
+    pub disk_reserve_bytes: u64,
 }
 
 /// Actor-id prefix for API keys acting as principals (`apikey:<key id>`).
@@ -767,6 +773,13 @@ impl AuditLogger {
         if spool_max_bytes < 1024 * 1024 {
             anyhow::bail!("RUSH_AUDIT_SPOOL_MAX_BYTES must be at least 1048576");
         }
+        let reserve = match std::env::var("RUSH_AUDIT_SPOOL_RESERVE_BYTES") {
+            Ok(value) => value.parse::<u64>().map_err(|_| {
+                anyhow::anyhow!("RUSH_AUDIT_SPOOL_RESERVE_BYTES must be a non-negative integer")
+            })?,
+            Err(std::env::VarError::NotPresent) => storage::DEFAULT_RESERVE,
+            Err(error) => return Err(error.into()),
+        };
         Self::open(
             ch,
             metrics,
@@ -774,6 +787,7 @@ impl AuditLogger {
             keys,
             spool_dir,
             spool_max_bytes,
+            reserve,
         )
         .await
     }
@@ -785,6 +799,7 @@ impl AuditLogger {
         keys: HashMap<String, Vec<u8>>,
         spool_dir: PathBuf,
         spool_max_bytes: u64,
+        reserve: u64,
     ) -> anyhow::Result<Self> {
         create_private_directory(&spool_dir)?;
         let replay_lock = lock_named_directory(&spool_dir, ".delivery.lock").await?;
@@ -816,6 +831,7 @@ impl AuditLogger {
             keys: Arc::new(keys),
             spool_dir,
             spool_max_bytes,
+            storage: Arc::new(storage::Storage::new(reserve)),
             degraded: Arc::new(AtomicBool::new(pending_events > 0)),
             pending_events: Arc::new(AtomicU64::new(pending_events)),
             pending_bytes: Arc::new(AtomicU64::new(pending_bytes)),
@@ -827,6 +843,12 @@ impl AuditLogger {
             state: Arc::new(Mutex::new(ChainState::default())),
             failures: Arc::default(),
         };
+        logger
+            .metrics
+            .inc_counter("rush_audit_write_failures_total", &[], 0);
+        logger
+            .metrics
+            .inc_counter("rush_audit_unconfirmed_events_total", &[], 0);
         logger.publish_metrics();
         let rechained = logger.recover_spool().await?;
         drop(_spool_lock);
@@ -1145,6 +1167,8 @@ impl AuditLogger {
 
     async fn persist(&self, ev: AuditEvent) {
         let Ok(permit) = self.persist_slots.clone().acquire_owned().await else {
+            self.mark_unconfirmed();
+            tracing::error!("audit persistence queue closed before write");
             return;
         };
         let logger = self.clone();
@@ -1158,7 +1182,7 @@ impl AuditLogger {
         })
         .await
         {
-            self.mark_failure();
+            self.mark_unconfirmed();
             tracing::error!(%error, "audit persistence worker failed");
         }
     }
@@ -1168,7 +1192,7 @@ impl AuditLogger {
         let _spool_lock = match lock_spool_directory(&self.spool_dir).await {
             Ok(lock) => lock,
             Err(error) => {
-                self.mark_failure();
+                self.mark_unconfirmed();
                 tracing::error!(%error, "audit outbox lock failed");
                 return;
             }
@@ -1211,8 +1235,8 @@ impl AuditLogger {
         row.hash = compute_hash(secret, &row);
 
         if let Err(error) = self.persist_spool_row(&row) {
-            self.mark_failure();
-            tracing::error!(%error, seq, "audit outbox persistence failed; event was not delivered");
+            self.mark_unconfirmed();
+            tracing::error!(%error, seq, "audit outbox persistence failed; event durability unconfirmed");
             return;
         }
         // The chain advances after durable local persistence, not after remote
@@ -1229,7 +1253,14 @@ impl AuditLogger {
         // A different process may have delivered files in a shared directory.
         let mut usage = read_usage(&self.spool_dir)?;
         let projected = usage.bytes.saturating_add(payload.len() as u64);
-        if projected > self.spool_max_bytes {
+        let fits = self.storage.fits(&self.spool_dir, payload.len() as u64)?;
+        if !fits || projected > self.spool_max_bytes {
+            self.storage
+                .rejected_bytes
+                .store(payload.len() as u64, Ordering::Relaxed);
+            if !fits {
+                anyhow::bail!("audit outbox disk reserve would be breached");
+            }
             anyhow::bail!(
                 "audit outbox capacity exhausted ({projected} > {})",
                 self.spool_max_bytes
@@ -1246,11 +1277,19 @@ impl AuditLogger {
             options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
         }
         let mut file = options.open(&temp_path)?;
-        file.write_all(&payload)?;
-        file.sync_all()?;
-        mark_usage_dirty(&self.spool_dir)?;
-        fs::rename(&temp_path, &final_path)?;
+        if let Err(error) = (|| -> anyhow::Result<()> {
+            file.write_all(&payload)?;
+            file.sync_all()?;
+            mark_usage_dirty(&self.spool_dir)?;
+            fs::rename(&temp_path, &final_path)?;
+            Ok(())
+        })() {
+            // Only remove the temporary file we created, never a committed row.
+            let _ = fs::remove_file(&temp_path);
+            return Err(error);
+        }
         sync_directory(&self.spool_dir)?;
+        self.storage.rejected_bytes.store(0, Ordering::Relaxed);
         usage.events += 1;
         usage.bytes = projected;
         self.pending_events.store(usage.events, Ordering::Relaxed);
@@ -1268,7 +1307,13 @@ impl AuditLogger {
     async fn flush_spool(&self) -> anyhow::Result<()> {
         let files = {
             let _spool_lock = lock_spool_directory(&self.spool_dir).await?;
-            pending_files(&self.spool_dir)?
+            let files = pending_files(&self.spool_dir)?;
+            if !files.is_empty() {
+                // Sample even during a ClickHouse outage. Low space must
+                // never prevent the replayer from freeing existing rows.
+                let _ = self.storage.fits(&self.spool_dir, 1);
+            }
+            files
         };
         for path in files {
             let (row, bytes) = read_spool_row(&path)?;
@@ -1312,7 +1357,15 @@ impl AuditLogger {
         let usage = read_usage(&self.spool_dir)?;
         self.pending_events.store(usage.events, Ordering::Relaxed);
         self.pending_bytes.store(usage.bytes, Ordering::Relaxed);
-        self.degraded.store(false, Ordering::Relaxed);
+        // An empty replay alone does not demonstrate that writes recovered.
+        let needed = self.storage.rejected_bytes.load(Ordering::Relaxed).max(1);
+        let writable = self.storage.fits(&self.spool_dir, needed)?
+            && self.spool_max_bytes.saturating_sub(usage.bytes) >= needed;
+        if writable && self.degraded.load(Ordering::Relaxed) {
+            write_usage(&self.spool_dir, &usage)?;
+            self.storage.rejected_bytes.store(0, Ordering::Relaxed);
+        }
+        self.degraded.store(!writable, Ordering::Relaxed);
         self.publish_metrics();
         Ok(())
     }
@@ -1351,13 +1404,24 @@ impl AuditLogger {
         result
     }
 
+    // A failed replay has a durable row to retry. Failure before local
+    // durability is confirmed can leave a gap even after readiness recovers.
+    fn mark_unconfirmed(&self) {
+        self.storage.unconfirmed.fetch_add(1, Ordering::Relaxed);
+        self.metrics
+            .inc_counter("rush_audit_unconfirmed_events_total", &[], 1);
+        self.mark_failure();
+    }
+
     fn mark_failure(&self) {
         self.degraded.store(true, Ordering::Relaxed);
         self.write_failures.fetch_add(1, Ordering::Relaxed);
+        self.metrics
+            .inc_counter("rush_audit_write_failures_total", &[], 1);
         self.publish_metrics();
     }
 
-    fn publish_metrics(&self) {
+    pub(crate) fn publish_metrics(&self) {
         let health = self.health();
         self.metrics.set_gauge(
             "rush_audit_degraded",
@@ -1374,9 +1438,14 @@ impl AuditLogger {
         self.metrics
             .set_gauge("rush_audit_outbox_max_bytes", &[], health.max_bytes as f64);
         self.metrics.set_gauge(
-            "rush_audit_write_failures_total",
+            "rush_audit_disk_available_bytes",
             &[],
-            health.write_failures as f64,
+            health.disk_available_bytes as f64,
+        );
+        self.metrics.set_gauge(
+            "rush_audit_disk_reserve_bytes",
+            &[],
+            health.disk_reserve_bytes as f64,
         );
     }
 
@@ -1387,6 +1456,9 @@ impl AuditLogger {
             pending_bytes: self.pending_bytes.load(Ordering::Relaxed),
             max_bytes: self.spool_max_bytes,
             write_failures: self.write_failures.load(Ordering::Relaxed),
+            unconfirmed_events: self.storage.unconfirmed.load(Ordering::Relaxed),
+            disk_available_bytes: self.storage.available.load(Ordering::Relaxed),
+            disk_reserve_bytes: self.storage.reserve,
         }
     }
 
@@ -1634,6 +1706,7 @@ mod tests {
             keys: Arc::new(keys),
             spool_dir: path.clone(),
             spool_max_bytes: 1024 * 1024,
+            storage: Arc::new(storage::Storage::new(storage::DEFAULT_RESERVE)),
             degraded: Arc::new(AtomicBool::new(false)),
             pending_events: Arc::new(AtomicU64::new(0)),
             pending_bytes: Arc::new(AtomicU64::new(0)),
@@ -1700,6 +1773,7 @@ mod tests {
             keys: Arc::new(keys),
             spool_dir: path.clone(),
             spool_max_bytes: 1024 * 1024,
+            storage: Arc::new(storage::Storage::new(storage::DEFAULT_RESERVE)),
             degraded: Arc::new(AtomicBool::new(false)),
             pending_events: Arc::new(AtomicU64::new(0)),
             pending_bytes: Arc::new(AtomicU64::new(0)),
@@ -1728,6 +1802,11 @@ mod tests {
         assert_eq!(logger.health().pending_events, 1);
         assert!(!logger.health().ready);
         assert_eq!(logger.health().write_failures, 1);
+        assert_eq!(
+            logger.health().unconfirmed_events,
+            0,
+            "durable row is retryable"
+        );
 
         fs::remove_dir_all(path).unwrap();
     }
@@ -1746,6 +1825,7 @@ mod tests {
             keys: Arc::new(keys),
             spool_dir: path.clone(),
             spool_max_bytes: 1,
+            storage: Arc::new(storage::Storage::new(storage::DEFAULT_RESERVE)),
             degraded: Arc::new(AtomicBool::new(false)),
             pending_events: Arc::new(AtomicU64::new(0)),
             pending_bytes: Arc::new(AtomicU64::new(0)),
@@ -1768,6 +1848,12 @@ mod tests {
         assert!(pending_files(&path).unwrap().is_empty());
         assert!(!logger.health().ready);
         assert_eq!(logger.health().write_failures, 1);
+        assert_eq!(logger.health().unconfirmed_events, 1);
+        logger.retry_pending().await.unwrap();
+        assert!(
+            !logger.health().ready,
+            "empty replay cannot restore capacity"
+        );
         fs::remove_dir_all(path).unwrap();
     }
 
@@ -1806,6 +1892,7 @@ mod tests {
             keys: Arc::new(HashMap::from([("primary".into(), TEST_SECRET.to_vec())])),
             spool_dir,
             spool_max_bytes: 1024 * 1024,
+            storage: Arc::new(storage::Storage::new(storage::DEFAULT_RESERVE)),
             degraded: Arc::new(AtomicBool::new(false)),
             pending_events: Arc::new(AtomicU64::new(0)),
             pending_bytes: Arc::new(AtomicU64::new(0)),
@@ -1827,8 +1914,55 @@ mod tests {
             HashMap::from([("primary".into(), TEST_SECRET.to_vec())]),
             path,
             1024 * 1024,
+            storage::DEFAULT_RESERVE,
         )
         .await
+    }
+
+    #[tokio::test]
+    async fn disk_reserve_rejects_before_chain_advance_and_reports_the_gap_after_recovery() {
+        let dir = TestDirectory::new();
+        let mut logger = test_logger(Client::default(), dir.0.clone());
+        Arc::get_mut(&mut logger.storage).unwrap().reserve = u64::MAX;
+        logger.log(AuditEvent::new("test.first", "user")).await;
+        assert!(pending_files(&dir.0).unwrap().is_empty());
+        assert_eq!(logger.state.lock().await.last_seq, 0);
+        logger.retry_pending().await.unwrap();
+        let health = logger.health();
+        assert!(!health.ready);
+        assert!(health.disk_available_bytes > 0);
+        assert_eq!(health.disk_reserve_bytes, u64::MAX);
+        assert_eq!(health.unconfirmed_events, 1);
+
+        Arc::get_mut(&mut logger.storage).unwrap().reserve = 0;
+        logger.retry_pending().await.unwrap();
+        assert!(logger.health().ready);
+        logger.log(AuditEvent::new("test.second", "user")).await;
+        let files = pending_files(&dir.0).unwrap();
+        assert_eq!(files.len(), 1);
+        let row = read_spool_row(&files[0]).unwrap().0;
+        assert_eq!(row.seq, 1);
+        assert_eq!(row.action, "test.second");
+        let metrics = logger.metrics.render_prometheus();
+        assert!(metrics.contains("# TYPE rush_audit_unconfirmed_events_total counter"));
+        assert!(metrics.contains("rush_audit_unconfirmed_events_total 1\n"));
+        assert!(metrics.contains("rush_audit_write_failures_total 1\n"));
+        assert!(metrics.contains("rush_audit_disk_reserve_bytes 0\n"));
+    }
+
+    #[tokio::test]
+    async fn checkpoint_failure_after_fsync_does_not_report_a_lost_row() {
+        let dir = TestDirectory::new();
+        let logger = test_logger(Client::default(), dir.0.clone());
+        read_usage(&dir.0).unwrap();
+        fs::create_dir(dir.0.join(".usage.tmp")).unwrap();
+        logger.log(AuditEvent::new("user.update", "user")).await;
+        assert_eq!(logger.health().write_failures, 1);
+        assert_eq!(logger.health().unconfirmed_events, 0);
+        assert_eq!(logger.state.lock().await.last_seq, 1);
+        assert_eq!(pending_files(&dir.0).unwrap().len(), 1);
+        fs::remove_dir(dir.0.join(".usage.tmp")).unwrap();
+        assert_eq!(read_usage(&dir.0).unwrap().events, 1);
     }
 
     #[tokio::test]
@@ -2206,15 +2340,30 @@ mod tests {
             let offline = test_logger(Client::default().with_url("http://127.0.0.1:9"), root.0.join("offline"));
             offline.log(AuditEvent::new("offline.update", "user")).await;
             offline.log(AuditEvent::new("offline.update", "user")).await;
-            let restarted = open_test_logger(ch.clone(), offline.spool_dir.clone()).await?;
-            assert_ne!(offline.chain_id, restarted.chain_id);
+            assert!(offline.retry_pending().await.is_err());
+            assert_eq!(offline.health().pending_events, 2);
+            assert_eq!(offline.health().unconfirmed_events, 0);
+            let old_chain = offline.chain_id.clone();
+            let spool = offline.spool_dir.clone();
+            drop(offline);
+            let mut restarted = open_test_logger(ch.clone(), spool.clone()).await?;
+            assert_ne!(old_chain, restarted.chain_id);
             assert!(restarted.health().ready);
+            assert!(pending_files(&spool)?.is_empty());
             restarted.log(AuditEvent::new("restarted.update", "user")).await;
+            // Existing rows can drain even when the disk reserve blocks new writes.
+            Arc::get_mut(&mut restarted.storage).unwrap().reserve = u64::MAX;
             restarted.retry_pending().await?;
+            assert!(pending_files(&spool)?.is_empty());
+            assert!(!restarted.health().ready);
+            Arc::get_mut(&mut restarted.storage).unwrap().reserve = 0;
+            restarted.retry_pending().await?;
+            assert!(restarted.health().ready);
             let rows = ch.query("SELECT id, seq, chain_id, ts AS timestamp, tenant_id, actor_id, actor_name, actor_type, action, resource_type, resource_id, outcome, ip_address, user_agent, request_id, changes, description, metadata, key_id, segment_id, prev_hash, hash FROM (SELECT *, toUnixTimestamp64Nano(timestamp) AS ts FROM audit_events) ORDER BY chain_id, seq")
                 .fetch_all::<AuditRow>().await?;
             // 21 event rows plus one chain-start row from each writer opened here.
             assert_eq!(rows.len(), 26);
+            assert_eq!(rows.iter().filter(|row| row.action == "offline.update" && row.chain_id == old_chain).count(), 2);
             assert_eq!(rows.iter().filter(|row| row.action == "schema.migrate").count(), 1);
             assert_eq!(crate::handlers::audit::verify_rows(&rows, |_| Some(TEST_SECRET))["intact"], true);
             // Match the list endpoint's cross-chain chronological order SQL.
