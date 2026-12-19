@@ -1121,6 +1121,7 @@ mod authorization_tests {
             signals: Vec::new(),
             rate_limit_per_minute: 0,
             source_cidrs: Vec::new(),
+            allowed_origins: Vec::new(),
         }
     }
 

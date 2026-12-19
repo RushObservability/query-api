@@ -176,6 +176,7 @@ mod tests {
             signals: vec!["logs".into(), "collector".into()],
             rate_limit_per_minute: 25,
             source_cidrs: vec!["127.0.0.1/32".into()],
+            allowed_origins: Vec::new(),
         };
         let policy = IngestPolicy {
             id: "tenant1".into(),

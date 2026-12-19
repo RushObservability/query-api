@@ -654,6 +654,8 @@ PRIMARY KEY (tenant_id, AppName, EventType, TimestampTime)
 ORDER BY (tenant_id, AppName, EventType, TimestampTime, PagePath, Timestamp)
 TTL toDateTime(Timestamp) + INTERVAL 30 DAY DELETE
 SETTINGS index_granularity = 8192, ttl_only_drop_parts = 1",
+    // Append only (RumRecord column order): RUM SDK wire format v2 fields.
+    RUM_V2_COLUMNS,
     // ── Session replay chunks (rrweb DOM snapshot + mutation events) ──
     r"CREATE TABLE IF NOT EXISTS observability.rum_replay
 (
@@ -662,12 +664,17 @@ SETTINGS index_granularity = 8192, ttl_only_drop_parts = 1",
     `app_name` LowCardinality(String) CODEC(ZSTD(1)),
     `chunk_idx` UInt32,
     `chunk_ts` DateTime64(3) CODEC(Delta(8), ZSTD(1)),
-    `events_json` String CODEC(ZSTD(1))
+    `events_json` String CODEC(ZSTD(3))
 )
 ENGINE = MergeTree
 ORDER BY (tenant_id, session_id, chunk_idx)
 TTL toDateTime(chunk_ts) + INTERVAL 7 DAY DELETE
 SETTINGS index_granularity = 8192, ttl_only_drop_parts = 1",
+    // A codec-only change is metadata: new and merged parts use ZSTD(3).
+    "ALTER TABLE observability.rum_replay MODIFY COLUMN events_json String CODEC(ZSTD(3))",
+    // Replay listings sum chunk sizes without reading the chunks.
+    "ALTER TABLE observability.rum_replay ADD COLUMN IF NOT EXISTS events_bytes UInt64 MATERIALIZED length(events_json)",
+    RUM_SESSIONS_MV,
     // ── Tenant usage metering (per-tenant ingest volume tracking) ──
     r"CREATE TABLE IF NOT EXISTS observability.tenant_usage
 (
@@ -864,6 +871,59 @@ GROUP BY tenant_id, ServiceName, MetricName, Attributes, bucket",
     // one row per service and method. Idempotent; existing rows age out with the TTL.
     SERVICES_MV_QUERY,
 ];
+
+const RUM_V2_COLUMNS: &str = "ALTER TABLE observability.rum \
+    ADD COLUMN IF NOT EXISTS `AnonymousId` String CODEC(ZSTD(1)), \
+    ADD COLUMN IF NOT EXISTS `UtmSource` LowCardinality(String) CODEC(ZSTD(1)), \
+    ADD COLUMN IF NOT EXISTS `UtmMedium` LowCardinality(String) CODEC(ZSTD(1)), \
+    ADD COLUMN IF NOT EXISTS `UtmCampaign` String CODEC(ZSTD(1)), \
+    ADD COLUMN IF NOT EXISTS `UtmTerm` String CODEC(ZSTD(1)), \
+    ADD COLUMN IF NOT EXISTS `UtmContent` String CODEC(ZSTD(1)), \
+    ADD COLUMN IF NOT EXISTS `Timezone` LowCardinality(String) CODEC(ZSTD(1)), \
+    ADD COLUMN IF NOT EXISTS `Language` LowCardinality(String) CODEC(ZSTD(1)), \
+    ADD COLUMN IF NOT EXISTS `ViewportWidth` UInt16 CODEC(ZSTD(1)), \
+    ADD COLUMN IF NOT EXISTS `ViewportHeight` UInt16 CODEC(ZSTD(1)), \
+    ADD COLUMN IF NOT EXISTS `SdkVersion` LowCardinality(String) CODEC(ZSTD(1)), \
+    ADD COLUMN IF NOT EXISTS `Country` LowCardinality(String) CODEC(ZSTD(1)), \
+    ADD COLUMN IF NOT EXISTS `ErrorFingerprint` String CODEC(ZSTD(1))";
+
+/// Per-session RUM rollup. Inner storage (no `TO`) on purpose: the tenant read
+/// user may read `.inner_id.*` backing tables, which get row policies at
+/// startup, so no new grant is needed. Readers resolve the inner table name
+/// (see `mv_inner_table`). Rows of one session can span days (partitions);
+/// readers merge them with GROUP BY. Only rows inserted after creation are
+/// captured; there is no backfill.
+const RUM_SESSIONS_MV: &str = r"CREATE MATERIALIZED VIEW IF NOT EXISTS observability.rum_sessions_mv
+ENGINE = AggregatingMergeTree
+PARTITION BY event_day
+ORDER BY (tenant_id, AppName, SessionId)
+TTL event_day + INTERVAL 30 DAY DELETE
+SETTINGS index_granularity = 8192, ttl_only_drop_parts = 1
+AS SELECT
+    tenant_id, AppName, SessionId, toDate(Timestamp) AS event_day,
+    minSimpleState(Timestamp) AS first_seen,
+    maxSimpleState(Timestamp) AS last_seen,
+    argMinIfState(PagePath, Timestamp, EventType = 'pageview') AS entry_page_state,
+    argMaxIfState(PagePath, Timestamp, EventType = 'pageview') AS exit_page_state,
+    sumSimpleState(toUInt64(EventType = 'pageview')) AS pageview_events,
+    sumSimpleState(toUInt64(EventType = 'error')) AS error_events,
+    sumSimpleState(toUInt64(EventType = 'frustration')) AS frustration_events,
+    sumSimpleState(toUInt64(EventType = 'console' AND EventName = 'error')) AS console_error_events,
+    sumSimpleState(toUInt64(EventType = 'interaction' AND InteractionType = 'click')) AS click_events,
+    maxSimpleState(UserId) AS max_user_id,
+    maxSimpleState(AnonymousId) AS max_anonymous_id,
+    maxSimpleState(toString(BrowserName)) AS max_browser,
+    maxSimpleState(toString(OsName)) AS max_os,
+    maxSimpleState(toString(DeviceType)) AS max_device,
+    maxSimpleState(toString(Country)) AS max_country,
+    maxSimpleState(toString(Environment)) AS max_environment,
+    argMinState(Referrer, Timestamp) AS first_referrer,
+    argMinState(toString(UtmSource), Timestamp) AS first_utm_source,
+    argMinState(toString(UtmMedium), Timestamp) AS first_utm_medium,
+    argMinState(UtmCampaign, Timestamp) AS first_utm_campaign
+FROM observability.rum
+WHERE SessionId != ''
+GROUP BY tenant_id, AppName, SessionId, event_day";
 
 const SERVICES_MV_QUERY: &str = r"ALTER TABLE observability.services MODIFY QUERY
 SELECT
@@ -1980,7 +2040,7 @@ pub async fn apply_retention_ttls(
     let apm_days = apm_days.max(1);
 
     tracing::info!(
-        "applying retention TTLs: metrics={metrics_days}d, apm={apm_days}d (incl. RUM), logs={logs_days}d"
+        "applying retention TTLs: metrics={metrics_days}d, apm={apm_days}d (incl. RUM events), logs={logs_days}d"
     );
 
     // Rollup retention: 1m rollups live at least as long as raw so any window servable
@@ -2007,7 +2067,7 @@ pub async fn apply_retention_ttls(
         ("metrics_sum_1h", "toDateTime(bucket)", rollup_1h_days),
         ("spans", "toDateTime(timestamp)", apm_days),
         ("rum", "toDateTime(Timestamp)", apm_days),
-        ("rum_replay", "toDateTime(chunk_ts)", apm_days),
+        // rum_replay has its own setting; see apply_replay_retention_ttl.
         ("logs", "toDateTime(Timestamp)", logs_days),
     ];
 
@@ -2021,6 +2081,7 @@ pub async fn apply_retention_ttls(
     for (view, ts_expr) in [
         ("spans_by_trace", "toDateTime(timestamp)"),
         ("services", "toDateTime(last_seen)"),
+        ("rum_sessions_mv", "toDateTime(event_day)"),
     ] {
         match mv_inner_table(client, view).await {
             Some(inner) => targets.push((inner, ts_expr, apm_days)),
@@ -2054,6 +2115,23 @@ pub async fn apply_retention_ttls(
     Ok(())
 }
 
+/// Replay chunks follow `rum_replay_retention_days`, not the APM retention.
+pub async fn apply_replay_retention_ttl(client: &Client, days: u32) -> anyhow::Result<()> {
+    let days = days.max(1);
+    if ttl_matches(client, "rum_replay", days).await {
+        return Ok(());
+    }
+    client
+        .query(&retention_ttl_sql(
+            "rum_replay",
+            "toDateTime(chunk_ts)",
+            days,
+        )?)
+        .execute()
+        .await?;
+    Ok(())
+}
+
 fn retention_ttl_sql(table: &str, ts_expr: &str, days: u32) -> anyhow::Result<String> {
     let table = quote_table_identifier(table)?;
     Ok(format!(
@@ -2064,7 +2142,7 @@ fn retention_ttl_sql(table: &str, ts_expr: &str, days: u32) -> anyhow::Result<St
 
 /// Inner storage table of a materialized view created without `TO` (Atomic database).
 /// Its name comes from ClickHouse (a uuid), not from user input.
-async fn mv_inner_table(client: &Client, view: &str) -> Option<String> {
+pub(crate) async fn mv_inner_table(client: &Client, view: &str) -> Option<String> {
     #[derive(clickhouse::Row, serde::Deserialize)]
     struct InnerRow {
         inner_name: String,

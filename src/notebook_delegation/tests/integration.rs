@@ -169,6 +169,7 @@ async fn delegated_access_rechecks_sessions_roles_keys_and_private_ownership() -
         &[],
         0,
         &[],
+        &[],
     )
     .await?;
     let grant = db.resolve_agent_key_by_id(&id).await?.unwrap();
@@ -196,6 +197,7 @@ async fn delegated_access_rechecks_sessions_roles_keys_and_private_ownership() -
         &[],
         0,
         &[],
+        &[],
     )
     .await?;
     assert!(authorize(&db, &delegated, "default", false).await.is_ok());
@@ -212,6 +214,7 @@ async fn delegated_access_rechecks_sessions_roles_keys_and_private_ownership() -
         &[],
         0,
         &["127.0.0.1".into()],
+        &[],
     )
     .await?;
     assert!(

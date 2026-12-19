@@ -1,20 +1,35 @@
+mod analytics;
 mod cohorts;
+mod config;
+mod errors;
+mod sessions;
+mod sourcemap;
+mod stack;
+pub use analytics::{analytics_breakdown, analytics_overview, heatmap, page_backend, vitals};
 pub use cohorts::returning_users;
+pub use config::{get_config, put_config};
+pub use errors::{
+    MAX_SOURCEMAP_BODY_BYTES, delete_sourcemap, error_detail, errors, list_sourcemaps,
+    set_error_status, upload_sourcemap,
+};
+pub use sessions::{session_traces, sessions, summary, trace_session};
 
 use crate::timestamps::TimestampExt;
 use axum::{
     Extension, Json,
     extract::{Path, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode, header},
     response::IntoResponse,
 };
+use std::borrow::Cow;
+use std::sync::LazyLock;
 
 use crate::AppState;
 use crate::TenantContext;
 use crate::ch_writer::{SpoolBatch, WriteError};
 use crate::models::ingest::RumReplayChunk;
 use crate::models::query::{Filter, FilterOp, TimeRange};
-use crate::models::rum::RumRecord;
+use crate::models::rum::{RUM_RECORD_COLUMNS, RumRecord};
 use crate::models::trace::WideEvent;
 use crate::query_builder::{QueryClauses, format_array_value, format_value, sanitize_datetime};
 
@@ -44,6 +59,19 @@ pub(crate) fn resolve_rum_field(field: &str) -> String {
         "error_type" | "ErrorType" => "ErrorType".to_string(),
         "interaction_type" | "InteractionType" => "InteractionType".to_string(),
         "trace_id" | "TraceId" => "TraceId".to_string(),
+        "anonymous_id" | "AnonymousId" => "AnonymousId".to_string(),
+        "utm_source" | "UtmSource" => "UtmSource".to_string(),
+        "utm_medium" | "UtmMedium" => "UtmMedium".to_string(),
+        "utm_campaign" | "UtmCampaign" => "UtmCampaign".to_string(),
+        "utm_term" | "UtmTerm" => "UtmTerm".to_string(),
+        "utm_content" | "UtmContent" => "UtmContent".to_string(),
+        "timezone" | "Timezone" => "Timezone".to_string(),
+        "language" | "Language" => "Language".to_string(),
+        "viewport_width" | "ViewportWidth" => "ViewportWidth".to_string(),
+        "viewport_height" | "ViewportHeight" => "ViewportHeight".to_string(),
+        "sdk_version" | "SdkVersion" => "SdkVersion".to_string(),
+        "country" | "Country" => "Country".to_string(),
+        "error_fingerprint" | "ErrorFingerprint" => "ErrorFingerprint".to_string(),
         _ => {
             let escaped = crate::query_builder::escape_string_literal(&field);
             format!("'{escaped}'")
@@ -162,6 +190,29 @@ pub struct RumIngestMeta {
     pub screen_width: u16,
     #[serde(default)]
     pub screen_height: u16,
+    // Wire format v2; older SDKs omit them.
+    #[serde(default)]
+    pub anonymous_id: String,
+    #[serde(default)]
+    pub utm_source: String,
+    #[serde(default)]
+    pub utm_medium: String,
+    #[serde(default)]
+    pub utm_campaign: String,
+    #[serde(default)]
+    pub utm_term: String,
+    #[serde(default)]
+    pub utm_content: String,
+    #[serde(default)]
+    pub timezone: String,
+    #[serde(default)]
+    pub language: String,
+    #[serde(default)]
+    pub viewport_width: u16,
+    #[serde(default)]
+    pub viewport_height: u16,
+    #[serde(default)]
+    pub sdk_version: String,
 }
 
 #[derive(Debug, serde::Deserialize, serde::Serialize)]
@@ -212,6 +263,45 @@ fn default_limit() -> u64 {
     100
 }
 
+/// Body of the app-scoped RUM reads: `{app_name?, time_range, filters?, limit?, offset?}`.
+#[derive(Debug, serde::Deserialize)]
+pub struct RumAppQuery {
+    #[serde(default)]
+    pub app_name: String,
+    #[serde(flatten)]
+    pub query: RumQueryRequest,
+}
+
+impl RumAppQuery {
+    /// The query with `app_name` folded into its filters.
+    pub(crate) fn scoped(self) -> RumQueryRequest {
+        let mut query = self.query;
+        if !self.app_name.is_empty() {
+            query.filters.push(Filter {
+                field: "AppName".into(),
+                op: FilterOp::Eq,
+                value: self.app_name.into(),
+            });
+        }
+        query
+    }
+}
+
+/// Log a failed RUM read and hide the ClickHouse error from the caller.
+pub(crate) fn query_failed(
+    handler: &'static str,
+) -> impl Fn(clickhouse::error::Error) -> (StatusCode, String) {
+    move |e| {
+        tracing::error!(error = %e, signal = "rum", handler, "query failed");
+        (StatusCode::INTERNAL_SERVER_ERROR, "query failed".into())
+    }
+}
+
+/// `SessionId IN (...)` predicate for sessions with replay chunks in the tenant.
+pub(crate) fn has_replay_sql(escaped_tenant: &str) -> String {
+    format!("SessionId IN (SELECT session_id FROM rum_replay WHERE tenant_id = '{escaped_tenant}')")
+}
+
 #[derive(Debug, serde::Serialize, clickhouse::Row, serde::Deserialize)]
 pub struct RumAppRow {
     #[serde(rename = "AppName")]
@@ -238,31 +328,6 @@ pub struct RumPageRow {
     pub unique_sessions: u64,
     pub avg_load_ms: f64,
     pub error_count: u64,
-}
-
-#[derive(Debug, serde::Serialize, clickhouse::Row, serde::Deserialize)]
-pub struct RumErrorRow {
-    #[serde(rename = "ErrorMessage")]
-    pub error_message: String,
-    #[serde(rename = "ErrorType")]
-    pub error_type: String,
-    pub count: u64,
-    pub affected_sessions: u64,
-    pub last_seen: String,
-    pub sample_stack: String,
-}
-
-#[derive(Debug, serde::Serialize, clickhouse::Row, serde::Deserialize)]
-pub struct RumSessionRow {
-    #[serde(rename = "SessionId")]
-    pub session_id: String,
-    #[serde(rename = "UserId")]
-    pub user_id: String,
-    pub browser: String,
-    pub page_count: u64,
-    pub error_count: u64,
-    pub duration_s: f64,
-    pub first_seen: String,
 }
 
 // ── Handlers ──
@@ -341,18 +406,126 @@ mod rum_enabled_cache_tests {
             crate::self_metrics::SelfMetrics::new(),
         ));
         let payload: RumIngestPayload = serde_json::from_value(serde_json::json!({
-            "meta": {"app_name": "web", "page_path": "/home"},
+            "meta": {"app_name": "web", "page_path": "/home", "anonymous_id": "a1"},
             "events": [
-                {"event_type": "view", "trace_id": "t1", "span_id": "s1"},
+                {"event_type": "pageview", "trace_id": "t1", "span_id": "s1"},
                 {"event_type": "click", "trace_id": "t2"},
+                {"event_type": "resource", "trace_id": "t3", "span_id": "s3",
+                 "event_name": "https://api.test/orders/7?x=1",
+                 "attributes": "{\"method\":\"post\",\"status\":503,\"url_path\":\"/orders/7\"}"},
+                {"event_type": "resource", "trace_id": "t4", "span_id": "s4",
+                 "event_name": "https://api.test/cart?id=1", "error_type": "NetworkError"},
+                {"event_type": "error", "error_type": "TypeError", "error_message": "x"},
             ],
         }))
         .unwrap();
-        let rows = build_rum_rows(&limits, "tenant-a", &payload).unwrap();
-        assert_eq!((rows.events, rows.app_name.as_str()), (2, "web"));
+        let rows = build_rum_rows(&limits, "tenant-a", "DE", &payload).unwrap();
+        assert_eq!((rows.events, rows.app_name.as_str()), (5, "web"));
         assert!(rows.rum.iter().all(|r| r.tenant_id == "tenant-a"));
-        assert_eq!(rows.spans.len(), 1);
-        assert_eq!(rows.spans[0].span_name, "pageview /home");
+        assert!(
+            rows.rum
+                .iter()
+                .all(|r| r.country == "DE" && r.anonymous_id == "a1")
+        );
+        assert_eq!(rows.rum[4].error_fingerprint.len(), 16);
+        assert!(rows.rum[..4].iter().all(|r| r.error_fingerprint.is_empty()));
+        let spans: Vec<_> = rows
+            .spans
+            .iter()
+            .map(|s| (s.span_name.as_str(), s.status.as_str(), s.http_status_code))
+            .collect();
+        assert_eq!(
+            spans,
+            [
+                ("pageview /home", "OK", 200),
+                ("POST /orders/7", "ERROR", 503),
+                ("GET /cart", "ERROR", 0),
+            ]
+        );
+        assert_eq!(rows.spans[1].http_method, "POST");
+        assert_eq!(rows.spans[1].http_path, "/orders/7");
+        assert!(
+            rows.spans[0]
+                .attributes
+                .contains(r#""rum.anonymous_id":"a1""#)
+        );
+        assert!(
+            rows.spans[0]
+                .attributes
+                .contains(r#""rum.page_path":"/home""#)
+        );
+    }
+
+    #[test]
+    fn resource_spans_succeed_below_400_and_fall_back_to_the_url_path() {
+        let event: RumIngestEvent = serde_json::from_value(serde_json::json!({
+            "event_type": "resource", "event_name": "/api/items?page=2",
+            "attributes": "{\"status\":\"204\",\"method\":\"GET\"}",
+        }))
+        .unwrap();
+        let span = synthetic_span(&event, "/home");
+        assert_eq!(
+            (span.name.as_str(), span.status, span.status_code),
+            ("GET /api/items", "OK", 204)
+        );
+        assert_eq!(url_path("https://h.test"), "/");
+        assert_eq!(url_path("https://h.test/a/b#c"), "/a/b");
+    }
+
+    #[test]
+    fn country_comes_from_the_first_present_header_and_must_be_a_code() {
+        let names = country_headers(None);
+        assert_eq!(names[0], "cf-ipcountry");
+        assert_eq!(country_headers(Some(" X-Geo , ")), ["x-geo"]);
+        let mut headers = HeaderMap::new();
+        assert_eq!(request_country(&headers, &names), "");
+        headers.insert("x-country-code", "FR".parse().unwrap());
+        assert_eq!(request_country(&headers, &names), "FR");
+        headers.insert("cf-ipcountry", "T1".parse().unwrap());
+        assert_eq!(
+            request_country(&headers, &names),
+            "",
+            "Tor marker is not a country"
+        );
+        headers.insert("cf-ipcountry", "us".parse().unwrap());
+        assert_eq!(request_country(&headers, &names), "");
+        headers.insert("cf-ipcountry", "US".parse().unwrap());
+        assert_eq!(request_country(&headers, &names), "US");
+    }
+
+    #[test]
+    fn gzip_bodies_are_inflated_within_the_decompressed_limit() {
+        use std::io::Write;
+        let limits = crate::ingest_limits::IngestLimits::for_test(std::sync::Arc::new(
+            crate::self_metrics::SelfMetrics::new(),
+        ));
+        let gzip = |data: &[u8]| {
+            let mut encoder =
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            encoder.write_all(data).unwrap();
+            encoder.finish().unwrap()
+        };
+        let json = br#"{"meta":{"app_name":"web"},"events":[]}"#;
+        assert_eq!(
+            inflate(&limits, "gzip", &gzip(json)).unwrap().as_ref(),
+            json
+        );
+        assert_eq!(inflate(&limits, "", json).unwrap().as_ref(), json);
+        // 4096-byte test limit: a small gzip body that inflates past it is refused.
+        let bomb = gzip(&vec![b' '; 8192]);
+        assert!(bomb.len() < 1024);
+        assert_eq!(
+            inflate(&limits, "gzip", &bomb).unwrap_err().0,
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        assert_eq!(
+            inflate(&limits, "gzip", b"not gzip").unwrap_err().0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            inflate(&limits, "", &vec![b' '; 8192]).unwrap_err().0,
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
     }
 
     #[test]
@@ -369,25 +542,88 @@ mod rum_enabled_cache_tests {
 pub async fn ingest(
     State(state): State<AppState>,
     Extension(tenant): Extension<TenantContext>,
+    headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
     if !rum_enabled(&state).await {
         return Err((StatusCode::FORBIDDEN, "RUM ingestion is disabled".into()));
     }
     state.ingest_limits.check_body("rum", &body)?;
-    state.ingest_limits.check_decompressed("rum", body.len())?;
     let wire_bytes = body.len();
     let tenant_id = tenant.tenant_id.clone();
+    let encoding = content_encoding(&headers);
+    let country = request_country(&headers, &COUNTRY_HEADERS);
     let rows = state
         .ingest_limits
         .spawn_decode("rum", move |limits| {
+            let raw = inflate(limits, &encoding, &body)?;
             let payload: RumIngestPayload = limits
-                .decode_capped("rum", || serde_json::from_slice(&body))?
+                .decode_capped("rum", || serde_json::from_slice(&raw))?
                 .map_err(|_| limits.malformed("rum", "invalid RUM payload"))?;
-            build_rum_rows(limits, &tenant_id, &payload)
+            build_rum_rows(limits, &tenant_id, &country, &payload)
         })
         .await?;
     write_rum_rows(&state, &tenant.tenant_id, rows, wire_bytes).await
+}
+
+fn content_encoding(headers: &HeaderMap) -> String {
+    headers
+        .get(header::CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase()
+}
+
+/// The request body, inflated when `Content-Encoding` is gzip (or deflate or
+/// zstd), within the shared decompressed-size limit.
+fn inflate<'a>(
+    limits: &crate::ingest_limits::IngestLimits,
+    encoding: &str,
+    body: &'a [u8],
+) -> Result<Cow<'a, [u8]>, (StatusCode, String)> {
+    if super::dd_common::is_compressed_encoding(encoding) {
+        return super::dd_common::decompress_body_sync(
+            limits,
+            "rum",
+            "invalid compressed RUM payload",
+            encoding,
+            body,
+        )
+        .map(Cow::Owned);
+    }
+    limits.check_decompressed("rum", body.len())?;
+    Ok(Cow::Borrowed(body))
+}
+
+const DEFAULT_COUNTRY_HEADERS: &str =
+    "cf-ipcountry,cloudfront-viewer-country,x-vercel-ip-country,x-country-code";
+
+/// `RUSH_RUM_COUNTRY_HEADERS`: request headers a CDN or proxy sets to the
+/// client's country. The client IP is never stored.
+static COUNTRY_HEADERS: LazyLock<Vec<String>> =
+    LazyLock::new(|| country_headers(std::env::var("RUSH_RUM_COUNTRY_HEADERS").ok().as_deref()));
+
+fn country_headers(raw: Option<&str>) -> Vec<String> {
+    raw.filter(|value| !value.trim().is_empty())
+        .unwrap_or(DEFAULT_COUNTRY_HEADERS)
+        .split(',')
+        .map(|name| name.trim().to_ascii_lowercase())
+        .filter(|name| !name.is_empty())
+        .collect()
+}
+
+/// The first configured country header that is present, when it is a
+/// two-letter uppercase code; otherwise "".
+fn request_country(headers: &HeaderMap, names: &[String]) -> String {
+    names
+        .iter()
+        .find_map(|name| headers.get(name.as_str()))
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|code| code.len() == 2 && code.bytes().all(|b| b.is_ascii_uppercase()))
+        .unwrap_or_default()
+        .to_string()
 }
 
 /// The meta strings are copied into every event's row, and again into the
@@ -412,6 +648,15 @@ fn check_meta_fan_out(
         &m.os_name,
         &m.os_version,
         &m.device_type,
+        &m.anonymous_id,
+        &m.utm_source,
+        &m.utm_medium,
+        &m.utm_campaign,
+        &m.utm_term,
+        &m.utm_content,
+        &m.timezone,
+        &m.language,
+        &m.sdk_version,
     ]
     .iter()
     .map(|s| s.len())
@@ -436,7 +681,7 @@ pub(super) async fn ingest_events(
     payload: RumIngestPayload,
     wire_bytes: usize,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
-    let rows = build_rum_rows(&state.ingest_limits, &tenant.tenant_id, &payload)?;
+    let rows = build_rum_rows(&state.ingest_limits, &tenant.tenant_id, "", &payload)?;
     write_rum_rows(&state, &tenant.tenant_id, rows, wire_bytes).await
 }
 
@@ -453,6 +698,7 @@ struct RumRows {
 fn build_rum_rows(
     limits: &crate::ingest_limits::IngestLimits,
     tenant_id: &str,
+    country: &str,
     payload: &RumIngestPayload,
 ) -> Result<RumRows, (StatusCode, String)> {
     limits.check_entities("rum", payload.events.len())?;
@@ -497,11 +743,29 @@ fn build_rum_rows(
             trace_id: evt.trace_id.clone(),
             span_id: evt.span_id.clone(),
             attributes: evt.attributes.clone(),
+            anonymous_id: meta.anonymous_id.clone(),
+            utm_source: meta.utm_source.clone(),
+            utm_medium: meta.utm_medium.clone(),
+            utm_campaign: meta.utm_campaign.clone(),
+            utm_term: meta.utm_term.clone(),
+            utm_content: meta.utm_content.clone(),
+            timezone: meta.timezone.clone(),
+            language: meta.language.clone(),
+            viewport_width: meta.viewport_width,
+            viewport_height: meta.viewport_height,
+            sdk_version: meta.sdk_version.clone(),
+            country: country.to_string(),
+            error_fingerprint: if evt.event_type == "error" {
+                stack::error_fingerprint(&evt.error_type, &evt.error_message, &evt.error_stack)
+            } else {
+                String::new()
+            },
         })
         .collect();
 
-    // Synthetic spans for RUM events with trace IDs.
-    // This allows clicking "View trace" on pageview events in the RUM dashboard.
+    // Synthetic browser CLIENT spans for RUM events with trace IDs (fetch/XHR
+    // resource events, and page views from older SDKs), the parent of the
+    // backend spans of the same trace.
     let spans: Vec<WideEvent> = payload
         .events
         .iter()
@@ -509,8 +773,11 @@ fn build_rum_rows(
         .map(|evt| {
             let ts = evt.timestamp.unwrap_or(now_ns);
             let duration_ns = (evt.duration_ms * 1_000_000.0) as u64;
+            let span = synthetic_span(evt, &meta.page_path);
             let attrs = serde_json::json!({
                 "rum.session_id": meta.session_id,
+                "rum.anonymous_id": meta.anonymous_id,
+                "rum.page_path": meta.page_path,
                 "rum.event_type": evt.event_type,
                 "browser.name": meta.browser_name,
                 "browser.version": meta.browser_version,
@@ -528,13 +795,13 @@ fn build_rum_rows(
                 span_id: evt.span_id.clone(),
                 parent_span_id: String::new(),
                 service_name: meta.app_name.clone(),
-                span_name: format!("pageview {}", meta.page_path),
+                span_name: span.name,
                 kind: "CLIENT".to_string(),
-                status: "OK".to_string(),
+                status: span.status.to_string(),
                 duration_ns,
-                http_method: "GET".to_string(),
-                http_path: meta.page_path.clone(),
-                http_status_code: 200,
+                http_method: span.method,
+                http_path: span.path,
+                http_status_code: span.status_code,
                 attributes: attrs.to_string(),
                 event_names: vec![],
                 event_timestamps: vec![],
@@ -553,6 +820,68 @@ fn build_rum_rows(
         events: payload.events.len(),
         app_name: meta.app_name.clone(),
     })
+}
+
+struct SyntheticSpan {
+    name: String,
+    method: String,
+    path: String,
+    status_code: u16,
+    status: &'static str,
+}
+
+/// A resource (fetch/XHR) span is `{METHOD} {url_path}` with the request's
+/// status, ERROR for status >= 400 or a network error. Other events keep the
+/// page-level `{event_type} {page_path}` form (`pageview /home`).
+fn synthetic_span(evt: &RumIngestEvent, page_path: &str) -> SyntheticSpan {
+    if evt.event_type != "resource" {
+        return SyntheticSpan {
+            name: format!("{} {page_path}", evt.event_type),
+            method: "GET".into(),
+            path: page_path.into(),
+            status_code: 200,
+            status: "OK",
+        };
+    }
+    let attrs: serde_json::Value = serde_json::from_str(&evt.attributes).unwrap_or_default();
+    let method = attrs
+        .get("method")
+        .and_then(serde_json::Value::as_str)
+        .filter(|m| !m.is_empty() && m.len() <= 16 && m.bytes().all(|b| b.is_ascii_alphabetic()))
+        .unwrap_or("GET")
+        .to_ascii_uppercase();
+    let path = attrs
+        .get("url_path")
+        .and_then(serde_json::Value::as_str)
+        .map_or_else(|| url_path(&evt.event_name), str::to_string);
+    let status_code = attrs
+        .get("status")
+        .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
+        .and_then(|code| u16::try_from(code).ok())
+        .unwrap_or(0);
+    SyntheticSpan {
+        name: format!("{method} {path}"),
+        method,
+        path,
+        status_code,
+        status: if status_code >= 400 || evt.error_type == "NetworkError" {
+            "ERROR"
+        } else {
+            "OK"
+        },
+    }
+}
+
+/// Path of a URL or path, without scheme, host, query or fragment.
+fn url_path(url: &str) -> String {
+    let path = match url.split_once("://") {
+        Some((_, rest)) => rest.find('/').map_or("/", |i| &rest[i..]),
+        None => url,
+    };
+    path.split(['?', '#'])
+        .next()
+        .unwrap_or_default()
+        .to_string()
 }
 
 /// Write built RUM rows, then their synthetic spans, and meter the request.
@@ -657,13 +986,7 @@ pub async fn query_events(
     );
 
     let sql = format!(
-        "SELECT tenant_id, Timestamp, AppName, AppVersion, Environment, SessionId, UserId, \
-         PageUrl, PagePath, ViewName, Referrer, BrowserName, BrowserVersion, \
-         OsName, OsVersion, DeviceType, ScreenWidth, ScreenHeight, \
-         EventType, EventName, VitalName, VitalValue, VitalRating, \
-         ErrorMessage, ErrorStack, ErrorType, InteractionTarget, InteractionType, \
-         DurationMs, TraceId, SpanId, Attributes \
-         FROM rum {} \
+        "SELECT {RUM_RECORD_COLUMNS} FROM rum {} \
          ORDER BY Timestamp DESC LIMIT {} OFFSET {}",
         clauses.to_sql(),
         req.limit.min(1000),
@@ -690,25 +1013,6 @@ pub async fn query_events(
     Ok(Json(Resp { rows, total }))
 }
 
-/// POST /api/v1/rum/vitals — web vitals aggregation
-pub async fn vitals(
-    State(state): State<AppState>,
-    Extension(tenant): Extension<TenantContext>,
-    Json(req): Json<RumQueryRequest>,
-) -> Result<impl IntoResponse, (StatusCode, String)> {
-    let tenant_id = &tenant.tenant_id;
-    let rows = state
-        .rum_rollups
-        .fetch_all::<RumVitalRow>(crate::rum_rollup::Kind::Vitals, &req, tenant_id, &state.ch)
-        .await
-        .map_err(|e| {
-            tracing::error!(error = %e, signal = "rum", handler = "vitals", "query failed");
-            (StatusCode::INTERNAL_SERVER_ERROR, "query failed".into())
-        })?;
-
-    Ok(Json(serde_json::json!({ "vitals": rows })))
-}
-
 /// POST /api/v1/rum/pages — page performance
 pub async fn pages(
     State(state): State<AppState>,
@@ -728,98 +1032,6 @@ pub async fn pages(
     Ok(Json(serde_json::json!({ "pages": rows })))
 }
 
-/// POST /api/v1/rum/errors — error groups
-pub async fn errors(
-    State(state): State<AppState>,
-    Extension(tenant): Extension<TenantContext>,
-    Json(req): Json<RumQueryRequest>,
-) -> Result<impl IntoResponse, (StatusCode, String)> {
-    let tenant_id = &tenant.tenant_id;
-    let mut filters = req.filters.clone();
-    filters.push(Filter {
-        field: "EventType".to_string(),
-        op: FilterOp::Eq,
-        value: serde_json::Value::String("error".to_string()),
-    });
-    let clauses = build_rum_where(
-        &filters,
-        &req.time_range.from,
-        &req.time_range.to,
-        tenant_id,
-    );
-
-    let sql = format!(
-        "SELECT \
-           ErrorMessage, \
-           ErrorType, \
-           count() as count, \
-           uniqExact(SessionId) as affected_sessions, \
-           toString(max(Timestamp)) as last_seen, \
-           any(ErrorStack) as sample_stack \
-         FROM rum \
-         {} \
-         GROUP BY ErrorMessage, ErrorType \
-         ORDER BY count DESC \
-         LIMIT {}",
-        clauses.to_sql(),
-        req.limit.min(100),
-    );
-
-    let rows = crate::tenant_query(&state.ch, &sql, tenant_id)
-        .fetch_all::<RumErrorRow>()
-        .await
-        .map_err(|e| {
-            tracing::error!(error = %e, signal = "rum", handler = "errors", "query failed");
-            (StatusCode::INTERNAL_SERVER_ERROR, "query failed".into())
-        })?;
-
-    Ok(Json(serde_json::json!({ "errors": rows })))
-}
-
-/// POST /api/v1/rum/sessions — session list
-pub async fn sessions(
-    State(state): State<AppState>,
-    Extension(tenant): Extension<TenantContext>,
-    Json(req): Json<RumQueryRequest>,
-) -> Result<impl IntoResponse, (StatusCode, String)> {
-    let tenant_id = &tenant.tenant_id;
-    let clauses = build_rum_where(
-        &req.filters,
-        &req.time_range.from,
-        &req.time_range.to,
-        tenant_id,
-    );
-
-    let sql = format!(
-        "SELECT \
-           SessionId, \
-           any(UserId) as UserId, \
-           concat(any(BrowserName), ' ', any(BrowserVersion)) as browser, \
-           countIf(EventType = 'pageview') as page_count, \
-           countIf(EventType = 'error') as error_count, \
-           (max(Timestamp) - min(Timestamp)) / 1e9 as duration_s, \
-           toString(min(Timestamp)) as first_seen \
-         FROM rum \
-         {} \
-         GROUP BY SessionId \
-         ORDER BY first_seen DESC \
-         LIMIT {} OFFSET {}",
-        clauses.with_where_extra("SessionId != ''").to_sql(),
-        req.limit.min(100),
-        req.offset.min(100_000),
-    );
-
-    let rows = crate::tenant_query(&state.ch, &sql, tenant_id)
-        .fetch_all::<RumSessionRow>()
-        .await
-        .map_err(|e| {
-            tracing::error!(error = %e, signal = "rum", handler = "sessions", "query failed");
-            (StatusCode::INTERNAL_SERVER_ERROR, "query failed".into())
-        })?;
-
-    Ok(Json(serde_json::json!({ "sessions": rows })))
-}
-
 /// GET /api/v1/rum/session/{id} — session timeline
 pub async fn session_detail(
     State(state): State<AppState>,
@@ -830,13 +1042,7 @@ pub async fn session_detail(
     let escaped_tenant = crate::query_builder::escape_string_literal(&tenant_id);
     let escaped_id = crate::query_builder::escape_string_literal(&id);
     let sql = format!(
-        "SELECT tenant_id, Timestamp, AppName, AppVersion, Environment, SessionId, UserId, \
-         PageUrl, PagePath, ViewName, Referrer, BrowserName, BrowserVersion, \
-         OsName, OsVersion, DeviceType, ScreenWidth, ScreenHeight, \
-         EventType, EventName, VitalName, VitalValue, VitalRating, \
-         ErrorMessage, ErrorStack, ErrorType, InteractionTarget, InteractionType, \
-         DurationMs, TraceId, SpanId, Attributes \
-         FROM rum \
+        "SELECT {RUM_RECORD_COLUMNS} FROM rum \
          WHERE tenant_id = '{escaped_tenant}' AND SessionId = '{escaped_id}' \
          ORDER BY Timestamp ASC \
          LIMIT 1000"
@@ -872,7 +1078,8 @@ pub struct ReplayIngestPayload {
 
 // ReplayChunkRow is now crate::models::ingest::RumReplayChunk (imported above)
 
-/// GET /api/v1/rum/replay/available/{app_name} — session IDs that have replay data
+/// GET /api/v1/rum/replay/available/{app_name} — sessions that have replay
+/// data: `session_ids` plus `sessions` with time span, size and chunk count.
 pub async fn list_replay_sessions(
     State(state): State<AppState>,
     Extension(tenant): Extension<TenantContext>,
@@ -881,50 +1088,114 @@ pub async fn list_replay_sessions(
     let tenant_id = &tenant.tenant_id;
     let escaped_tenant = crate::query_builder::escape_string_literal(&tenant_id);
     let escaped_app = crate::query_builder::escape_string_literal(&app_name);
-    let sql = replay_sessions_sql(&escaped_tenant, &escaped_app);
-    let rows = crate::tenant_query(&state.ch, &sql, tenant_id)
-        .fetch_all::<ReplaySessionRow>()
+    let days = super::retention::rum_replay_retention_days(&state.config_db)
         .await
         .map_err(|e| {
-            tracing::error!(error = %e, "query failed");
-            (StatusCode::INTERNAL_SERVER_ERROR, "query failed".into())
+            tracing::error!(error = %e, signal = "rum", "replay retention unavailable");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "query failed".to_string(),
+            )
         })?;
-    let ids: Vec<String> = rows.into_iter().map(|r| r.session_id).collect();
-    Ok(Json(serde_json::json!({ "session_ids": ids })))
+    let sql = replay_sessions_sql(&escaped_tenant, &escaped_app, days);
+    let sessions = crate::tenant_query(&state.ch, &sql, tenant_id)
+        .fetch_all::<ReplaySessionRow>()
+        .await
+        .map_err(query_failed("list_replay_sessions"))?;
+    let ids: Vec<&str> = sessions.iter().map(|r| r.session_id.as_str()).collect();
+    Ok(Json(
+        serde_json::json!({ "session_ids": ids, "sessions": sessions }),
+    ))
 }
 
-/// Most recently recorded replay sessions of an app, over the replay TTL (7 days).
-fn replay_sessions_sql(escaped_tenant: &str, escaped_app: &str) -> String {
+/// Most recently recorded replay sessions of an app, over the replay retention.
+fn replay_sessions_sql(escaped_tenant: &str, escaped_app: &str, days: u32) -> String {
     format!(
-        "SELECT session_id FROM rum_replay \
+        "SELECT session_id, toString(min(chunk_ts)) AS start_time, \
+         toString(max(chunk_ts)) AS end_time, sum(events_bytes) AS bytes, count() AS chunks \
+         FROM rum_replay \
          WHERE tenant_id = '{escaped_tenant}' AND app_name = '{escaped_app}' \
-           AND chunk_ts >= now() - INTERVAL 7 DAY \
+           AND chunk_ts >= now() - INTERVAL {days} DAY \
          GROUP BY session_id \
          ORDER BY max(chunk_ts) DESC \
          LIMIT 1000"
     )
 }
 
-#[derive(Debug, clickhouse::Row, serde::Deserialize)]
+#[derive(Debug, clickhouse::Row, serde::Deserialize, serde::Serialize)]
 struct ReplaySessionRow {
-    pub session_id: String,
+    session_id: String,
+    start: String,
+    end: String,
+    bytes: u64,
+    chunks: u64,
+}
+
+/// DELETE /api/v1/rum/replay/{id} — admin only; removes a session's chunks.
+pub async fn delete_replay(
+    State(state): State<AppState>,
+    Extension(tenant): Extension<TenantContext>,
+    headers: HeaderMap,
+    Path(session_id): Path<String>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let caller = super::users::require_admin(&state, &headers).await?;
+    let tenant_id = &tenant.tenant_id;
+    let scope = format!(
+        "WHERE tenant_id = '{}' AND session_id = '{}'",
+        crate::query_builder::escape_string_literal(tenant_id),
+        crate::query_builder::escape_string_literal(&session_id)
+    );
+    let chunks = crate::tenant_query(
+        &state.ch,
+        &format!("SELECT count() FROM rum_replay {scope}"),
+        tenant_id,
+    )
+    .fetch_one::<u64>()
+    .await
+    .map_err(query_failed("delete_replay"))?;
+    if chunks == 0 {
+        return Err((StatusCode::NOT_FOUND, "replay not found".into()));
+    }
+    // Lightweight delete through the write principal; the read user is SELECT-only.
+    state
+        .admin_ch
+        .query(&format!("DELETE FROM rum_replay {scope}"))
+        .execute()
+        .await
+        .map_err(query_failed("delete_replay"))?;
+    state
+        .audit
+        .log(
+            crate::audit::AuditEvent::new("rum_replay.delete", "user")
+                .actor(caller.0.clone(), caller.1.clone())
+                .tenant(tenant_id.clone())
+                .resource("rum_replay", &session_id)
+                .changes(
+                    serde_json::json!({ "session_id": session_id, "chunks": chunks }).to_string(),
+                )
+                .context(crate::audit::actor_context_from_headers(&headers)),
+        )
+        .await;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// POST /api/v1/rum/replay/ingest — SDK sends batched rrweb events
 pub async fn ingest_replay(
     State(state): State<AppState>,
     Extension(tenant): Extension<TenantContext>,
+    headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
     if !rum_enabled(&state).await {
         return Err((StatusCode::FORBIDDEN, "RUM ingestion is disabled".into()));
     }
     state.ingest_limits.check_body("rum", &body)?;
-    state.ingest_limits.check_decompressed("rum", body.len())?;
+    let encoding = content_encoding(&headers);
     let (payload, events_json) = state
         .ingest_limits
         .spawn_decode("rum", move |limits| {
-            let payload: ReplayIngestPayload = serde_json::from_slice(&body)
+            let raw = inflate(limits, &encoding, &body)?;
+            let payload: ReplayIngestPayload = serde_json::from_slice(&raw)
                 .map_err(|_| limits.malformed("rum", "invalid RUM replay payload"))?;
             if payload.session_id.is_empty() {
                 return Err((StatusCode::BAD_REQUEST, "session_id required".into()));
@@ -1081,8 +1352,12 @@ mod replay_tests {
 
     #[test]
     fn replay_session_list_is_bounded() {
-        let sql = replay_sessions_sql("t", "web");
-        assert!(sql.contains("chunk_ts >= now() - INTERVAL 7 DAY"), "{sql}");
+        let sql = replay_sessions_sql("t", "web", 14);
+        assert!(sql.contains("chunk_ts >= now() - INTERVAL 14 DAY"), "{sql}");
+        assert!(
+            sql.contains("sum(events_bytes) AS bytes, count() AS chunks"),
+            "{sql}"
+        );
         assert!(sql.trim_end().ends_with("LIMIT 1000"), "{sql}");
     }
 }

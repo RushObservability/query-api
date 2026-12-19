@@ -70,6 +70,8 @@ enum CredentialKind {
     Session,
     QueryKey,
     IngestKey,
+    /// Browser-safe, write-only RUM key (`key_type: "rum"`).
+    RumKey,
     InternalSre,
     /// A `rush_`-format key that matched no live key (unknown, deleted, or
     /// for another deployment). Rejected with 401 instead of falling through
@@ -153,12 +155,12 @@ impl TenantResolution {
     }
 
     fn api_key(grant: rush_api::clickhouse_config::ApiKeyGrant) -> Self {
-        let credential = if grant.key_type == "ingest" {
-            CredentialKind::IngestKey
-        } else {
+        let credential = match grant.key_type.as_str() {
+            "ingest" => CredentialKind::IngestKey,
+            "rum" => CredentialKind::RumKey,
             // Existing pre-QAPI-SEC-04 keys are deliberately query-only. They
             // must be replaced before collectors can ingest again.
-            CredentialKind::QueryKey
+            _ => CredentialKind::QueryKey,
         };
         Self {
             tenant_id: grant.tenant_id.clone(),
@@ -585,6 +587,11 @@ async fn tenant_middleware_scoped(state: AppState, mut req: Request, next: Next)
         .map(|s| s.to_owned())
         .or(url_tenant);
     let session_token: Option<String> = handlers::auth::extract_session_cookie(req.headers());
+    // sendBeacon cannot set headers, so the RUM routes also read `?api_key=`.
+    let query_key = (auth_header.is_none() && agent_key.is_none())
+        .then(|| rum_query_api_key(req.method(), req.uri()))
+        .flatten();
+    let auth_header = auth_header.or_else(|| query_key.as_ref().map(|key| format!("Bearer {key}")));
     let internal_sre = rush_api::internal_auth::sre_agent_token_matches(req.headers());
 
     // Probe and scrape credentials are independent of tenants. Never look
@@ -629,6 +636,7 @@ async fn tenant_middleware_scoped(state: AppState, mut req: Request, next: Next)
         )
         .await
     };
+    let resolution = rum_only_query_key(resolution, query_key.as_deref());
     let mut request_identity = match (&resolution.credential, resolution.api_key.as_ref()) {
         (CredentialKind::Session, _) => {
             // Tenant resolution cached this lookup in the request scope.
@@ -658,14 +666,21 @@ async fn tenant_middleware_scoped(state: AppState, mut req: Request, next: Next)
             actor_type: "api_key".to_string(),
             credential_type: "query_key".to_string(),
         },
-        (CredentialKind::IngestKey, Some(grant)) => RequestIdentity {
-            tenant_id: resolution.tenant_id.clone(),
-            authenticated: true,
-            actor_id: grant.id.clone(),
-            actor_name: "API key".to_string(),
-            actor_type: "api_key".to_string(),
-            credential_type: "ingest_key".to_string(),
-        },
+        (kind @ (CredentialKind::IngestKey | CredentialKind::RumKey), Some(grant)) => {
+            RequestIdentity {
+                tenant_id: resolution.tenant_id.clone(),
+                authenticated: true,
+                actor_id: grant.id.clone(),
+                actor_name: "API key".to_string(),
+                actor_type: "api_key".to_string(),
+                credential_type: if *kind == CredentialKind::RumKey {
+                    "rum_key"
+                } else {
+                    "ingest_key"
+                }
+                .to_string(),
+            }
+        }
         _ => RequestIdentity {
             tenant_id: resolution.tenant_id.clone(),
             authenticated: false,
@@ -896,6 +911,9 @@ fn query_workload_for_request(req: &Request) -> Option<WorkloadClass> {
                 | "/api/v1/kubernetes/gateway/ready"
         )
         || path == "/api/v1/investigate"
+        // Source maps are config uploads of up to 20 MiB, not telemetry
+        // queries; the query policy would cap the body at 512 KiB.
+        || path == "/api/v1/rum/sourcemaps"
     {
         return None;
     }
@@ -1733,7 +1751,9 @@ fn ingest_signal_for_route(method: &axum::http::Method, path: &str) -> Option<&'
     ) {
         return Some("metrics");
     }
-    if matches!(path, "/api/v1/rum/ingest" | "/api/v1/rum/replay/ingest") {
+    if matches!(path, "/api/v1/rum/ingest" | "/api/v1/rum/replay/ingest")
+        || is_rum_config_read(method, path)
+    {
         return Some("rum");
     }
     if matches!(
@@ -1753,6 +1773,58 @@ fn ingest_signal_for_route(method: &axum::http::Method, path: &str) -> Option<&'
         return Some("control");
     }
     None
+}
+
+/// `GET /api/v1/rum/config/{app}`: SDK remote config, under ingest-route auth.
+fn is_rum_config_read(method: &axum::http::Method, path: &str) -> bool {
+    *method == axum::http::Method::GET
+        && path
+            .strip_prefix("/api/v1/rum/config/")
+            .is_some_and(|app| !app.is_empty() && !app.contains('/'))
+}
+
+/// `?api_key=` on the RUM routes only (ingest, replay ingest, config read).
+fn rum_query_api_key(method: &Method, uri: &Uri) -> Option<String> {
+    if ingest_signal_for_route(method, uri.path()) != Some("rum") {
+        return None;
+    }
+    url::form_urlencoded::parse(uri.query()?.as_bytes())
+        .find(|(name, _)| name == "api_key")
+        .map(|(_, value)| value.into_owned())
+        .filter(|key| !key.is_empty())
+}
+
+/// Only RUM keys may travel in a URL. Any other key sent that way is
+/// rejected like an unknown key, never used.
+fn rum_only_query_key(resolution: TenantResolution, query_key: Option<&str>) -> TenantResolution {
+    match (query_key, &resolution.api_key) {
+        (Some(key), Some(grant)) if grant.key_type != "rum" => TenantResolution::rejected_key(key),
+        _ => resolution,
+    }
+}
+
+/// RUM keys are browser-safe: no ingest route but the RUM ones accepts them.
+fn rum_key_route_denial(credential: &CredentialKind, signal: Option<&str>) -> Option<&'static str> {
+    (*credential == CredentialKind::RumKey && signal != Some("rum"))
+        .then_some("rum_key_route_not_allowed")
+}
+
+/// A key with allowed origins needs a browser `Origin` with the same scheme,
+/// host and port as one of them.
+fn key_origin_allowed(allowed: &[String], origin: Option<&HeaderValue>) -> bool {
+    if allowed.is_empty() {
+        return true;
+    }
+    let Some(origin) = origin
+        .and_then(|value| value.to_str().ok())
+        .and_then(rush_api::cors::parse_web_origin)
+    else {
+        return false;
+    };
+    allowed
+        .iter()
+        .filter_map(|allowed| rush_api::cors::parse_web_origin(allowed))
+        .any(|allowed| rush_api::cors::same_web_origin(&allowed, &origin))
 }
 
 fn is_explain_collector_route(method: &axum::http::Method, path: &str) -> bool {
@@ -1886,11 +1958,14 @@ fn credential_route_denial(
 ) -> Option<&'static str> {
     if ingest_route {
         match credential {
-            CredentialKind::IngestKey => None,
+            CredentialKind::IngestKey | CredentialKind::RumKey => None,
             CredentialKind::Anonymous if !ingest_auth_required => None,
             _ => Some("ingest_key_required"),
         }
-    } else if *credential == CredentialKind::IngestKey {
+    } else if matches!(
+        credential,
+        CredentialKind::IngestKey | CredentialKind::RumKey
+    ) {
         Some("query_not_allowed")
     } else {
         None
@@ -1998,7 +2073,9 @@ async fn audit_api_key_denial(
         return;
     }
     let (action, actor_type) = match resolution.credential {
-        CredentialKind::QueryKey | CredentialKind::IngestKey => ("apikey.scope_denied", "api_key"),
+        CredentialKind::QueryKey | CredentialKind::IngestKey | CredentialKind::RumKey => {
+            ("apikey.scope_denied", "api_key")
+        }
         CredentialKind::Session => ("ingest.auth_denied", "user"),
         CredentialKind::Anonymous
         | CredentialKind::TenantDenied
@@ -2214,7 +2291,10 @@ async fn enforce_tenant_auth_middleware(
             .into_response();
     }
 
-    let ingest_signal = ingest_signal_for_route(&method, &path);
+    // A signed-in user reads RUM config like any other query route (settings UI).
+    let ingest_signal = ingest_signal_for_route(&method, &path).filter(|_| {
+        !(resolution.credential == CredentialKind::Session && is_rum_config_read(&method, &path))
+    });
     // One current snapshot covers admission and every batch in this request.
     // Only the scoped ingest-key outage path can have supplied a prior snapshot.
     let started = std::time::Instant::now();
@@ -2289,12 +2369,18 @@ async fn enforce_tenant_auth_middleware(
         &resolution.credential,
         ingest_signal.is_some(),
         ingest_auth_required,
-    ) {
+    )
+    .or_else(|| rum_key_route_denial(&resolution.credential, ingest_signal))
+    {
         audit_api_key_denial(&state, req.headers(), &resolution, reason, ingest_signal).await;
-        let message = if reason == "query_not_allowed" {
-            "ingest-only API keys cannot access query or configuration routes"
-        } else {
-            "ingest-only API key required"
+        let message = match reason {
+            "query_not_allowed" => {
+                "ingest-only API keys cannot access query or configuration routes"
+            }
+            "rum_key_route_not_allowed" => {
+                "RUM keys are accepted only on the RUM ingest and config routes"
+            }
+            _ => "ingest-only API key required",
         };
         return (axum::http::StatusCode::FORBIDDEN, message).into_response();
     }
@@ -2366,6 +2452,21 @@ async fn enforce_tenant_auth_middleware(
                     )
                         .into_response();
                 }
+            }
+            if !key_origin_allowed(&grant.allowed_origins, req.headers().get(header::ORIGIN)) {
+                audit_api_key_denial(
+                    &state,
+                    req.headers(),
+                    &resolution,
+                    "origin_not_allowed",
+                    Some(signal),
+                )
+                .await;
+                return (
+                    axum::http::StatusCode::FORBIDDEN,
+                    "origin not allowed for API key",
+                )
+                    .into_response();
             }
             if let Err(rejection) = state
                 .ingest_key_limiter
@@ -4289,11 +4390,37 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/v1/rum/vitals", post(handlers::rum::vitals))
         .route("/api/v1/rum/pages", post(handlers::rum::pages))
         .route("/api/v1/rum/errors", post(handlers::rum::errors))
+        .route("/api/v1/rum/errors/{fingerprint}", get(handlers::rum::error_detail))
+        .route(
+            "/api/v1/rum/errors/{fingerprint}/status",
+            post(handlers::rum::set_error_status),
+        )
+        .route(
+            "/api/v1/rum/sourcemaps",
+            get(handlers::rum::list_sourcemaps)
+                .post(handlers::rum::upload_sourcemap)
+                .delete(handlers::rum::delete_sourcemap)
+                .layer(DefaultBodyLimit::max(handlers::rum::MAX_SOURCEMAP_BODY_BYTES)),
+        )
         .route("/api/v1/rum/sessions", post(handlers::rum::sessions))
+        .route("/api/v1/rum/summary", post(handlers::rum::summary))
+        .route(
+            "/api/v1/rum/config/{app_name}",
+            get(handlers::rum::get_config).put(handlers::rum::put_config),
+        )
+        .route("/api/v1/rum/analytics/overview", post(handlers::rum::analytics_overview))
+        .route("/api/v1/rum/analytics/breakdown", post(handlers::rum::analytics_breakdown))
+        .route("/api/v1/rum/page-backend", post(handlers::rum::page_backend))
+        .route("/api/v1/rum/heatmap", post(handlers::rum::heatmap))
         .route("/api/v1/rum/session/{id}", get(handlers::rum::session_detail))
+        .route("/api/v1/rum/session/{id}/traces", get(handlers::rum::session_traces))
+        .route("/api/v1/rum/trace/{trace_id}/session", get(handlers::rum::trace_session))
         .route("/api/v1/rum/replay/ingest", post(handlers::rum::ingest_replay))
         .route("/api/v1/rum/replay/available/{app_name}", get(handlers::rum::list_replay_sessions))
-        .route("/api/v1/rum/replay/{id}", get(handlers::rum::get_replay))
+        .route(
+            "/api/v1/rum/replay/{id}",
+            get(handlers::rum::get_replay).delete(handlers::rum::delete_replay),
+        )
         // Browser CSP telemetry is intentionally public so login/SSO violations
         // can report before a session exists. Its body has a tighter route cap.
         .route(
@@ -4886,14 +5013,15 @@ mod tenant_auth_tests {
         api_key_public_prefix, credential_route_denial, dashboard_source_candidate,
         dashboard_upgrade, effective_route_ingest_auth_required, explicit_ingest_tenant,
         ingest_signal_for_route, internal_sre_route_allowed, is_explain_collector_route,
-        is_state_changing_method, presented_key_resolution, query_workload_for_request,
-        request_log_path, request_origin_allowed_with_policy, requires_csrf_origin,
+        is_state_changing_method, key_origin_allowed, presented_key_resolution,
+        query_workload_for_request, request_log_path, request_origin_allowed_with_policy,
+        requires_csrf_origin, rum_key_route_denial, rum_only_query_key, rum_query_api_key,
         run_query_policy, should_audit_rejected_key, should_audit_route_denial,
         should_reject_for_tenant_auth, should_reject_interactive_llm,
         trust_forwarded_origin_headers, validate_request_time_range,
     };
     use axum::body::Body;
-    use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode, header};
+    use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode, Uri, header};
     use axum::response::IntoResponse;
     use rush_api::clickhouse_config::ApiKeyGrant;
     use rush_api::cors::CorsPolicy;
@@ -5808,6 +5936,7 @@ mod tenant_auth_tests {
             signals: Vec::new(),
             rate_limit_per_minute: 100,
             source_cidrs: Vec::new(),
+            allowed_origins: Vec::new(),
         };
         for (credential, grant, expected) in [
             (CredentialKind::Session, None, WorkloadClass::Interactive),
@@ -6529,6 +6658,7 @@ mod tenant_auth_tests {
             signals: vec!["logs".to_string()],
             rate_limit_per_minute: 100,
             source_cidrs: Vec::new(),
+            allowed_origins: Vec::new(),
         };
         assert_eq!(
             TenantResolution::api_key(grant("ingest")).credential,
@@ -6542,6 +6672,167 @@ mod tenant_auth_tests {
             TenantResolution::api_key(grant("legacy")).credential,
             CredentialKind::QueryKey
         );
+    }
+
+    #[test]
+    fn source_map_uploads_bypass_the_query_body_cap() {
+        let request = |method: Method, path: &str| {
+            Request::builder()
+                .method(method)
+                .uri(path)
+                .body(Body::empty())
+                .unwrap()
+        };
+        assert!(
+            query_workload_for_request(&request(Method::POST, "/api/v1/rum/sourcemaps")).is_none()
+        );
+        assert!(query_workload_for_request(&request(Method::POST, "/api/v1/rum/errors")).is_some());
+    }
+
+    #[test]
+    fn rum_keys_are_accepted_only_on_the_three_rum_routes() {
+        let grant = |key_type: &str| ApiKeyGrant {
+            id: "key-id".to_string(),
+            name: "web".to_string(),
+            tenant_id: "default".to_string(),
+            key_type: key_type.to_string(),
+            role: String::new(),
+            agent: false,
+            signals: vec!["rum".to_string()],
+            rate_limit_per_minute: 100,
+            source_cidrs: Vec::new(),
+            allowed_origins: vec!["https://shop.example.com".to_string()],
+        };
+        let rum = TenantResolution::api_key(grant("rum"));
+        assert_eq!(rum.credential, CredentialKind::RumKey);
+        assert!(grant("rum").query_role().is_none());
+
+        // Ingest routes: only the RUM signal; query routes: never.
+        for path in ["/api/v1/rum/ingest", "/api/v1/rum/replay/ingest"] {
+            let signal = ingest_signal_for_route(&Method::POST, path);
+            assert_eq!(signal, Some("rum"));
+            assert_eq!(credential_route_denial(&rum.credential, true, true), None);
+            assert_eq!(rum_key_route_denial(&rum.credential, signal), None);
+        }
+        let config = ingest_signal_for_route(&Method::GET, "/api/v1/rum/config/web");
+        assert_eq!(config, Some("rum"));
+        assert_eq!(rum_key_route_denial(&rum.credential, config), None);
+        for (method, path) in [
+            (Method::PUT, "/api/v1/rum/config/web"),
+            (Method::GET, "/api/v1/rum/config/"),
+            (Method::GET, "/api/v1/rum/config/web/extra"),
+            (Method::GET, "/api/v1/rum/apps"),
+            (Method::POST, "/api/v1/rum/sessions"),
+        ] {
+            assert_ne!(
+                ingest_signal_for_route(&method, path),
+                Some("rum"),
+                "{method} {path}"
+            );
+        }
+        assert_eq!(
+            credential_route_denial(&rum.credential, false, true),
+            Some("query_not_allowed")
+        );
+        for other in [
+            Some("logs"),
+            Some("traces"),
+            Some("control"),
+            Some("collector"),
+            None,
+        ] {
+            assert_eq!(
+                rum_key_route_denial(&rum.credential, other),
+                Some("rum_key_route_not_allowed"),
+                "{other:?}"
+            );
+        }
+        assert_eq!(
+            rum_key_route_denial(&CredentialKind::IngestKey, Some("logs")),
+            None
+        );
+    }
+
+    #[test]
+    fn api_key_query_parameter_is_read_only_on_rum_routes_and_only_for_rum_keys() {
+        let uri = |s: &str| s.parse::<Uri>().unwrap();
+        assert_eq!(
+            rum_query_api_key(
+                &Method::POST,
+                &uri("/api/v1/rum/ingest?api_key=rush_rum_a%2Bb")
+            ),
+            Some("rush_rum_a+b".to_string())
+        );
+        assert_eq!(
+            rum_query_api_key(&Method::GET, &uri("/api/v1/rum/config/web?x=1&api_key=k")),
+            Some("k".to_string())
+        );
+        for (method, path) in [
+            (Method::POST, "/v1/logs?api_key=k"),
+            (Method::GET, "/api/v1/rum/apps?api_key=k"),
+            (Method::PUT, "/api/v1/rum/config/web?api_key=k"),
+            (Method::POST, "/api/v1/rum/ingest?api_key="),
+            (Method::POST, "/api/v1/rum/ingest"),
+        ] {
+            assert_eq!(
+                rum_query_api_key(&method, &uri(path)),
+                None,
+                "{method} {path}"
+            );
+        }
+        let grant = |key_type: &str| ApiKeyGrant {
+            id: "key-id".to_string(),
+            name: String::new(),
+            tenant_id: "default".to_string(),
+            key_type: key_type.to_string(),
+            role: String::new(),
+            agent: false,
+            signals: vec!["rum".to_string()],
+            rate_limit_per_minute: 100,
+            source_cidrs: Vec::new(),
+            allowed_origins: Vec::new(),
+        };
+        for key_type in ["ingest", "query", "legacy"] {
+            let resolution = rum_only_query_key(
+                TenantResolution::api_key(grant(key_type)),
+                Some("rush_ing_secret"),
+            );
+            assert!(matches!(
+                resolution.credential,
+                CredentialKind::RejectedKey { .. }
+            ));
+            assert!(resolution.api_key.is_none());
+        }
+        let rum = rum_only_query_key(TenantResolution::api_key(grant("rum")), Some("rush_rum_k"));
+        assert_eq!(rum.credential, CredentialKind::RumKey);
+        // Header-borne keys are not affected.
+        let ingest = rum_only_query_key(TenantResolution::api_key(grant("ingest")), None);
+        assert_eq!(ingest.credential, CredentialKind::IngestKey);
+    }
+
+    #[test]
+    fn rum_key_origins_must_match_exactly() {
+        let allowed = vec!["https://shop.example.com".to_string()];
+        let origin = |v: &str| HeaderValue::from_str(v).unwrap();
+        assert!(key_origin_allowed(&[], None));
+        assert!(key_origin_allowed(
+            &allowed,
+            Some(&origin("https://shop.example.com"))
+        ));
+        assert!(key_origin_allowed(
+            &allowed,
+            Some(&origin("https://shop.example.com:443"))
+        ));
+        for bad in [
+            "http://shop.example.com",
+            "https://shop.example.com:8443",
+            "https://evil.example.com",
+            "https://shop.example.com.evil.test",
+            "null",
+        ] {
+            assert!(!key_origin_allowed(&allowed, Some(&origin(bad))), "{bad}");
+        }
+        assert!(!key_origin_allowed(&allowed, None));
     }
 
     #[test]

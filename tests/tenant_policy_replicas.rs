@@ -67,6 +67,7 @@ async fn subsequent_reads_observe_revocation_without_waiting_for_a_ttl() -> anyh
             &["logs".into()],
             100,
             &[],
+            &[],
         )
         .await?;
     assert!(reader.resolve_api_key(&hash).await?.is_some());

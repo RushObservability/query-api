@@ -645,6 +645,9 @@ pub struct ApiKeyGrant {
     pub signals: Vec<String>,
     pub rate_limit_per_minute: u64,
     pub source_cidrs: Vec<String>,
+    /// RUM keys only: browser origins (`scheme://host[:port]`) allowed to use
+    /// the key. Empty allows any origin.
+    pub allowed_origins: Vec<String>,
 }
 
 /// Roles a query API key can hold. Keys never hold `admin`.
@@ -652,9 +655,9 @@ pub const API_KEY_ROLES: &[&str] = &["viewer", "write"];
 
 impl ApiKeyGrant {
     /// The role this key acts with on principal-aware routes, or `None` for
-    /// ingest keys. Query keys created before roles existed act as `viewer`.
+    /// ingest and RUM keys. Query keys created before roles existed act as `viewer`.
     pub fn query_role(&self) -> Option<&str> {
-        if self.key_type == "ingest" {
+        if matches!(self.key_type.as_str(), "ingest" | "rum") {
             return None;
         }
         Some(if API_KEY_ROLES.contains(&self.role.as_str()) {
@@ -684,18 +687,21 @@ pub struct ApiKeyRecord {
     pub signals: Vec<String>,
     pub rate_limit_per_minute: u64,
     pub source_cidrs: Vec<String>,
+    pub allowed_origins: Vec<String>,
     pub created_at: String,
 }
 
 /// Require a live source row with the same hash. An outdated lookup index
 /// cannot restore a revoked key or the previous scope of a rotated key.
-const API_KEY_RESOLVE_SQL: &str = "SELECT h.id AS id, k.tenant_id AS tenant_id, k.key_type AS key_type,
+const API_KEY_RESOLVE_SQL: &str =
+    "SELECT h.id AS id, k.tenant_id AS tenant_id, k.key_type AS key_type,
     k.signals AS signals, k.rate_limit_per_minute AS rate_limit_per_minute,
     k.source_cidrs AS source_cidrs, h.is_deleted AS is_deleted, k.name AS name,
-    k.role AS role, k.agent AS agent
+    k.role AS role, k.agent AS agent, k.allowed_origins AS allowed_origins
     FROM config_api_keys_by_hash AS h FINAL
     INNER JOIN (SELECT id, key_hash, tenant_id, key_type, signals, rate_limit_per_minute,
-                       source_cidrs, name, role, agent FROM config_api_keys FINAL WHERE is_deleted = 0) AS k
+                       source_cidrs, name, role, agent, allowed_origins
+                FROM config_api_keys FINAL WHERE is_deleted = 0) AS k
       ON k.id = h.id AND k.key_hash = h.key_hash
     WHERE h.key_hash = ? LIMIT 1";
 
@@ -3298,6 +3304,7 @@ impl ConfigDb {
             // materialized view does not change; resolution joins it by key id.
             "ALTER TABLE config_api_keys ADD COLUMN IF NOT EXISTS role String DEFAULT '' AFTER source_cidrs",
             "ALTER TABLE config_api_keys ADD COLUMN IF NOT EXISTS agent UInt8 DEFAULT 0 AFTER role",
+            "ALTER TABLE config_api_keys ADD COLUMN IF NOT EXISTS allowed_origins String DEFAULT '[]' AFTER agent",
             // Authentication reads by key hash, while the source table stays
             // keyed by id for the admin API. A materialized view keeps this
             // lookup table current for new and old API replicas during rolling
@@ -3929,6 +3936,31 @@ impl ConfigDb {
                 is_deleted              UInt8 DEFAULT 0
             ) ENGINE = ReplacingMergeTree(version)
             ORDER BY (id)",
+            // ── RUM error issue status (active | resolved | ignored) ──────────────
+            "CREATE TABLE IF NOT EXISTS config_rum_issues (
+                tenant_id   String,
+                app_name    String,
+                fingerprint String,
+                status      String,
+                updated_at  DateTime64(3),
+                updated_by  String DEFAULT '',
+                version     UInt64
+            ) ENGINE = ReplacingMergeTree(version)
+            ORDER BY (tenant_id, app_name, fingerprint)",
+            // ── RUM source maps, one per app version and bundle URL suffix ────────
+            "CREATE TABLE IF NOT EXISTS config_rum_sourcemaps (
+                tenant_id       String,
+                app_name        String,
+                app_version     String,
+                file_url_suffix String,
+                map             String CODEC(ZSTD(3)),
+                bytes           UInt64,
+                uploaded_at     String,
+                uploaded_by     String DEFAULT '',
+                version         UInt64,
+                is_deleted      UInt8 DEFAULT 0
+            ) ENGINE = ReplacingMergeTree(version)
+            ORDER BY (tenant_id, app_name, app_version, file_url_suffix)",
             // ── Trace funnels ─────────────────────────────────────────────────────
             "CREATE TABLE IF NOT EXISTS config_trace_funnels (
                 id         String,
@@ -3959,7 +3991,7 @@ impl ConfigDb {
         time::OffsetDateTime::now_utc().clickhouse_seconds()
     }
 
-    fn next_version() -> u64 {
+    pub(crate) fn next_version() -> u64 {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -4231,6 +4263,7 @@ impl ConfigDb {
             name: String,
             role: String,
             agent: u8,
+            allowed_origins: String,
         }
         let result = self
             .client
@@ -4250,6 +4283,7 @@ impl ConfigDb {
                 signals: serde_json::from_str(&row.signals).unwrap_or_default(),
                 rate_limit_per_minute: row.rate_limit_per_minute,
                 source_cidrs: serde_json::from_str(&row.source_cidrs).unwrap_or_default(),
+                allowed_origins: serde_json::from_str(&row.allowed_origins).unwrap_or_default(),
             })),
             Ok(_) => Ok(None),
             Err(clickhouse::error::Error::RowNotFound) => Ok(None),
@@ -7195,10 +7229,11 @@ impl ConfigDb {
             signals: String,
             rate_limit_per_minute: u64,
             source_cidrs: String,
+            allowed_origins: String,
             created_at: String,
         }
         let rows = self.client
-            .query("SELECT id, name, prefix, tenant_id, key_type, role, agent, signals, rate_limit_per_minute, source_cidrs, created_at FROM config_api_keys FINAL WHERE is_deleted = 0 ORDER BY created_at DESC")
+            .query("SELECT id, name, prefix, tenant_id, key_type, role, agent, signals, rate_limit_per_minute, source_cidrs, allowed_origins, created_at FROM config_api_keys FINAL WHERE is_deleted = 0 ORDER BY created_at DESC")
             .fetch_all::<Row>()
             .await?;
         Ok(rows
@@ -7214,6 +7249,7 @@ impl ConfigDb {
                 signals: serde_json::from_str(&row.signals).unwrap_or_default(),
                 rate_limit_per_minute: row.rate_limit_per_minute,
                 source_cidrs: serde_json::from_str(&row.source_cidrs).unwrap_or_default(),
+                allowed_origins: serde_json::from_str(&row.allowed_origins).unwrap_or_default(),
                 created_at: row.created_at,
             })
             .collect())
@@ -7232,16 +7268,18 @@ impl ConfigDb {
         signals: &[String],
         rate_limit_per_minute: u64,
         source_cidrs: &[String],
+        allowed_origins: &[String],
     ) -> anyhow::Result<()> {
         let now = Self::now_str();
         let ver = Self::next_version();
         let signals = serde_json::to_string(signals)?;
         let source_cidrs = serde_json::to_string(source_cidrs)?;
+        let allowed_origins = serde_json::to_string(allowed_origins)?;
         self.client
-            .query("INSERT INTO config_api_keys (id, name, key_hash, prefix, tenant_id, key_type, role, agent, signals, rate_limit_per_minute, source_cidrs, created_at, version, is_deleted) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)")
+            .query("INSERT INTO config_api_keys (id, name, key_hash, prefix, tenant_id, key_type, role, agent, signals, rate_limit_per_minute, source_cidrs, allowed_origins, created_at, version, is_deleted) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)")
             .bind(id).bind(name).bind(key_hash).bind(prefix).bind(tenant_id)
             .bind(key_type).bind(role).bind(u8::from(agent)).bind(&signals).bind(rate_limit_per_minute)
-            .bind(&source_cidrs).bind(&now).bind(ver)
+            .bind(&source_cidrs).bind(&allowed_origins).bind(&now).bind(ver)
             .execute()
             .await?;
         Ok(())
@@ -7278,6 +7316,7 @@ impl ConfigDb {
             &signals,
             1_000_000,
             &[],
+            &[],
         )
         .await?;
         Ok(Some(ID.to_string()))
@@ -7296,10 +7335,11 @@ impl ConfigDb {
             signals: String,
             rate_limit_per_minute: u64,
             source_cidrs: String,
+            allowed_origins: String,
             created_at: String,
         }
         let result = self.client
-            .query("SELECT name, key_hash, prefix, tenant_id, key_type, role, agent, signals, rate_limit_per_minute, source_cidrs, created_at FROM config_api_keys FINAL WHERE id = ? AND is_deleted = 0 LIMIT 1")
+            .query("SELECT name, key_hash, prefix, tenant_id, key_type, role, agent, signals, rate_limit_per_minute, source_cidrs, allowed_origins, created_at FROM config_api_keys FINAL WHERE id = ? AND is_deleted = 0 LIMIT 1")
             .bind(id)
             .fetch_one::<Row>()
             .await;
@@ -7310,10 +7350,10 @@ impl ConfigDb {
         };
         let ver = Self::next_version();
         self.client
-            .query("INSERT INTO config_api_keys (id, name, key_hash, prefix, tenant_id, key_type, role, agent, signals, rate_limit_per_minute, source_cidrs, created_at, version, is_deleted) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)")
+            .query("INSERT INTO config_api_keys (id, name, key_hash, prefix, tenant_id, key_type, role, agent, signals, rate_limit_per_minute, source_cidrs, allowed_origins, created_at, version, is_deleted) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)")
             .bind(id).bind(&row.name).bind(&row.key_hash).bind(&row.prefix)
             .bind(&row.tenant_id).bind(&row.key_type).bind(&row.role).bind(row.agent).bind(&row.signals)
-            .bind(row.rate_limit_per_minute).bind(&row.source_cidrs)
+            .bind(row.rate_limit_per_minute).bind(&row.source_cidrs).bind(&row.allowed_origins)
             .bind(&row.created_at).bind(ver)
             .execute()
             .await?;
