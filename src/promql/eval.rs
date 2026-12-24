@@ -1,32 +1,12 @@
 use clickhouse::Client;
-use dashmap::DashMap;
 use promql_parser::parser::{self, Expr};
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::LazyLock;
-use std::time::{Duration, Instant};
 
 use super::types::TimeSeries;
 use super::{aggregate, binary, compute, scalar, sql, translate, types};
 use crate::models::metrics::MetricSample;
-
-/// Which metrics table(s) a metric name lives in. A metric is either a gauge or a
-/// sum in practice, so half the per-selector scans always return 0 rows.
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum MetricTable {
-    Gauge,
-    Sum,
-    Both,
-}
-
-/// (tenant_id, metric_name) → which table(s) returned rows last time. Tenant-scoped:
-/// different tenants may ship the same metric name with different types. 5-minute TTL
-/// so a metric that starts emitting to the other table is picked up quickly.
-static METRIC_TABLE_CACHE: LazyLock<DashMap<(String, String), (MetricTable, Instant)>> =
-    LazyLock::new(DashMap::new);
-const METRIC_TABLE_TTL: Duration = Duration::from_secs(300);
-const METRIC_TABLE_CACHE_MAX: usize = 10_000;
 
 /// Bound the grid before allocating it, including queries that never reach
 /// ClickHouse (for example a scalar expression).
@@ -618,71 +598,15 @@ async fn query_clickhouse(
         }
     };
 
-    // Table-routing cache (tenant, metric) → gauge/sum/both: skip the table that
-    // never has this metric. Only usable when the selector names a metric.
-    let cache_key: Option<(String, String)> = vs
-        .name
-        .as_ref()
-        .filter(|n| !n.is_empty())
-        .map(|n| (tenant_id.to_string(), n.clone()));
-    let cached_choice = cache_key.as_ref().and_then(|k| {
-        METRIC_TABLE_CACHE
-            .get(k)
-            .filter(|e| e.1.elapsed() < METRIC_TABLE_TTL)
-            .map(|e| e.0)
-    });
-
-    let (gauge_rows, sum_rows) = match cached_choice {
-        Some(MetricTable::Gauge) => {
-            let rows = crate::tenant_query(ch, &make_sql("metrics_gauge"), tenant_id)
-                .fetch_all::<MetricSample>()
-                .await
-                .map_err(metrics_query_error)?;
-            (rows, Vec::new())
-        }
-        Some(MetricTable::Sum) => {
-            let rows = crate::tenant_query(ch, &make_sql("metrics_sum"), tenant_id)
-                .fetch_all::<MetricSample>()
-                .await
-                .map_err(metrics_query_error)?;
-            (Vec::new(), rows)
-        }
-        _ => {
-            // Cache miss (or 'both'): query both tables in parallel.
-            let (gauge_res, sum_res) = tokio::join!(
-                crate::tenant_query(ch, &make_sql("metrics_gauge"), tenant_id)
-                    .fetch_all::<MetricSample>(),
-                crate::tenant_query(ch, &make_sql("metrics_sum"), tenant_id)
-                    .fetch_all::<MetricSample>(),
-            );
-            let gauge_rows = gauge_res.map_err(metrics_query_error)?;
-            let sum_rows = sum_res.map_err(metrics_query_error)?;
-
-            // Record which table(s) actually had data (only on a true miss, and only
-            // when at least one table returned rows — an empty result tells us nothing).
-            if cached_choice.is_none() {
-                if let Some(key) = cache_key {
-                    let observed = match (!gauge_rows.is_empty(), !sum_rows.is_empty()) {
-                        (true, false) => Some(MetricTable::Gauge),
-                        (false, true) => Some(MetricTable::Sum),
-                        (true, true) => Some(MetricTable::Both),
-                        (false, false) => None,
-                    };
-                    if let Some(observed) = observed {
-                        if METRIC_TABLE_CACHE.len() > METRIC_TABLE_CACHE_MAX {
-                            // Evict only expired entries; clear() would also wipe hot ones.
-                            METRIC_TABLE_CACHE.retain(|_, v| v.1.elapsed() < METRIC_TABLE_TTL);
-                            if METRIC_TABLE_CACHE.len() > METRIC_TABLE_CACHE_MAX {
-                                METRIC_TABLE_CACHE.clear(); // backstop: still over cap after pruning
-                            }
-                        }
-                        METRIC_TABLE_CACHE.insert(key, (observed, Instant::now()));
-                    }
-                }
-            }
-            (gauge_rows, sum_rows)
-        }
-    };
+    // Always read both tables: one name can be an OTLP sum (metrics_sum) and a
+    // remote-write series (metrics_gauge), and either can appear at any time. The
+    // (tenant_id, MetricName, ...) sort key prunes the table that lacks the name.
+    let (gauge_res, sum_res) = tokio::join!(
+        crate::tenant_query(ch, &make_sql("metrics_gauge"), tenant_id).fetch_all::<MetricSample>(),
+        crate::tenant_query(ch, &make_sql("metrics_sum"), tenant_id).fetch_all::<MetricSample>(),
+    );
+    let gauge_rows = gauge_res.map_err(metrics_query_error)?;
+    let sum_rows = sum_res.map_err(metrics_query_error)?;
 
     if align {
         // Bucketed path: ts_ms holds the step bucket index k; value is the per-bucket
@@ -1038,13 +962,12 @@ mod tests {
         use clickhouse::test::{Mock, handlers};
         let mock = Mock::new();
         let client = Client::default().with_url(mock.url());
-        METRIC_TABLE_CACHE.insert(
-            ("t".into(), "failing_total".into()),
-            (MetricTable::Gauge, Instant::now()),
-        );
-        mock.add(handlers::failure(
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-        ));
+        // The gauge and sum reads both fail.
+        for _ in 0..2 {
+            mock.add(handlers::failure(
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            ));
+        }
         let result = evaluate_range_query(
             &client,
             "rate(failing_total[5m])",
@@ -1057,6 +980,43 @@ mod tests {
         assert!(result.is_err(), "got {result:?}");
         // The unified query API keeps its generic message for a failed read.
         assert_eq!(super::super::public_error(&result.unwrap_err()), None);
+    }
+
+    /// One metric name can arrive as an OTLP sum (metrics_sum) and through Prometheus
+    /// remote write (metrics_gauge). A filtered query that finds only one of them must
+    /// not stop later queries for that name from reading the other table.
+    #[tokio::test]
+    async fn bare_name_and_name_matcher_both_return_otlp_and_remote_write_series() {
+        use clickhouse::test::{Mock, handlers};
+        let mock = Mock::new();
+        let client = Client::default()
+            .with_url(mock.url())
+            .with_validation(false);
+        let name = "shared_requests_total";
+        let otlp = sample(name, "payments", &[("route", "/pay")], 0, 1.0);
+        let remote_write = sample(name, "checkout", &[("cluster", "kind-demo")], 0, 2.0);
+
+        // Each selector reads both tables at once; the mock answers in arrival order.
+        mock.add(handlers::provide(Vec::<MetricSample>::new()));
+        mock.add(handlers::provide(vec![otlp.clone()]));
+        let filtered = format!(r#"{name}{{service_name="payments"}}"#);
+        evaluate_instant_query(&client, &filtered, 1e9, 300.0, "rw")
+            .await
+            .unwrap();
+
+        for query in [name.to_string(), format!(r#"{{__name__="{name}"}}"#)] {
+            mock.add(handlers::provide(vec![remote_write.clone()]));
+            mock.add(handlers::provide(vec![otlp.clone()]));
+            let mut services: Vec<String> =
+                evaluate_instant_query(&client, &query, 1e9, 300.0, "rw")
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|ts| ts.labels["service_name"].clone())
+                    .collect();
+            services.sort();
+            assert_eq!(services, ["checkout", "payments"], "{query}");
+        }
     }
 
     fn range_series(samples: &[(f64, f64)]) -> TimeSeries {
