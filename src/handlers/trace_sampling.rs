@@ -368,7 +368,9 @@ struct RouteResult {
 
 #[derive(Debug, Serialize)]
 pub struct PreviewResponse {
+    #[serde(with = "time::serde::rfc3339")]
     from: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
     to: OffsetDateTime,
     window_minutes: u32,
     settling_seconds: i64,
@@ -1223,6 +1225,14 @@ mod tests {
 
         policy.rules[1].minimum_root_duration_ms = Some(0);
         assert!(policy.validate().is_err());
+    }
+
+    #[test]
+    fn preview_window_is_rfc3339_in_the_response() {
+        let preview = evaluate(&keep_none(), window(), Coverage::default(), &[]);
+        let json = serde_json::to_value(preview).unwrap();
+        assert_eq!(json["from"], "2023-12-09T11:46:00Z");
+        assert_eq!(json["to"], "2023-12-09T12:01:00Z");
     }
 
     #[test]

@@ -20,6 +20,17 @@ fn tag_scope(selection: serde_json::Value) -> Filter {
 }
 
 #[test]
+fn accepts_the_range_the_frontend_sends() {
+    let uri = "/api/v1/services/tag-breakdown?service=payments&dimension=region\
+               &from=2026-01-02T09%3A00%3A00.123Z&to=2026-01-02T09%3A02%3A00.123Z"
+        .parse()
+        .unwrap();
+    let Query(params) = Query::<TagBreakdownParams>::try_from_uri(&uri).unwrap();
+    assert_eq!(params.from.unix_millis(), 1_767_344_400_123);
+    assert_eq!(params.to.unix_millis(), 1_767_344_520_123);
+}
+
+#[test]
 fn invalid_service_tag_scope_matches_nothing() {
     let invalid = tag_scope(json!({"kind": "other", "excluded": ["a", "b", "c", "d"]}));
     let clauses = build_where_clause_with_search(

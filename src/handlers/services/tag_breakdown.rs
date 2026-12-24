@@ -18,7 +18,9 @@ use crate::{AppState, TenantContext};
 pub struct TagBreakdownParams {
     service: String,
     dimension: ServiceTag,
+    #[serde(with = "time::serde::rfc3339")]
     from: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
     to: OffsetDateTime,
 }
 
