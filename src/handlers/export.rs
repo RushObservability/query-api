@@ -44,12 +44,17 @@ impl Default for ExportFormat {
 
 /// Read the configured max export row count (clamped to a sane ceiling).
 pub async fn read_export_max_rows(state: &AppState) -> u64 {
-    state
+    let value = state
         .config_db
         .get_setting("export_max_rows")
         .await
         .ok()
-        .flatten()
+        .flatten();
+    export_max_rows(value.as_deref())
+}
+
+pub(super) fn export_max_rows(value: Option<&str>) -> u64 {
+    value
         .and_then(|v| v.parse::<u64>().ok())
         .filter(|n| *n >= 1)
         .unwrap_or(DEFAULT_EXPORT_MAX_ROWS)

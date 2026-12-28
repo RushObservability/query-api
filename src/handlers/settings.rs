@@ -364,50 +364,37 @@ pub async fn create_api_key(
 /// GET /api/v1/features — public, no auth required.
 /// Returns which optional integrations are enabled so the UI can hide/show nav items.
 pub async fn get_features(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
-    let argocd_enabled = std::env::var("ARGOCD_NAMESPACE").is_ok()
-        || state
-            .config_db
-            .get_setting("argocd_enabled")
-            .await
-            .ok()
-            .flatten()
-            .map(|v| v == "true")
-            .unwrap_or(false);
-
-    let fluxcd_enabled = std::env::var("FLUXCD_NAMESPACE").is_ok()
-        || state
-            .config_db
-            .get_setting("fluxcd_enabled")
-            .await
-            .ok()
-            .flatten()
-            .map(|v| v == "true")
-            .unwrap_or(false);
-
-    let kubernetes_enabled = std::env::var("KUBERNETES_ENABLED")
-        .map(|v| v == "true" || v == "1")
-        .unwrap_or(false)
-        || state
-            .config_db
-            .get_setting("kubernetes_enabled")
-            .await
-            .ok()
-            .flatten()
-            .map(|v| v == "true")
-            .unwrap_or(false);
+    // A single snapshot keeps startup independent of the number of flags.
+    // Only these public hints are returned, never the raw settings or tenant policy.
+    let settings = state
+        .config_db
+        .get_settings(&[
+            "argocd_enabled",
+            "fluxcd_enabled",
+            "kubernetes_enabled",
+            "cloudwatch_enabled",
+            "sre_agent_enabled",
+            "sre_agent_tenant_access",
+            "export_max_rows",
+            "deploy_markers_enabled",
+            "rum_enabled",
+        ])
+        .await
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "could not load feature settings");
+            Default::default()
+        });
+    let setting = |key: &str| settings.get(key).map(String::as_str);
+    let env_enabled = |key: &str| matches!(std::env::var(key).as_deref(), Ok("true" | "1"));
+    let argocd_enabled =
+        std::env::var("ARGOCD_NAMESPACE").is_ok() || setting("argocd_enabled") == Some("true");
+    let fluxcd_enabled =
+        std::env::var("FLUXCD_NAMESPACE").is_ok() || setting("fluxcd_enabled") == Some("true");
+    let kubernetes_enabled =
+        env_enabled("KUBERNETES_ENABLED") || setting("kubernetes_enabled") == Some("true");
     let kubernetes_logging_enabled = crate::edition::kubernetes_logging_available();
-
-    let cloudwatch_enabled = std::env::var("CLOUDWATCH_ENABLED")
-        .map(|v| v == "true" || v == "1")
-        .unwrap_or(false)
-        || state
-            .config_db
-            .get_setting("cloudwatch_enabled")
-            .await
-            .ok()
-            .flatten()
-            .map(|v| v == "true")
-            .unwrap_or(false);
+    let cloudwatch_enabled =
+        env_enabled("CLOUDWATCH_ENABLED") || setting("cloudwatch_enabled") == Some("true");
 
     // This route remains public because it is only a UI hint. The authenticated
     // SRE proxy independently enforces the same policy using the server-trusted
@@ -417,34 +404,20 @@ pub async fn get_features(State(state): State<AppState>, headers: HeaderMap) -> 
         .and_then(|value| value.to_str().ok())
         .filter(|value| !value.trim().is_empty())
         .unwrap_or("default");
+    let (mode, allowed) =
+        parse_sre_agent_tenant_policy(setting("sre_agent_tenant_access").unwrap_or("{}"));
     let sre_agent_enabled = matches!(
-        sre_agent_access_decision(&state, feature_tenant).await,
+        evaluate_sre_agent_access(
+            setting("sre_agent_enabled") == Some("true"),
+            &mode,
+            &allowed,
+            feature_tenant
+        ),
         SreAgentAccessDecision::Allowed
     );
-
-    let export_max_rows = crate::handlers::export::read_export_max_rows(&state).await;
-
-    // Deploy markers on charts — display enhancement over existing deploy data.
-    // Defaults ON (unset → true); only an explicit "false" disables it.
-    let deploy_markers_enabled = state
-        .config_db
-        .get_setting("deploy_markers_enabled")
-        .await
-        .ok()
-        .flatten()
-        .map(|v| v != "false")
-        .unwrap_or(true);
-
-    // Real User Monitoring — gates the RUM UI and ingest. Defaults ON
-    // (unset → true); only an explicit "false" disables it.
-    let rum_enabled = state
-        .config_db
-        .get_setting("rum_enabled")
-        .await
-        .ok()
-        .flatten()
-        .map(|v| v != "false")
-        .unwrap_or(true);
+    let export_max_rows = super::export::export_max_rows(setting("export_max_rows"));
+    let deploy_markers_enabled = setting("deploy_markers_enabled") != Some("false");
+    let rum_enabled = setting("rum_enabled") != Some("false");
 
     Json(serde_json::json!({
         "argocd": argocd_enabled,

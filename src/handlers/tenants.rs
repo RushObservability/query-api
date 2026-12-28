@@ -1,10 +1,13 @@
 use axum::{
     Json,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
 };
+use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
+
+use super::retention::TenantRetentionResponse;
 
 use crate::AppState;
 use crate::handlers::users::{require_admin, require_auth};
@@ -46,6 +49,19 @@ impl Default for SignalFlags {
             metrics: true,
             rum: true,
             profiles: true,
+        }
+    }
+}
+
+impl SignalFlags {
+    fn from_disabled(disabled: &[String]) -> Self {
+        let enabled = |key: &str| !disabled.iter().any(|s| s == key);
+        Self {
+            logs: enabled("logs"),
+            apm: enabled("apm"),
+            metrics: enabled("metrics"),
+            rum: enabled("rum"),
+            profiles: enabled("profiles"),
         }
     }
 }
@@ -116,6 +132,10 @@ pub struct TenantResponse {
     pub created_at: String,
     /// Per-signal ingest enable flags (each defaults true when no row exists).
     pub signals: SignalFlags,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retention: Option<TenantRetentionResponse>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dropped: Option<DroppedCounts>,
 }
 
 impl TenantResponse {
@@ -124,10 +144,9 @@ impl TenantResponse {
         state: &AppState,
         row: (String, String, bool, bool, String),
     ) -> Result<TenantResponse, (StatusCode, String)> {
-        let signals = resolve_signal_flags(state, &row.0).await?;
-        let ingest_auth_required = state
+        let policy = state
             .config_db
-            .tenant_ingest_auth_required_checked(&row.0)
+            .ingest_policy(&row.0)
             .await
             .ok()
             .flatten()
@@ -142,62 +161,114 @@ impl TenantResponse {
             name: row.1,
             enabled: row.2,
             auth_required: row.3,
-            ingest_auth_required,
+            ingest_auth_required: policy.ingest_auth_required,
             created_at: row.4,
-            signals,
+            signals: SignalFlags::from_disabled(&policy.disabled_signals),
+            retention: None,
+            dropped: None,
         })
     }
 }
 
+#[derive(serde::Deserialize)]
+pub struct ListTenants {
+    #[serde(default)]
+    pub include_details: bool,
+}
+
+/// GET /api/v1/tenants?include_details=true adds admin-only retention and drop counts.
 pub async fn list_tenants(
     State(state): State<AppState>,
     headers: HeaderMap,
+    Query(params): Query<ListTenants>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
-    let caller = require_auth(&state, &headers).await?;
-
-    let rows: Vec<(String, String, bool, bool, String)> = state
-        .config_db
-        .list_tenants()
-        .await
-        .map_err(|e| {
-            tracing::error!(error = %e, "internal error");
-            (StatusCode::INTERNAL_SERVER_ERROR, "internal error".into())
-        })?
-        .into_iter()
-        // The reserved `_audit` tenant is not a user-facing tenant — never show
-        // it in the switcher (it's disabled and locked down anyway).
-        .filter(|(id, name, ..)| {
-            !id.eq_ignore_ascii_case(crate::audit::AUDIT_TENANT)
-                && !name.eq_ignore_ascii_case(crate::audit::AUDIT_TENANT)
-        })
-        .collect();
-
-    let visible: Vec<(String, String, bool, bool, String)> = if caller.4 == "admin" {
-        // Admins see all tenants
-        rows
+    let caller = if params.include_details {
+        require_admin(&state, &headers).await?
     } else {
-        // Non-admins see only tenants accessible via their groups
-        let (_, _, accessible_ids) = state
+        require_auth(&state, &headers).await?
+    };
+    let accessible = if caller.4 == "admin" {
+        None
+    } else {
+        let ids = state
             .config_db
-            .resolve_user_permissions(&caller.0)
+            .user_tenant_ids(&caller.0)
             .await
             .map_err(|e| {
-                tracing::error!(error = %e, "internal error");
-                (StatusCode::INTERNAL_SERVER_ERROR, "internal error".into())
+                tracing::error!(error = %e, "could not resolve tenant access");
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal error".to_string(),
+                )
             })?;
-
-        tracing::info!(user_id = %caller.0, username = %caller.1, accessible_tenant_ids = ?accessible_ids, "list_tenants: non-admin user");
-
-        rows.into_iter()
-            .filter(|(id, _, enabled, _, _)| *enabled && accessible_ids.contains(id))
-            .collect()
+        Some(ids.into_iter().collect::<HashSet<_>>())
     };
-
-    let mut tenants: Vec<TenantResponse> = Vec::with_capacity(visible.len());
-    for row in visible {
-        tenants.push(TenantResponse::build(&state, row).await?);
+    let rows = state
+        .config_db
+        .list_tenants_with_policies()
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "tenant policies unavailable");
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "tenant policies unavailable".to_string(),
+            )
+        })?;
+    let mut tenants = Vec::with_capacity(rows.len());
+    for row in rows {
+        if row.id.eq_ignore_ascii_case(crate::audit::AUDIT_TENANT)
+            || row.name.eq_ignore_ascii_case(crate::audit::AUDIT_TENANT)
+            || accessible
+                .as_ref()
+                .is_some_and(|ids| !row.enabled || !ids.contains(&row.id))
+        {
+            continue;
+        }
+        tenants.push(TenantResponse {
+            id: row.id,
+            name: row.name,
+            enabled: row.enabled,
+            auth_required: row.auth_required,
+            ingest_auth_required: row.ingest_auth_required,
+            created_at: row.created_at,
+            signals: SignalFlags::from_disabled(&row.disabled_signals),
+            retention: None,
+            dropped: None,
+        });
     }
-
+    if params.include_details {
+        let mut retention = HashMap::<String, TenantRetentionResponse>::new();
+        let overrides = state
+            .config_db
+            .list_all_tenant_retention()
+            .await
+            .map_err(|e| {
+                tracing::error!(error = %e, "could not load retention overrides");
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal error".to_string(),
+                )
+            })?;
+        for (id, signal, days) in overrides {
+            retention.entry(id).or_default().set(&signal, days);
+        }
+        let mut dropped = directory_dropped_counts(&state, &tenants).await;
+        for tenant in &mut tenants {
+            tenant.retention = Some(retention.remove(&tenant.id).unwrap_or_default());
+            tenant.dropped = Some(dropped.remove(&tenant.id).unwrap_or_default());
+        }
+        state
+            .audit
+            .log(
+                crate::audit::AuditEvent::new("tenant.inventory_read", "user")
+                    .actor(caller.0, caller.1)
+                    .tenant(caller.3)
+                    .resource("tenant_directory", "all")
+                    .changes(serde_json::json!({ "tenant_count": tenants.len() }).to_string())
+                    .context(crate::audit::actor_context_from_headers(&headers)),
+            )
+            .await;
+    }
     Ok(Json(serde_json::json!({ "tenants": tenants })))
 }
 
@@ -670,43 +741,74 @@ pub struct SetSignalsRequest {
     pub profiles: Option<bool>,
 }
 
-/// Best-effort dropped-event counts (last 24h) from the usage store. Returns
-/// zeros if the query fails — visibility is non-critical.
-async fn dropped_counts(state: &AppState, tenant_id: &str) -> DroppedCounts {
-    #[derive(clickhouse::Row, serde::Deserialize)]
-    struct Row {
-        signal: String,
-        events: u64,
+#[derive(clickhouse::Row, serde::Deserialize)]
+struct DroppedRow {
+    tenant_id: String,
+    signal: String,
+    events: u64,
+}
+
+impl DroppedCounts {
+    fn record(&mut self, row: DroppedRow) {
+        match row.signal.as_str() {
+            "logs_dropped" => self.logs = row.events,
+            "apm_dropped" => self.apm = row.events,
+            "metrics_dropped" => self.metrics = row.events,
+            "rum_dropped" => self.rum = row.events,
+            "profiles_dropped" => self.profiles = row.events,
+            _ => {}
+        }
     }
-    let escaped = crate::query_builder::escape_string_literal(tenant_id);
-    let sql = format!(
-        "SELECT signal, sum(events_count) AS events \
-         FROM observability.tenant_usage \
-         WHERE tenant_id = '{escaped}' \
-           AND signal IN ('logs_dropped','apm_dropped','metrics_dropped','rum_dropped','profiles_dropped') \
-           AND bucket >= now() - INTERVAL 24 HOUR \
-         GROUP BY signal"
-    );
-    let mut out = DroppedCounts::default();
-    match crate::tenant_query(&state.ch, &sql, tenant_id)
-        .fetch_all::<Row>()
+}
+
+const DROPPED_SQL: &str = "SELECT tenant_id, signal, sum(events_count) AS events
+    FROM observability.tenant_usage
+    WHERE tenant_id IN ?
+      AND signal IN ('logs_dropped','apm_dropped','metrics_dropped','rum_dropped','profiles_dropped')
+      AND bucket >= now() - INTERVAL 24 HOUR
+    GROUP BY tenant_id, signal";
+
+/// Only the admin directory may aggregate usage across the visible tenants.
+async fn directory_dropped_counts(
+    state: &AppState,
+    tenants: &[TenantResponse],
+) -> HashMap<String, DroppedCounts> {
+    let ids: Vec<_> = tenants.iter().map(|t| t.id.as_str()).collect();
+    let mut counts = HashMap::<String, DroppedCounts>::new();
+    if ids.is_empty() {
+        return counts;
+    }
+    match state
+        .admin_ch
+        .query(DROPPED_SQL)
+        .bind(&ids)
+        .fetch_all::<DroppedRow>()
         .await
     {
         Ok(rows) => {
-            for r in rows {
-                match r.signal.as_str() {
-                    "logs_dropped" => out.logs = r.events,
-                    "apm_dropped" => out.apm = r.events,
-                    "metrics_dropped" => out.metrics = r.events,
-                    "rum_dropped" => out.rum = r.events,
-                    "profiles_dropped" => out.profiles = r.events,
-                    _ => {}
-                }
+            for row in rows {
+                counts.entry(row.tenant_id.clone()).or_default().record(row);
             }
         }
-        Err(e) => {
-            tracing::warn!(error = %e, tenant_id = %tenant_id, "dropped_counts query failed");
+        Err(error) => tracing::warn!(%error, "tenant drop counts unavailable"),
+    }
+    counts
+}
+
+/// Dropped-event counts are best effort. Keep single reads under the tenant row policy.
+async fn dropped_counts(state: &AppState, tenant_id: &str) -> DroppedCounts {
+    let mut out = DroppedCounts::default();
+    match crate::tenant_query(&state.ch, DROPPED_SQL, tenant_id)
+        .bind([tenant_id])
+        .fetch_all::<DroppedRow>()
+        .await
+    {
+        Ok(rows) => {
+            for row in rows {
+                out.record(row);
+            }
         }
+        Err(error) => tracing::warn!(%error, %tenant_id, "tenant drop counts unavailable"),
     }
     out
 }

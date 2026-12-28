@@ -769,6 +769,17 @@ const API_KEY_RESOLVE_SQL: &str =
 
 const CONFIG_LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
 
+#[derive(clickhouse::Row, serde::Deserialize)]
+pub struct TenantListRow {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub auth_required: bool,
+    pub ingest_auth_required: bool,
+    pub created_at: String,
+    pub disabled_signals: Vec<String>,
+}
+
 /// One authoritative decision per ingest request. Missing signal rows are
 /// enabled, but a failed lookup never produces a snapshot.
 #[derive(Clone, Debug, PartialEq, Eq, clickhouse::Row, serde::Deserialize)]
@@ -4436,6 +4447,30 @@ impl ConfigDb {
             .collect())
     }
 
+    /// Resolve both policies in the listing query. A missing ingest override
+    /// inherits query auth, while a disabled tenant retains its own signal flags.
+    pub async fn list_tenants_with_policies(&self) -> anyhow::Result<Vec<TenantListRow>> {
+        Ok(self
+            .client
+            .query(
+                "SELECT t.id AS id, t.name AS name, t.enabled AS enabled,
+                    t.auth_required AS auth_required,
+                    ifNull(a.required, t.auth_required) AS ingest_auth_required,
+                    t.created_at AS created_at, s.disabled AS disabled_signals
+             FROM config_tenants AS t FINAL
+             LEFT JOIN (SELECT tenant_id, toNullable(ingest_auth_required) AS required
+                        FROM config_tenant_ingest_auth FINAL WHERE is_deleted = 0) AS a
+               ON a.tenant_id = t.id
+             LEFT JOIN (SELECT tenant_id, groupArray(signal) AS disabled
+                        FROM config_tenant_signals FINAL WHERE is_deleted = 0 AND enabled = 0
+                        GROUP BY tenant_id) AS s ON s.tenant_id = t.id
+             WHERE t.is_deleted = 0 ORDER BY t.created_at ASC
+             SETTINGS join_use_nulls = 0, use_query_cache = 0",
+            )
+            .fetch_all::<TenantListRow>()
+            .await?)
+    }
+
     /// True when any tenant row, live or deleted, ever used this as its name
     /// or id (ASCII case-insensitive, like the live-name uniqueness check).
     /// Tenants resolve by name or id, so a name equal to another id collides.
@@ -4598,7 +4633,7 @@ impl ConfigDb {
         let mut accessible = if role == "admin" {
             Vec::new()
         } else {
-            self.resolve_user_permissions(user_id).await?.2
+            self.user_tenant_ids(user_id).await?
         };
         let allowed = |id: &str, name: &str, enabled: bool| {
             enabled
@@ -6543,6 +6578,30 @@ impl ConfigDb {
         Ok(())
     }
 
+    /// Same live memberships as get_user_groups, grouped for the admin directory.
+    pub async fn list_user_memberships(
+        &self,
+    ) -> anyhow::Result<std::collections::HashMap<String, Vec<String>>> {
+        #[derive(clickhouse::Row, serde::Deserialize)]
+        struct Row {
+            user_id: String,
+            group_ids: Vec<String>,
+        }
+        let rows = self
+            .client
+            .query(
+                "SELECT ug.user_id AS user_id, groupArray(ug.group_id) AS group_ids
+             FROM config_user_groups ug FINAL JOIN config_groups g FINAL ON ug.group_id = g.id
+             WHERE ug.is_deleted = 0 AND g.is_deleted = 0 GROUP BY ug.user_id",
+            )
+            .fetch_all::<Row>()
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|row| (row.user_id, row.group_ids))
+            .collect())
+    }
+
     pub async fn get_user_groups(&self, user_id: &str) -> anyhow::Result<Vec<String>> {
         #[derive(clickhouse::Row, serde::Deserialize)]
         struct Row {
@@ -6581,6 +6640,20 @@ impl ConfigDb {
         Ok(())
     }
 
+    /// Tenant selection needs only live grants, not scopes or permissions.
+    pub async fn user_tenant_ids(&self, user_id: &str) -> anyhow::Result<Vec<String>> {
+        #[derive(clickhouse::Row, serde::Deserialize)]
+        struct TRow {
+            tenant_id: String,
+        }
+        let tids = self.client
+            .query("SELECT DISTINCT gt.tenant_id FROM config_user_groups ug FINAL JOIN config_group_tenants gt FINAL ON ug.group_id = gt.group_id JOIN config_groups g FINAL ON ug.group_id = g.id WHERE ug.user_id = ? AND ug.is_deleted = 0 AND gt.is_deleted = 0 AND g.is_deleted = 0")
+            .bind(user_id)
+            .fetch_all::<TRow>()
+            .await?;
+        Ok(tids.into_iter().map(|r| r.tenant_id).collect())
+    }
+
     pub async fn resolve_user_permissions(
         &self,
         user_id: &str,
@@ -6591,7 +6664,6 @@ impl ConfigDb {
 
         let mut all_scopes = std::collections::HashSet::new();
         let mut all_permissions = std::collections::HashSet::new();
-        let mut all_tenant_ids = std::collections::HashSet::new();
 
         // Two fixed queries regardless of group count (previously 1 + 2·N).
         #[derive(clickhouse::Row, serde::Deserialize)]
@@ -6613,17 +6685,6 @@ impl ConfigDb {
             }
         }
 
-        #[derive(clickhouse::Row, serde::Deserialize)]
-        struct TRow {
-            tenant_id: String,
-        }
-        let tids = self.client
-            .query("SELECT gt.tenant_id FROM config_user_groups ug FINAL JOIN config_group_tenants gt FINAL ON ug.group_id = gt.group_id JOIN config_groups g FINAL ON ug.group_id = g.id WHERE ug.user_id = ? AND ug.is_deleted = 0 AND gt.is_deleted = 0 AND g.is_deleted = 0")
-            .bind(user_id)
-            .fetch_all::<TRow>()
-            .await?;
-        all_tenant_ids.extend(tids.into_iter().map(|r| r.tenant_id));
-
         if all_scopes.contains("all") {
             all_scopes = std::collections::HashSet::from(["all".to_string()]);
         }
@@ -6635,7 +6696,7 @@ impl ConfigDb {
         let result = (
             all_scopes.into_iter().collect::<Vec<_>>(),
             all_permissions.into_iter().collect::<Vec<_>>(),
-            all_tenant_ids.into_iter().collect::<Vec<_>>(),
+            self.user_tenant_ids(user_id).await?,
         );
         Ok(result)
     }
@@ -7495,6 +7556,24 @@ impl ConfigDb {
     }
 
     // ── Settings operations ────────────────────────────────────────────────────
+
+    pub async fn get_settings(
+        &self,
+        keys: &[&str],
+    ) -> anyhow::Result<std::collections::HashMap<String, String>> {
+        #[derive(clickhouse::Row, serde::Deserialize)]
+        struct Row {
+            key: String,
+            value: String,
+        }
+        let rows = self
+            .client
+            .query("SELECT key, value FROM config_settings FINAL WHERE key IN ? AND is_deleted = 0")
+            .bind(keys)
+            .fetch_all::<Row>()
+            .await?;
+        Ok(rows.into_iter().map(|row| (row.key, row.value)).collect())
+    }
 
     pub async fn get_setting(&self, key: &str) -> anyhow::Result<Option<String>> {
         #[derive(clickhouse::Row, serde::Deserialize)]
@@ -12996,10 +13075,6 @@ pub(crate) mod session_tenant_regressions {
     }
 
     fn grants(mock: &Mock, tenant_ids: &[&str]) {
-        mock.add(handlers::provide([(
-            String::from("[\"all\"]"),
-            String::from("[\"read\"]"),
-        )]));
         mock.add(handlers::provide(
             tenant_ids.iter().map(|id| id.to_string()),
         ));

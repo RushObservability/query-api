@@ -293,6 +293,96 @@ async fn prom_query_range_inner(
     }))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MetricPreviews {
+    pub names: Vec<String>,
+    pub time_range: crate::models::query::TimeRange,
+}
+
+impl MetricPreviews {
+    fn validate(&self) -> Result<(i64, i64), (StatusCode, String)> {
+        if !(1..=24).contains(&self.names.len())
+            || self.names.iter().any(|name| {
+                name.trim().is_empty() || name.len() > 512 || name.chars().any(char::is_control)
+            })
+        {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "provide 1 to 24 metric names of up to 512 bytes each".into(),
+            ));
+        }
+        let max_secs = crate::query_governor::active_budget().map_or(30 * 86400, |budget| {
+            budget.max_time_range_secs.min(30 * 86400)
+        });
+        let range = crate::query_governor::ValidatedTimeRange::parse(
+            &self.time_range.from,
+            &self.time_range.to,
+            max_secs,
+        )
+        .map_err(|_| {
+            (
+                StatusCode::BAD_REQUEST,
+                "invalid preview time range".to_string(),
+            )
+        })?;
+        Ok((range.from.unix_timestamp(), range.to.unix_timestamp()))
+    }
+}
+
+/// POST /api/v1/query/metric-previews. One name-keyed sparkline per card,
+/// with an empty array for a metric with no samples in this window.
+pub async fn metric_previews(
+    State(state): State<AppState>,
+    Extension(tenant): Extension<TenantContext>,
+    Json(params): Json<MetricPreviews>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let (start, end) = params.validate()?;
+    let _guard = state.self_metrics.query_guard("metric_previews", "metrics");
+    let started = Instant::now();
+    let series =
+        promql::eval::metric_previews(&state.ch, &tenant.tenant_id, &params.names, start, end)
+            .await;
+    state.self_metrics.record_query_and_search(
+        "metric_previews",
+        "metrics",
+        None,
+        series.as_ref().map_or(0, |s| s.len() as u64),
+        started.elapsed().as_millis() as u64,
+        series.is_ok(),
+    );
+    let mut previews: BTreeMap<_, Vec<(f64, String)>> = params
+        .names
+        .into_iter()
+        .map(|name| (name, Vec::new()))
+        .collect();
+    for ts in series.map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "metric previews unavailable".to_string(),
+        )
+    })? {
+        let name = &ts.labels["__name__"];
+        if !ts.samples.is_empty() {
+            state.usage.track(crate::usage_tracker::UsageEvent {
+                tenant_id: tenant.tenant_id.clone(),
+                signal_name: name.clone(),
+                signal_type: "metric".into(),
+                source: "prom_api".into(),
+                query_stats: None,
+            });
+        }
+        previews.insert(
+            name.clone(),
+            ts.samples
+                .into_iter()
+                .map(|(t, v)| (t, format_value(v)))
+                .collect(),
+        );
+    }
+    Ok(Json(serde_json::json!({ "previews": previews })))
+}
+
 // ── /api/v1/series — series discovery ──
 
 #[derive(Debug, Deserialize)]
@@ -759,6 +849,34 @@ mod tests {
     // `use super::*;` re-exports the parent module's `use crate::models::metrics::*;`,
     // so PromResponse/VectorData/MatrixData/etc. are already in scope here.
     use super::*;
+
+    #[test]
+    fn metric_preview_batches_and_ranges_are_bounded() {
+        let mut request = MetricPreviews {
+            names: vec!["http.requests".into(); 24],
+            time_range: crate::models::query::TimeRange {
+                from: "1".into(),
+                to: "61".into(),
+            },
+        };
+        assert_eq!(request.validate().unwrap(), (1, 61));
+        request.names.push("another".into());
+        assert!(request.validate().is_err());
+        for names in [
+            vec![],
+            vec![" ".into()],
+            vec!["bad\nname".into()],
+            vec!["x".repeat(513)],
+        ] {
+            request.names = names;
+            assert!(request.validate().is_err());
+        }
+        request.names = vec!["gauge".into()];
+        for to in ["0", "invalid", "2678400"] {
+            request.time_range.to = to.into();
+            assert!(request.validate().is_err());
+        }
+    }
 
     #[test]
     fn prom_meta_cache_keys_do_not_collide_across_tenants() {

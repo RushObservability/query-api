@@ -42,6 +42,125 @@ async fn login(client: &Client, base: &str, user: &str, password: &str) -> Resul
         .context("cookie value")?
         .into())
 }
+
+// Reuse the isolated server, sessions and two tenants from the delivery test.
+async fn check_frontend_reads(
+    client: &Client,
+    base: &str,
+    clickhouse: &str,
+    admin: &str,
+    viewer: &str,
+) -> Result<()> {
+    let get = |path: &str, cookie: &str| {
+        client
+            .get(format!("{base}/api/v1/{path}"))
+            .header(header::COOKIE, cookie)
+    };
+    for path in ["tenants?include_details=true", "users?include_groups=true"] {
+        assert_eq!(
+            get(path, viewer).send().await?.status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+    let read = async |path: &str, cookie: &str| {
+        get(path, cookie)
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<Value>()
+            .await
+    };
+    let visible = read("tenants", viewer).await?;
+    let visible = visible["tenants"].as_array().unwrap();
+    assert_eq!(visible.len(), 1);
+    assert_eq!(visible[0]["id"], "default");
+    assert_eq!(visible[0]["signals"]["rum"], false);
+    assert!(visible[0].get("retention").is_none() && visible[0].get("dropped").is_none());
+
+    let plain = read("users", admin).await?;
+    assert!(
+        plain["users"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|u| u.get("group_ids").is_none())
+    );
+    let users = read("users?include_groups=true", admin).await?;
+    let user = users["users"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|u| u["username"] == "frontendviewer")
+        .unwrap();
+    assert_eq!(user["group_ids"], json!(["viewers"]));
+
+    let start = time::OffsetDateTime::now_utc().unix_timestamp() - 60;
+    let db = clickhouse::Client::default().with_url(clickhouse);
+    db.query(
+        "INSERT INTO config_tenant_retention (tenant_id, signal, retain_days, version)
+              VALUES ('default', 'logs', 4, 1)",
+    )
+    .execute()
+    .await?;
+    db.query(
+        "INSERT INTO observability.tenant_usage (tenant_id, signal, bucket, events_count)
+              VALUES ('default', 'logs_dropped', now(), 7), ('other', 'logs_dropped', now(), 29)",
+    )
+    .execute()
+    .await?;
+    let details = read("tenants?include_details=true", admin).await?;
+    let tenants = details["tenants"].as_array().unwrap();
+    assert_eq!(tenants.len(), 2);
+    let default = tenants.iter().find(|t| t["id"] == "default").unwrap();
+    assert_eq!(default["retention"]["logs_days"], 4);
+    assert_eq!(default["dropped"]["logs"], 7);
+    assert_eq!(default["signals"], visible[0]["signals"]);
+    let other = tenants
+        .iter()
+        .find(|t| t["name"] == "frontend-other")
+        .unwrap();
+    assert_eq!(other["dropped"]["logs"], 0);
+    assert!(other["retention"]["logs_days"].is_null());
+
+    db.query("INSERT INTO observability.metrics_gauge (tenant_id, MetricName, ServiceName, TimeUnix, Value)
+              VALUES ('default','demo.cpu','a',toDateTime64(?,9),3),
+                     ('default','demo.cpu','b',toDateTime64(?,9),55),
+                     ('other','demo.cpu','0',toDateTime64(?,9),555)")
+        .bind(start).bind(start).bind(start).execute().await?;
+    db.query(
+        "INSERT INTO observability.metrics_sum (tenant_id, MetricName, TimeUnix, Value)
+              VALUES ('default','demo_total',toDateTime64(?,9),10),
+                     ('default','demo_total',toDateTime64(?,9),3),
+                     ('default','demo_total',toDateTime64(?,9),33)",
+    )
+    .bind(start)
+    .bind(start + 30)
+    .bind(start + 60)
+    .execute()
+    .await?;
+    let result = client
+        .post(format!("{base}/api/v1/query/metric-previews"))
+        .header(header::ORIGIN, base)
+        .header(header::COOKIE, viewer)
+        .json(&json!({"names":["demo.cpu","demo_total","absent"],
+            "time_range":{"from":start.to_string(),"to":(start+60).to_string()}}))
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<Value>()
+        .await?;
+    let previews = &result["previews"];
+    let cpu = previews["demo.cpu"].as_array().unwrap();
+    assert_eq!(cpu.len(), 61);
+    assert!(cpu.iter().all(|sample| sample[1] == "3"));
+    assert_eq!(
+        previews["demo_total"].as_array().unwrap().last().unwrap()[1],
+        "0.55"
+    );
+    assert_eq!(previews["absent"], json!([]));
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "requires an empty disposable ClickHouse; starts the real API with isolated test-only secrets"]
 async fn session_cookie_delivery_preserves_general_ingest_isolation() -> Result<()> {
@@ -316,6 +435,16 @@ async fn session_cookie_delivery_preserves_general_ingest_isolation() -> Result<
         viewer_request().send().await?.status(),
         StatusCode::FORBIDDEN
     );
+    let features = client
+        .get(format!("{base}/api/v1/features"))
+        .header(header::COOKIE, &viewer_cookie)
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<Value>()
+        .await?;
+    assert_eq!(features["rum"], false);
+    assert_eq!(features["export_max_rows"], 1000);
     anyhow::ensure!(
         rum_setting(true).send().await?.status().is_success(),
         "restore isolated RUM failed"
@@ -332,6 +461,7 @@ async fn session_cookie_delivery_preserves_general_ingest_isolation() -> Result<
         "disable isolated tenant RUM signal failed"
     );
     assert_eq!(viewer_request().send().await?.status(), StatusCode::OK);
+    check_frontend_reads(&client, &base, &clickhouse, &cookie, &viewer_cookie).await?;
     anyhow::ensure!(
         rum_signal(true).send().await?.status().is_success(),
         "restore isolated tenant RUM signal failed"
