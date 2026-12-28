@@ -2,6 +2,7 @@ mod analytics;
 mod cohorts;
 mod config;
 mod errors;
+mod overview;
 mod sessions;
 mod sourcemap;
 mod stack;
@@ -14,6 +15,7 @@ pub use errors::{
     MAX_SOURCEMAP_BODY_BYTES, delete_sourcemap, error_detail, errors, list_sourcemaps,
     set_error_status, upload_sourcemap,
 };
+pub use overview::app_overview;
 pub use sessions::{session_traces, sessions, summary, trace_session};
 
 use crate::timestamps::TimestampExt;

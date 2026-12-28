@@ -12,7 +12,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 use super::stack::{self, Frame};
-use super::{RumAppQuery, build_rum_where, has_replay_sql, query_failed, sourcemap};
+use super::{
+    RumAppQuery, RumQueryRequest, build_rum_where, has_replay_sql, query_failed, sourcemap,
+};
 use crate::handlers::users::{require_principal, require_principal_write};
 use crate::models::query::{Filter, FilterOp};
 use crate::query_builder::{QueryClauses, escape_string_literal};
@@ -265,6 +267,33 @@ pub struct ErrorsRequest {
     base: RumAppQuery,
     #[serde(default)]
     status: Option<String>,
+}
+
+#[derive(Row, Deserialize, Serialize)]
+pub(super) struct OverviewError {
+    fingerprint: String,
+    error_type: String,
+    message: String,
+    count: u64,
+    sessions: u64,
+}
+
+/// Keep the issue list's active/reopened logic, without stacks or a second read for chart buckets.
+pub(super) async fn overview_errors(
+    state: &AppState,
+    tenant: &str,
+    app: &str,
+    query: &RumQueryRequest,
+) -> Result<Vec<OverviewError>, ApiError> {
+    let issues = load_issues(state, tenant, app).await?;
+    let range = &query.time_range;
+    let clauses = error_clauses(&query.filters, &range.from, &range.to, tenant);
+    let groups = error_groups_sql(&clauses, &issues, "active", None, 10);
+    let sql = format!("SELECT fingerprint, error_type, message, count, sessions FROM ({groups})");
+    crate::tenant_query(&state.ch, &sql, tenant)
+        .fetch_all::<OverviewError>()
+        .await
+        .map_err(query_failed("overview_errors"))
 }
 
 /// POST /api/v1/rum/errors — error groups by fingerprint with status.

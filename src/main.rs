@@ -4404,6 +4404,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/v1/rum/query", post(handlers::rum::query_events))
         .route("/api/v1/rum/vitals", post(handlers::rum::vitals))
         .route("/api/v1/rum/pages", post(handlers::rum::pages))
+        .route("/api/v1/rum/overview", post(handlers::rum::app_overview))
         .route("/api/v1/rum/errors", post(handlers::rum::errors))
         .route("/api/v1/rum/errors/{fingerprint}", get(handlers::rum::error_detail))
         .route(
@@ -6744,6 +6745,7 @@ mod tenant_auth_tests {
             (Method::GET, "/api/v1/rum/config/"),
             (Method::GET, "/api/v1/rum/config/web/extra"),
             (Method::GET, "/api/v1/rum/apps"),
+            (Method::POST, "/api/v1/rum/overview"),
             (Method::POST, "/api/v1/rum/sessions"),
         ] {
             assert_ne!(

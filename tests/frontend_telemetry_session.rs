@@ -498,6 +498,130 @@ async fn check_rum_analytics(
     Ok(())
 }
 
+async fn check_rum_app_overview(
+    client: &Client,
+    base: &str,
+    clickhouse: &str,
+    viewer: &str,
+) -> Result<()> {
+    use time::format_description::well_known::Rfc3339;
+
+    let db = clickhouse::Client::default().with_url(clickhouse);
+    db.query(
+        "INSERT INTO observability.rum
+         (tenant_id, Timestamp, AppName, Environment, SessionId, UserId, EventType, PagePath, BrowserName, DurationMs)
+         SELECT 'default', now()-100-number, 'store', 'prod', concat('visit-',toString(number)),
+                'customer', 'pageview', concat('/page-',toString(number)), 'Chrome', 50
+         FROM numbers(22) ARRAY JOIN range(toUInt32(number + 1)) AS visit",
+    ).execute().await?;
+    db.query(
+        "INSERT INTO observability.rum
+         (tenant_id, Timestamp, AppName, Environment, SessionId, EventType, ErrorFingerprint, ErrorMessage, VitalName, VitalValue)
+         VALUES ('default',now()-50,'store','prod','visit-0','error','active','failed','',0),
+                ('default',now()-45,'store','prod','visit-1','error','ignored','hidden','',0),
+                ('default',now()-40,'store','prod','visit-0','web_vital','','','LCP',250),
+                ('default',now()-30,'store','dev','dev','web_vital','','','LCP',999),
+                ('default',now()-30,'other','prod','other','web_vital','','','LCP',999),
+                ('frontend-other',now()-30,'store','prod','foreign','web_vital','','','LCP',999)",
+    ).execute().await?;
+    db.query(
+        "INSERT INTO config_rum_issues (tenant_id, app_name, fingerprint, status, updated_at, version)
+         VALUES ('default','store','ignored','ignored',now(),1),
+                ('default','store','active','resolved',now()-90,1)",
+    ).execute().await?;
+
+    let post = |path: &str, body: &Value| {
+        client
+            .post(format!("{base}/api/v1/rum/{path}"))
+            .header(header::ORIGIN, base)
+            .header(header::COOKIE, viewer)
+            .json(body)
+    };
+    let read = async |path: &str, body: &Value| {
+        post(path, body)
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<Value>()
+            .await
+    };
+    let now = time::OffsetDateTime::now_utc();
+    let body = json!({
+        "app_name": "store",
+        "filters": [{"field": "Environment", "op": "=", "value": "prod"}],
+        "time_range": { "from": (now - time::Duration::hours(1)).format(&Rfc3339)?, "to": now.format(&Rfc3339)? }
+    });
+    let overview = read("overview", &body).await?;
+    assert_eq!(overview["meta"]["partial"], false, "{overview}");
+    assert_eq!(overview["summary"], read("summary", &body).await?);
+    assert_eq!(overview["summary"]["sessions"], 22);
+    assert_eq!(overview["vitals"], read("vitals", &body).await?["vitals"]);
+    assert_eq!(overview["vitals"][0]["p75"], 250.0);
+
+    let mut single = body.clone();
+    single["filters"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"field": "AppName", "op": "=", "value": "store"}));
+    single["limit"] = json!(20);
+    let pages = read("pages", &single).await?;
+    assert_eq!(overview["pages"].as_array().unwrap().len(), 20);
+    assert_eq!(overview["pages"], pages["pages"]);
+    let sessions = read("sessions", &single).await?;
+    assert_eq!(overview["sessions"].as_array().unwrap().len(), 20);
+    assert_eq!(sessions["total"], 22);
+    assert_eq!(overview["sessions"][0]["SessionId"], "visit-0");
+    assert_eq!(overview["sessions"][0]["UserId"], "customer");
+    assert!(overview.get("total").is_none());
+    let errors = read("errors", &body).await?;
+    assert_eq!(overview["errors"].as_array().unwrap().len(), 1);
+    assert_eq!(overview["errors"][0]["fingerprint"], "active");
+    assert!(overview["errors"][0].get("buckets").is_none());
+    for (key, reference) in [("sessions", sessions), ("errors", errors)] {
+        for (i, row) in overview[key].as_array().unwrap().iter().enumerate() {
+            for (field, value) in row.as_object().unwrap() {
+                assert_eq!(value, &reference[key][i][field], "{key}[{i}].{field}");
+            }
+        }
+    }
+    assert_eq!(
+        post("overview", &body)
+            .header("x-rush-tenant", "frontend-other")
+            .send()
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let mut empty = body.clone();
+    empty["app_name"] = json!("missing");
+    let overview = read("overview", &empty).await?;
+    assert_eq!(overview["meta"]["partial"], false);
+    assert_eq!(overview["summary"]["sessions"], 0);
+    for key in ["vitals", "pages", "errors", "sessions"] {
+        assert_eq!(overview[key], json!([]));
+    }
+    empty["app_name"] = json!(" ");
+    assert_eq!(
+        post("overview", &empty).send().await?.status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    // Simulate an unavailable issue store in this disposable database only.
+    db.query("RENAME TABLE config_rum_issues TO unavailable_issues")
+        .execute()
+        .await?;
+    let partial = read("overview", &body).await;
+    db.query("RENAME TABLE unavailable_issues TO config_rum_issues")
+        .execute()
+        .await?;
+    let partial = partial?;
+    assert_eq!(partial["meta"]["partial"], true);
+    assert!(partial["errors"].is_null());
+    assert_eq!(partial["summary"]["sessions"], 22);
+    assert_eq!(partial["sessions"].as_array().unwrap().len(), 20);
+    Ok(())
+}
+
 async fn check_app_vitals(
     client: &Client,
     base: &str,
@@ -902,6 +1026,7 @@ async fn session_cookie_delivery_preserves_general_ingest_isolation() -> Result<
     check_anomaly_evidence(&client, &base, &clickhouse, &viewer_cookie).await?;
     check_app_vitals(&client, &base, &clickhouse, &viewer_cookie).await?;
     check_rum_analytics(&client, &base, &clickhouse, &viewer_cookie).await?;
+    check_rum_app_overview(&client, &base, &clickhouse, &viewer_cookie).await?;
     // Both sessions can read the saved rules, but only admins can change them.
     let policy_url = format!("{base}/api/v1/settings/password-policy");
     let policy = json!({
