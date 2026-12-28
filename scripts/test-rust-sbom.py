@@ -1,5 +1,6 @@
 import sys
 import unittest
+from uuid import UUID
 
 sys.dont_write_bytecode = True
 from rust_sbom import CRATES_IO, TARGETS, inventory
@@ -18,6 +19,12 @@ LOCK = [{"name": "rush-api", "version": "1.2.3"}] + [
 
 
 class RustInventory(unittest.TestCase):
+    def test_cyclonedx_attestation_fields(self):
+        bom = inventory("1.2.3", TARGETS["amd64"], LOCK, TREE)
+        self.assertEqual(bom["bomFormat"], "CycloneDX")
+        self.assertEqual(bom["specVersion"], "1.6")
+        self.assertEqual(UUID(bom["serialNumber"]).urn, bom["serialNumber"])
+
     def test_selected_versions_hashes_and_repeated_edges(self):
         bom = inventory("1.2.3", TARGETS["amd64"], LOCK, TREE)
         self.assertNotIn("private", str(bom))
