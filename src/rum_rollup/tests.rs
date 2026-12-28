@@ -4,7 +4,7 @@ use std::sync::atomic::Ordering;
 use clickhouse::Client;
 
 use super::*;
-use crate::handlers::rum::{RumPageRow, RumVitalRow};
+use crate::handlers::rum::{RumAppVitalRow, RumPageRow, RumVitalRow};
 
 mod benchmark;
 
@@ -67,7 +67,7 @@ fn only_complete_buckets_enter_rollups() {
 #[test]
 fn missing_readiness_and_unsupported_filters_keep_raw_queries() {
     let req = request(1_800_000_000, 1_800_086_400, vec![]);
-    for kind in [Kind::Pages, Kind::Vitals] {
+    for kind in [Kind::Pages, Kind::Vitals, Kind::AppVitals] {
         assert!(!RumRollups::default().plan(kind, &req, "tenant").uses_rollup);
         assert!(ready().plan(kind, &req, "tenant").uses_rollup);
         for field in ["SessionId", "BrowserName", "ErrorMessage", "unknown"] {
@@ -79,6 +79,27 @@ fn missing_readiness_and_unsupported_filters_keep_raw_queries() {
             assert!(!ready().plan(kind, &req, "tenant").uses_rollup);
         }
     }
+}
+
+#[test]
+fn app_vitals_keep_the_app_key_in_raw_buckets_edges_and_merge() {
+    let req = request(1_800_000_017, 1_800_115_223, vec![]);
+    let raw = RumRollups::default().plan(Kind::AppVitals, &req, "shop");
+    let projected = ready().plan(Kind::AppVitals, &req, "shop");
+    assert!(projected.uses_rollup);
+    assert_eq!(Kind::AppVitals.name(), Kind::Vitals.name());
+    for plan in [&raw, &projected] {
+        assert!(plan.sql.contains("tenant_id = 'shop'"));
+        assert!(plan.sql.contains("EventType = 'web_vital'"));
+        assert!(
+            plan.sql
+                .ends_with("GROUP BY AppName, VitalName ORDER BY AppName, VitalName")
+        );
+    }
+    assert_eq!(
+        projected.sql.matches("SELECT AppName, VitalName,").count(),
+        4
+    );
 }
 
 #[tokio::test]
@@ -187,11 +208,12 @@ async fn fetch(
             serde_json::to_value(rows)?
         }
         Kind::Vitals => serde_json::to_value(query.fetch_all::<RumVitalRow>().await?)?,
+        Kind::AppVitals => serde_json::to_value(query.fetch_all::<RumAppVitalRow>().await?)?,
     })
 }
 
 async fn parity(client: &Client, req: &RumQueryRequest) -> anyhow::Result<()> {
-    for kind in [Kind::Pages, Kind::Vitals] {
+    for kind in [Kind::Pages, Kind::Vitals, Kind::AppVitals] {
         let baseline = RumRollups::default().plan(kind, req, "a");
         let projected = ready().plan(kind, req, "a");
         let expected = fetch(client, kind, &baseline, "a").await?;
@@ -242,6 +264,7 @@ async fn rollups_preserve_sessions_bounds_filters_and_retention() -> anyhow::Res
               ('a',1200,0,'shop','stage','/','stage','web_vital',0,'LCP',40,'other','Chrome'),
               ('a',1600,0,'shop','prod','/','inside-later','web_vital',0,'INP',5,'good','Chrome'),
               ('a',2000,0,'other','prod','/other','other-app','pageview',50,'',0,'','Firefox'),
+              ('a',7200,0,'other','prod','/other','other-app','web_vital',0,'LCP',500,'poor','Firefox'),
               ('a',7200,0,'shop','prod','/','shared','web_vital',0,'LCP',50,'good','Chrome'),
               ('a',14000,0,'shop','prod','/','inside-later','web_vital',0,'INP',15,'good','Chrome'),
               ('a',115200,0,'shop','prod','/','shared','pageview',200,'',0,'','Chrome'),
@@ -266,6 +289,15 @@ async fn rollups_preserve_sessions_bounds_filters_and_retention() -> anyhow::Res
             .bind(&database).fetch_one::<u64>().await?;
         anyhow::ensure!(mutations_before == mutations_after, "idempotent startup rebuilt projections");
         parity(&read, &req).await?;
+        let all_apps = request(base + 17, base + 115223, vec![]);
+        parity(&read, &all_apps).await?;
+        let batch = ready().plan(Kind::AppVitals, &all_apps, "a");
+        let rows = fetch(&read, Kind::AppVitals, &batch, "a").await?;
+        assert_eq!(rows.as_array().unwrap().len(), 3);
+        assert_eq!(rows[0]["AppName"], "other");
+        assert_eq!(rows[0]["VitalName"], "LCP");
+        assert_eq!(rows[0]["p75"], 500.0);
+        assert_eq!(rows[0]["poor_pct"], 100.0);
         let selector = ready();
         let sparse = selector.select(Kind::Vitals, &req, "a", &read).await;
         anyhow::ensure!(!sparse.uses_rollup, "sparse percentile reports should remain raw");
@@ -274,7 +306,7 @@ async fn rollups_preserve_sessions_bounds_filters_and_retention() -> anyhow::Res
         let home = pages.as_array().unwrap().iter().find(|row| row["PagePath"] == "/").unwrap();
         anyhow::ensure!(home["views"] == 3 && home["unique_sessions"] == 5 && home["avg_load_ms"] == 200.0,
             "sessions or bounds were counted incorrectly: {home}");
-        for kind in [Kind::Pages, Kind::Vitals] {
+        for kind in [Kind::Pages, Kind::Vitals, Kind::AppVitals] {
             let plan = ready().plan(kind, &req, "a");
             let explain = read.query(&format!("EXPLAIN indexes = 1 {}", plan.sql))
                 .with_setting("rush_tenant_id", "a").fetch_all::<String>().await?;
@@ -316,7 +348,7 @@ async fn rollups_preserve_sessions_bounds_filters_and_retention() -> anyhow::Res
         parity(&read, &req).await?;
         admin.query(&format!("ALTER TABLE {database}.rum DELETE WHERE BrowserName = 'DeleteMe' SETTINGS mutations_sync = 1")).execute().await?;
         parity(&read, &req).await?;
-        for kind in [Kind::Pages, Kind::Vitals] {
+        for kind in [Kind::Pages, Kind::Vitals, Kind::AppVitals] {
             let plan = ready().plan(kind, &req, "a");
             let explain = read.query(&format!("EXPLAIN indexes = 1 {}", plan.sql))
                 .with_setting("rush_tenant_id", "a").fetch_all::<String>().await?;

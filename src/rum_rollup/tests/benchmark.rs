@@ -59,6 +59,9 @@ async fn execute(read: &Client, kind: Kind, plan: &Plan, tag: &str) -> anyhow::R
         Kind::Vitals => {
             query.fetch_all::<RumVitalRow>().await?;
         }
+        Kind::AppVitals => {
+            query.fetch_all::<RumAppVitalRow>().await?;
+        }
     }
     Ok(started.elapsed().as_secs_f64() * 1000.0)
 }
@@ -111,6 +114,7 @@ async fn benchmark_rollups() -> anyhow::Result<()> {
         let cases = [
             ("pages", Kind::Pages, normal()),
             ("vitals", Kind::Vitals, normal()),
+            ("app_vitals", Kind::AppVitals, request(anchor - 86400 + 17, anchor + 23, vec![])),
             ("six_hour_vitals", Kind::Vitals, request(anchor - 21600, anchor + 23,
                 vec![filter("AppName", FilterOp::Eq, serde_json::json!("shop"))])),
             ("seven_day_vitals", Kind::Vitals, request(anchor - 7 * 86400, anchor + 23,

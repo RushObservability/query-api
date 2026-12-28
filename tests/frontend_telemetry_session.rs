@@ -161,6 +161,83 @@ async fn check_frontend_reads(
     Ok(())
 }
 
+async fn check_app_vitals(
+    client: &Client,
+    base: &str,
+    clickhouse: &str,
+    viewer: &str,
+) -> Result<()> {
+    use time::format_description::well_known::Rfc3339;
+
+    // The five standard vitals for 25 apps exceed the default 100-row list limit.
+    let db = clickhouse::Client::default().with_url(clickhouse);
+    db.query(
+        "INSERT INTO observability.rum
+         (tenant_id, Timestamp, AppName, EventType, VitalName, VitalValue, VitalRating)
+         SELECT 'default', now() - 30, concat('app-', toString(number)), 'web_vital',
+                arrayJoin(['LCP','CLS','INP','FCP','TTFB']), number + 1, 'good'
+         FROM numbers(25)",
+    )
+    .execute()
+    .await?;
+    db.query(
+        "INSERT INTO observability.rum
+         (tenant_id, Timestamp, AppName, EventType, VitalName, VitalValue, VitalRating)
+         VALUES ('other',now()-30,'app-0','web_vital','LCP',999,'poor'),
+                ('default',now()-30,'app-0','pageview','LCP',999,'poor'),
+                ('default',now()-7200,'app-0','web_vital','LCP',999,'poor')",
+    )
+    .execute()
+    .await?;
+
+    let now = time::OffsetDateTime::now_utc();
+    let time_range = json!({
+        "from": (now - time::Duration::hours(1)).format(&Rfc3339)?,
+        "to": now.format(&Rfc3339)?,
+    });
+    let vitals = |body: Value| {
+        client
+            .post(format!("{base}/api/v1/rum/vitals"))
+            .header(header::ORIGIN, base)
+            .header(header::COOKIE, viewer)
+            .json(&body)
+    };
+    let batch = vitals(json!({"time_range": time_range, "group_by": "app_name"}))
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<Value>()
+        .await?;
+    assert_eq!(batch["percentile"], 75);
+    let rows = batch["vitals"].as_array().unwrap();
+    assert_eq!(rows.len(), 125);
+    for app in ["app-0", "app-24"] {
+        let single = vitals(json!({"time_range": time_range, "app_name": app}))
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<Value>()
+            .await?;
+        let mut matching: Vec<_> = rows
+            .iter()
+            .filter(|r| r["AppName"] == app)
+            .cloned()
+            .collect();
+        assert_eq!(matching.len(), 5);
+        for row in &mut matching {
+            assert_eq!(row["good_pct"], 100.0);
+            row.as_object_mut().unwrap().remove("AppName");
+        }
+        assert_eq!(single["vitals"], json!(matching));
+    }
+    let invalid =
+        vitals(json!({"time_range": time_range, "group_by": "app_name", "percentile": 90}))
+            .send()
+            .await?;
+    assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "requires an empty disposable ClickHouse; starts the real API with isolated test-only secrets"]
 async fn session_cookie_delivery_preserves_general_ingest_isolation() -> Result<()> {
@@ -484,6 +561,7 @@ async fn session_cookie_delivery_preserves_general_ingest_isolation() -> Result<
         assert_eq!(attrs["count"], 1);
         assert_eq!(attrs["duration_ms_sum"], 42);
     }
+    check_app_vitals(&client, &base, &clickhouse, &viewer_cookie).await?;
     // Both sessions can read the saved rules, but only admins can change them.
     let policy_url = format!("{base}/api/v1/settings/password-policy");
     let policy = json!({
