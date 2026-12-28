@@ -13,6 +13,27 @@ use crate::handlers::users::{require_principal, require_principal_write, require
 use crate::llm_gateway::{LlmCaller, LlmOperation, MAX_ANOMALY_ADDITIONAL_CONTEXT_BYTES};
 use crate::models::anomaly::*;
 
+mod evidence;
+pub use evidence::event_evidence;
+
+const MAX_CORRELATED_SERVICES: usize = 10;
+const CORRELATION_RADIUS: time::Duration = time::Duration::minutes(5);
+static STATUS_CODE: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| regex::Regex::new(r#"status_code="(\d+)""#).unwrap());
+
+async fn load_event(
+    state: &AppState,
+    event_id: &str,
+    tenant_id: &str,
+) -> Result<AnomalyEvent, (StatusCode, String)> {
+    state
+        .config_db
+        .get_anomaly_event(event_id, tenant_id)
+        .await
+        .map_err(|e| crate::api_error::internal_legacy("anomalies", e))?
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "anomaly event not found".to_string()))
+}
+
 /// Recent logs of the correlated services. `from`/`to` are formatted
 /// `YYYY-MM-DD HH:MM:SS` times and `services` are already quoted literals.
 /// `Timestamp` is not in the logs primary key, so the key columns bound the
@@ -63,12 +84,7 @@ pub async fn analyze_anomaly_event(
     let tenant_id = &tenant.tenant_id;
     let escaped_tenant = crate::query_builder::escape_string_literal(tenant_id);
     // 1. Look up event
-    let event = state
-        .config_db
-        .get_anomaly_event(&event_id, tenant_id)
-        .await
-        .map_err(|e| crate::api_error::internal_legacy("anomalies", e))?
-        .ok_or_else(|| (StatusCode::NOT_FOUND, "anomaly event not found".to_string()))?;
+    let event = load_event(&state, &event_id, tenant_id).await?;
 
     // 2. Look up rule
     let rule = state
@@ -82,8 +98,7 @@ pub async fn analyze_anomaly_event(
     let mut corr_services: Vec<(String, u64)> = vec![];
     let mut corr_logs: Vec<CorrelationLog> = vec![];
 
-    let re = regex::Regex::new(r#"status_code="(\d+)""#).unwrap();
-    if let Some(caps) = re.captures(&event.metric) {
+    if let Some(caps) = STATUS_CODE.captures(&event.metric) {
         if let Ok(status_code) = caps[1].parse::<u16>() {
             let event_ts = parse_rfc3339(&event.created_at)
                 .map(|value| value.to_offset(time::UtcOffset::UTC))
@@ -107,8 +122,8 @@ pub async fn analyze_anomaly_event(
                     ),
                     None => None,
                 };
-                let from = ts - time::Duration::minutes(5);
-                let to = ts + time::Duration::minutes(5);
+                let from = ts - CORRELATION_RADIUS;
+                let to = ts + CORRELATION_RADIUS;
                 let from_str = from.clickhouse_seconds();
                 let to_str = to.clickhouse_seconds();
 
@@ -136,7 +151,7 @@ pub async fn analyze_anomaly_event(
                     }
                     let mut sorted: Vec<(String, u64)> = svc_totals.into_iter().collect();
                     sorted.sort_by(|a, b| b.1.cmp(&a.1));
-                    sorted.truncate(10);
+                    sorted.truncate(MAX_CORRELATED_SERVICES);
                     let svc_names: Vec<String> = sorted
                         .iter()
                         .filter(|(n, _)| {
@@ -510,13 +525,37 @@ pub async fn get_anomaly_event(
     Path(event_id): Path<String>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
     require_principal(&state, &headers).await?;
-    let event = state
-        .config_db
-        .get_anomaly_event(&event_id, &tenant.tenant_id)
-        .await
-        .map_err(|e| crate::api_error::internal_legacy("anomalies", e))?
-        .ok_or_else(|| (StatusCode::NOT_FOUND, "anomaly event not found".to_string()))?;
+    let event = load_event(&state, &event_id, &tenant.tenant_id).await?;
     Ok(Json(event))
+}
+
+struct CorrelationWindow {
+    status_code: u16,
+    from: String,
+    to: String,
+}
+
+fn correlation_window(
+    metric: &str,
+    created_at: &str,
+) -> Result<Option<CorrelationWindow>, (StatusCode, String)> {
+    let Some(caps) = STATUS_CODE.captures(metric) else {
+        return Ok(None);
+    };
+    let status_code = caps[1].parse().map_err(|_| {
+        (
+            StatusCode::BAD_REQUEST,
+            "invalid status_code in metric".to_string(),
+        )
+    })?;
+    let ts = parse_rfc3339(created_at)
+        .map(|value| value.to_offset(time::UtcOffset::UTC))
+        .map_err(|e| crate::api_error::internal_legacy("anomalies.event_timestamp", e))?;
+    Ok(Some(CorrelationWindow {
+        status_code,
+        from: (ts - CORRELATION_RADIUS).clickhouse_seconds(),
+        to: (ts + CORRELATION_RADIUS).clickhouse_seconds(),
+    }))
 }
 
 pub async fn get_event_correlations(
@@ -529,42 +568,22 @@ pub async fn get_event_correlations(
     let tenant_id = &tenant.tenant_id;
     let escaped_tenant = crate::query_builder::escape_string_literal(&tenant_id);
     // 1. Look up the event
-    let event = state
-        .config_db
-        .get_anomaly_event(&event_id, tenant_id)
-        .await
-        .map_err(|e| crate::api_error::internal_legacy("anomalies", e))?
-        .ok_or_else(|| (StatusCode::NOT_FOUND, "anomaly event not found".to_string()))?;
+    let event = load_event(&state, &event_id, tenant_id).await?;
 
-    // 2. Parse status code from metric string
-    let re = regex::Regex::new(r#"status_code="(\d+)""#).unwrap();
-    let status_code: u16 = match re.captures(&event.metric) {
-        Some(caps) => caps[1].parse().map_err(|_| {
-            (
-                StatusCode::BAD_REQUEST,
-                "invalid status_code in metric".to_string(),
-            )
-        })?,
-        None => {
-            // Not a status-code anomaly — return empty
-            return Ok(Json(CorrelationResponse {
-                status_code: 0,
-                window_from: event.created_at.clone(),
-                window_to: event.created_at.clone(),
-                services: vec![],
-                logs: vec![],
-            }));
-        }
+    let Some(CorrelationWindow {
+        status_code,
+        from: from_str,
+        to: to_str,
+    }) = correlation_window(&event.metric, &event.created_at)?
+    else {
+        return Ok(Json(CorrelationResponse {
+            status_code: 0,
+            window_from: event.created_at.clone(),
+            window_to: event.created_at,
+            services: vec![],
+            logs: vec![],
+        }));
     };
-
-    // 3. Compute ±5 min window
-    let event_ts = parse_rfc3339(&event.created_at)
-        .map(|value| value.to_offset(time::UtcOffset::UTC))
-        .map_err(|e| crate::api_error::internal_legacy("anomalies.event_timestamp", e))?;
-    let from = event_ts - time::Duration::minutes(5);
-    let to = event_ts + time::Duration::minutes(5);
-    let from_str = from.clickhouse_seconds();
-    let to_str = to.clickhouse_seconds();
 
     // 4. ClickHouse query — service breakdown with 1-minute buckets
     let bucket_query = format!(
@@ -612,7 +631,7 @@ pub async fn get_event_correlations(
         })
         .collect();
     services.sort_by(|a, b| b.total.cmp(&a.total));
-    services.truncate(10);
+    services.truncate(MAX_CORRELATED_SERVICES);
 
     // 6. ClickHouse query — logs for top services
     let logs = if !services.is_empty() {
