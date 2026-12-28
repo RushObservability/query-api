@@ -354,6 +354,66 @@ async fn session_cookie_delivery_preserves_general_ingest_isolation() -> Result<
         assert_eq!(attrs["count"], 1);
         assert_eq!(attrs["duration_ms_sum"], 42);
     }
+    // Both sessions can read the saved rules, but only admins can change them.
+    let policy_url = format!("{base}/api/v1/settings/password-policy");
+    let policy = json!({
+        "min_length": 64, "require_uppercase": true, "require_lowercase": true,
+        "require_digit": true, "require_symbol": true,
+    });
+    let update_policy = |session: &str| {
+        client
+            .put(&policy_url)
+            .header(header::ORIGIN, &base)
+            .header(header::COOKIE, session)
+            .json(&policy)
+    };
+    assert_eq!(
+        client.get(&policy_url).send().await?.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        update_policy(&viewer_cookie).send().await?.status(),
+        StatusCode::FORBIDDEN
+    );
+    update_policy(&cookie).send().await?.error_for_status()?;
+    let saved = client
+        .get(&policy_url)
+        .header(header::COOKIE, &viewer_cookie)
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<Value>()
+        .await?;
+    assert_eq!(saved["policy"], policy);
+
+    let viewer_id = viewer.json::<Value>().await?["id"]
+        .as_str()
+        .context("viewer id")?
+        .to_owned();
+    let reset = |new_password: &str| {
+        client
+            .put(format!("{base}/api/v1/users/{viewer_id}/password"))
+            .header(header::ORIGIN, &base)
+            .header(header::COOKIE, &cookie)
+            .json(&json!({"password": new_password}))
+    };
+    assert_eq!(
+        reset(&viewer_password).send().await?.status(),
+        StatusCode::BAD_REQUEST
+    );
+    login(&client, &base, "frontendviewer", &viewer_password).await?;
+    let replacement = format!(
+        "New-Password-1!{}{}",
+        uuid::Uuid::new_v4(),
+        uuid::Uuid::new_v4()
+    );
+    reset(&replacement).send().await?.error_for_status()?;
+    login(&client, &base, "frontendviewer", &replacement).await?;
+    assert_eq!(
+        viewer_request().send().await?.status(),
+        StatusCode::UNAUTHORIZED
+    );
+
     // Logging out revokes the exact cookie used by the next telemetry request.
     anyhow::ensure!(
         request("/api/v1/auth/logout")

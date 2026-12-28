@@ -29,13 +29,46 @@ type ConfigFlight<V> = Arc<tokio::sync::OnceCell<Result<V, String>>>;
 pub const MAX_USERNAME_BYTES: usize = 100;
 pub const MAX_PASSWORD_BYTES: usize = 1024;
 pub const MIN_PASSWORD_CHARS: usize = 12;
+pub const PASSWORD_POLICY_SETTING: &str = "password_policy";
+// Allow even a passphrase made entirely of four-byte characters to fit.
+pub const MAX_MIN_PASSWORD_CHARS: usize = MAX_PASSWORD_BYTES / 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PasswordPolicy {
+    pub min_length: usize,
+    pub require_uppercase: bool,
+    pub require_lowercase: bool,
+    pub require_digit: bool,
+    pub require_symbol: bool,
+}
+
+impl Default for PasswordPolicy {
+    fn default() -> Self {
+        Self {
+            min_length: MIN_PASSWORD_CHARS,
+            require_uppercase: false,
+            require_lowercase: false,
+            require_digit: false,
+            require_symbol: false,
+        }
+    }
+}
 
 /// Stable, client-safe password-policy failures. These messages describe the
 /// proposed password only and never reveal whether an account exists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum PasswordPolicyError {
-    #[error("password must be at least {MIN_PASSWORD_CHARS} characters")]
-    TooShort,
+    #[error("password must be at least {0} characters")]
+    TooShort(usize),
+    #[error("password must contain an uppercase letter")]
+    MissingUppercase,
+    #[error("password must contain a lowercase letter")]
+    MissingLowercase,
+    #[error("password must contain a digit (0-9)")]
+    MissingDigit,
+    #[error("password must contain an ASCII punctuation character")]
+    MissingSymbol,
     #[error("password must not exceed {MAX_PASSWORD_BYTES} bytes")]
     TooLong,
     #[error("password must contain at least one non-whitespace character")]
@@ -314,7 +347,11 @@ impl ConfigDb {
 impl PasswordPolicyError {
     pub fn code(self) -> &'static str {
         match self {
-            Self::TooShort => "too_short",
+            Self::TooShort(_) => "too_short",
+            Self::MissingUppercase => "missing_uppercase",
+            Self::MissingLowercase => "missing_lowercase",
+            Self::MissingDigit => "missing_digit",
+            Self::MissingSymbol => "missing_symbol",
             Self::TooLong => "too_long",
             Self::WhitespaceOnly => "whitespace_only",
             Self::Common => "common_password",
@@ -322,35 +359,60 @@ impl PasswordPolicyError {
     }
 }
 
-/// Apply one policy to every new password while leaving verification of
-/// existing legacy hashes compatible. The byte cap is checked first, before
-/// character counting or Argon2 work, and spaces remain valid in passphrases.
+/// Check the fixed bounds before any database or password hashing work.
 pub fn validate_password_policy(password: &str) -> Result<(), PasswordPolicyError> {
-    if password.len() > MAX_PASSWORD_BYTES {
-        return Err(PasswordPolicyError::TooLong);
-    }
-    if password.chars().count() < MIN_PASSWORD_CHARS {
-        return Err(PasswordPolicyError::TooShort);
-    }
-    if password.chars().all(char::is_whitespace) {
-        return Err(PasswordPolicyError::WhitespaceOnly);
+    PasswordPolicy::default().validate(password)
+}
+
+impl PasswordPolicy {
+    pub fn check_bounds(&self) -> Result<(), String> {
+        if !(MIN_PASSWORD_CHARS..=MAX_MIN_PASSWORD_CHARS).contains(&self.min_length) {
+            return Err(format!(
+                "Minimum length must be between {MIN_PASSWORD_CHARS} and {MAX_MIN_PASSWORD_CHARS} characters."
+            ));
+        }
+        Ok(())
     }
 
-    const COMMON_PASSWORDS: &[&str] = &[
-        "123456789012",
-        "administrator",
-        "changeme12345",
-        "letmeinletmein",
-        "password1234",
-        "password12345",
-        "qwertyuiop12",
-        "welcome12345",
-    ];
-    let normalized = password.to_lowercase();
-    if COMMON_PASSWORDS.contains(&normalized.as_str()) {
-        return Err(PasswordPolicyError::Common);
+    fn validate(&self, password: &str) -> Result<(), PasswordPolicyError> {
+        if password.len() > MAX_PASSWORD_BYTES {
+            return Err(PasswordPolicyError::TooLong);
+        }
+        if password.chars().count() < self.min_length {
+            return Err(PasswordPolicyError::TooShort(self.min_length));
+        }
+        if password.chars().all(char::is_whitespace) {
+            return Err(PasswordPolicyError::WhitespaceOnly);
+        }
+
+        const COMMON_PASSWORDS: &[&str] = &[
+            "123456789012",
+            "administrator",
+            "changeme12345",
+            "letmeinletmein",
+            "password1234",
+            "password12345",
+            "qwertyuiop12",
+            "welcome12345",
+        ];
+        let normalized = password.to_lowercase();
+        if COMMON_PASSWORDS.contains(&normalized.as_str()) {
+            return Err(PasswordPolicyError::Common);
+        }
+        if self.require_uppercase && !password.chars().any(char::is_uppercase) {
+            return Err(PasswordPolicyError::MissingUppercase);
+        }
+        if self.require_lowercase && !password.chars().any(char::is_lowercase) {
+            return Err(PasswordPolicyError::MissingLowercase);
+        }
+        if self.require_digit && !password.bytes().any(|b| b.is_ascii_digit()) {
+            return Err(PasswordPolicyError::MissingDigit);
+        }
+        if self.require_symbol && !password.bytes().any(|b| b.is_ascii_punctuation()) {
+            return Err(PasswordPolicyError::MissingSymbol);
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 const SESSION_IDLE_TIMEOUT_ENV: &str = "RUSH_SESSION_IDLE_TIMEOUT_SECS";
@@ -1076,7 +1138,7 @@ mod auth_storage_tests {
         let runtime_thread = std::thread::current().id();
         let worker_thread = password_work(|| std::thread::current().id()).await.unwrap();
         assert_ne!(runtime_thread, worker_thread);
-        let hash = bounded_hash_password("test-only long passphrase")
+        let hash = bounded_hash_password("test-only long passphrase", PasswordPolicy::default())
             .await
             .unwrap();
         assert!(
@@ -1410,7 +1472,7 @@ mod auth_storage_tests {
         assert_eq!(validate_password_policy(&exact_minimum), Ok(()));
         assert_eq!(
             validate_password_policy(&"a".repeat(MIN_PASSWORD_CHARS - 1)),
-            Err(PasswordPolicyError::TooShort)
+            Err(PasswordPolicyError::TooShort(MIN_PASSWORD_CHARS))
         );
 
         let unicode = "🔐".repeat(MIN_PASSWORD_CHARS);
@@ -1443,6 +1505,43 @@ mod auth_storage_tests {
     }
 
     #[test]
+    fn password_policy_can_strengthen_but_never_weaken_the_defaults() {
+        let policy = PasswordPolicy {
+            min_length: 16,
+            require_uppercase: true,
+            require_lowercase: true,
+            require_digit: true,
+            require_symbol: true,
+        };
+        assert!(policy.check_bounds().is_ok());
+        for min_length in [MIN_PASSWORD_CHARS - 1, MAX_MIN_PASSWORD_CHARS + 1] {
+            assert!(
+                PasswordPolicy {
+                    min_length,
+                    ..policy
+                }
+                .check_bounds()
+                .is_err()
+            );
+        }
+        use PasswordPolicyError::*;
+        for (password, expected) in [
+            ("Ada-1234567890!", TooShort(16)),
+            ("long passphrase1!", MissingUppercase),
+            ("LONG PASSPHRASE1!", MissingLowercase),
+            ("Long passphrase!!", MissingDigit),
+            ("Long passphrase 1", MissingSymbol),
+        ] {
+            assert_eq!(policy.validate(password), Err(expected));
+        }
+        assert_eq!(policy.validate("Ä long phrase 1!"), Ok(()));
+        assert!(serde_json::from_str::<PasswordPolicy>(r#"{"min_length":20}"#).is_err());
+        let mut value = serde_json::to_value(policy).unwrap();
+        value["unknown"] = true.into();
+        assert!(serde_json::from_value::<PasswordPolicy>(value).is_err());
+    }
+
+    #[test]
     fn password_hashing_uses_the_shared_policy_but_legacy_hashes_still_verify() {
         let accepted = "new secure passphrase";
         let hash = hash_password(accepted).unwrap();
@@ -1457,7 +1556,7 @@ mod auth_storage_tests {
         assert!(verify_password("short", &legacy_hash));
         assert_eq!(
             validate_password_policy("short"),
-            Err(PasswordPolicyError::TooShort)
+            Err(PasswordPolicyError::TooShort(MIN_PASSWORD_CHARS))
         );
     }
 
@@ -2195,8 +2294,8 @@ where
     .await
 }
 
-async fn bounded_hash_password(password: &str) -> anyhow::Result<String> {
-    validate_password_policy(password)?;
+async fn bounded_hash_password(password: &str, policy: PasswordPolicy) -> anyhow::Result<String> {
+    policy.validate(password)?;
     let password = password.to_owned();
     password_work(move || hash_password(&password)).await?
 }
@@ -2924,6 +3023,15 @@ impl ConfigDb {
     /// The secret never leaves the process or appears in cursor payloads/logs.
     pub(crate) fn cursor_hmac_secret(&self) -> &[u8] {
         &self.session_hmac_secret
+    }
+
+    pub async fn password_policy(&self) -> anyhow::Result<PasswordPolicy> {
+        let Some(value) = self.get_setting(PASSWORD_POLICY_SETTING).await? else {
+            return Ok(PasswordPolicy::default());
+        };
+        let policy: PasswordPolicy = serde_json::from_str(&value)?;
+        policy.check_bounds().map_err(anyhow::Error::msg)?;
+        Ok(policy)
     }
 
     pub async fn effective_session_policy(&self) -> anyhow::Result<SessionPolicy> {
@@ -4978,7 +5086,8 @@ impl ConfigDb {
             })?;
 
         const ID: &str = "bootstrap-admin";
-        let password_hash = bounded_hash_password(&initial_password).await?;
+        let password_hash =
+            bounded_hash_password(&initial_password, self.password_policy().await?).await?;
         let now = Self::now_str();
         let ver = Self::next_version();
         self.client
@@ -5819,7 +5928,7 @@ impl ConfigDb {
         let _username_guard = self.username_mutation_lock.lock().await;
         self.ensure_username_available(username).await?;
         let id = uuid::Uuid::new_v4().to_string();
-        let password_hash = bounded_hash_password(password).await?;
+        let password_hash = bounded_hash_password(password, self.password_policy().await?).await?;
         let now = Self::now_str();
         let ver = Self::next_version();
         self.client
@@ -5951,7 +6060,8 @@ impl ConfigDb {
             });
         }
 
-        let password_hash = bounded_hash_password(new_password).await?;
+        let password_hash =
+            bounded_hash_password(new_password, self.password_policy().await?).await?;
         let ver = Self::next_version();
         self.client
             .query("INSERT INTO config_users (id, username, password_hash, display_name, tenant_id, role, enabled, auth_provider, external_id, created_at, version, is_deleted) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)")
@@ -12896,6 +13006,55 @@ pub(crate) mod session_tenant_regressions {
     }
 
     #[tokio::test]
+    async fn password_policy_applies_to_local_creation_and_resets_and_fails_closed() {
+        let mock = Mock::new();
+        let db = config(&mock);
+        mock.add(handlers::provide(Vec::<String>::new()));
+        assert_eq!(
+            db.password_policy().await.unwrap(),
+            PasswordPolicy::default()
+        );
+        mock.add(handlers::provide(["{}".to_string()]));
+        assert!(db.password_policy().await.is_err());
+
+        let policy = PasswordPolicy {
+            min_length: 20,
+            ..Default::default()
+        };
+        let value = serde_json::to_string(&policy).unwrap();
+        mock.add(handlers::provide([0_u64]));
+        mock.add(handlers::provide([value.clone()]));
+        let error = db
+            .create_user("alice", "valid by default", "Alice")
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.downcast::<PasswordPolicyError>().unwrap(),
+            PasswordPolicyError::TooShort(20)
+        );
+
+        mock.add(handlers::provide([(
+            "alice".to_string(),
+            "Alice".to_string(),
+            "default".to_string(),
+            "viewer".to_string(),
+            1_u8,
+            "local".to_string(),
+            String::new(),
+            String::new(),
+        )]));
+        mock.add(handlers::provide([value]));
+        let error = db
+            .change_password("id", "valid by default")
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.downcast::<PasswordPolicyError>().unwrap(),
+            PasswordPolicyError::TooShort(20)
+        );
+    }
+
+    #[tokio::test]
     async fn concurrent_default_admin_bootstrap_converges_on_one_row() {
         // SAFETY: no other test reads or writes INITIAL_ADMIN_PASSWORD.
         unsafe { std::env::set_var("INITIAL_ADMIN_PASSWORD", "Bootstrap-Test-Password-9!") };
@@ -12905,6 +13064,7 @@ pub(crate) mod session_tenant_regressions {
             let mock = Mock::new();
             let db = config(&mock);
             mock.add(handlers::provide([0_u64]));
+            mock.add(handlers::provide(Vec::<String>::new()));
             let insert = mock.add(handlers::record_ddl());
             assert_eq!(
                 db.ensure_default_admin().await.unwrap().as_deref(),

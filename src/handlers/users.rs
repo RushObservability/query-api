@@ -7,6 +7,7 @@ use axum::{
 use std::net::SocketAddr;
 
 use crate::AppState;
+use crate::clickhouse_config::PasswordPolicyError;
 use crate::handlers::auth::extract_session_cookie;
 
 #[derive(serde::Deserialize)]
@@ -266,9 +267,7 @@ pub async fn create_user(
         ));
     }
     let password = req.password.clone();
-    if auth_provider == "local"
-        && let Err(error) = crate::clickhouse_config::validate_password_policy(&password)
-    {
+    let reject_password = async |error: PasswordPolicyError| {
         state
             .audit
             .log(
@@ -289,7 +288,12 @@ pub async fn create_user(
                     .context(crate::audit::actor_context_from_headers(&headers)),
             )
             .await;
-        return Err((StatusCode::BAD_REQUEST, error.to_string()));
+        (StatusCode::BAD_REQUEST, error.to_string())
+    };
+    if auth_provider == "local"
+        && let Err(error) = crate::clickhouse_config::validate_password_policy(&password)
+    {
+        return Err(reject_password(error).await);
     }
     if auth_provider != "local" && !password.is_empty() {
         return Err((
@@ -392,15 +396,11 @@ pub async fn create_user(
 
     let id = match create_result {
         Ok(id) => id,
-        Err(error)
-            if error
-                .downcast_ref::<crate::clickhouse_config::PasswordPolicyError>()
-                .is_some() =>
-        {
-            let policy = *error
-                .downcast_ref::<crate::clickhouse_config::PasswordPolicyError>()
-                .expect("guard checked password policy error");
-            return Err((StatusCode::BAD_REQUEST, policy.to_string()));
+        Err(error) if error.is::<PasswordPolicyError>() => {
+            let policy = error
+                .downcast::<PasswordPolicyError>()
+                .expect("checked above");
+            return Err(reject_password(policy).await);
         }
         Err(error)
             if error
@@ -637,7 +637,7 @@ pub async fn change_password(
         ));
     }
 
-    if let Err(error) = crate::clickhouse_config::validate_password_policy(&req.password) {
+    let reject_password = async |error: PasswordPolicyError| {
         state
             .audit
             .log(
@@ -657,7 +657,10 @@ pub async fn change_password(
                     .context(crate::audit::actor_context_from_headers(&headers)),
             )
             .await;
-        return Err((StatusCode::BAD_REQUEST, error.to_string()));
+        (StatusCode::BAD_REQUEST, error.to_string())
+    };
+    if let Err(error) = crate::clickhouse_config::validate_password_policy(&req.password) {
+        return Err(reject_password(error).await);
     }
 
     let (target_username, auth_provider) = state
@@ -839,15 +842,11 @@ pub async fn change_password(
 
     let outcome = match state.config_db.change_password(&id, &req.password).await {
         Ok(outcome) => outcome,
-        Err(error)
-            if error
-                .downcast_ref::<crate::clickhouse_config::PasswordPolicyError>()
-                .is_some() =>
-        {
-            let policy = *error
-                .downcast_ref::<crate::clickhouse_config::PasswordPolicyError>()
-                .expect("guard checked password policy error");
-            return Err((StatusCode::BAD_REQUEST, policy.to_string()));
+        Err(error) if error.is::<PasswordPolicyError>() => {
+            let policy = error
+                .downcast::<PasswordPolicyError>()
+                .expect("checked above");
+            return Err(reject_password(policy).await);
         }
         Err(error) => {
             tracing::error!(%error, "password change failed");

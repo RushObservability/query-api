@@ -10,6 +10,10 @@ use rand::RngExt;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 
+use crate::clickhouse_config::{
+    MAX_MIN_PASSWORD_CHARS, MAX_PASSWORD_BYTES, MIN_PASSWORD_CHARS, PASSWORD_POLICY_SETTING,
+    PasswordPolicy,
+};
 use crate::handlers::users::{require_admin, require_auth};
 use crate::query_governor::{QUERY_LIMITS_SETTING_KEY, QueryGovernorConfig};
 use crate::{AppState, TenantContext};
@@ -1083,6 +1087,68 @@ pub async fn set_query_limits(
     Ok(Json(
         serde_json::json!({ "limits": state.query_governor.config() }),
     ))
+}
+
+fn password_policy_response(policy: PasswordPolicy) -> serde_json::Value {
+    serde_json::json!({
+        "policy": policy,
+        "min_length_floor": MIN_PASSWORD_CHARS,
+        "min_length_ceiling": MAX_MIN_PASSWORD_CHARS,
+        "max_bytes": MAX_PASSWORD_BYTES,
+    })
+}
+
+pub async fn get_password_policy(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    require_auth(&state, &headers).await?;
+    let policy = state
+        .config_db
+        .password_policy()
+        .await
+        .map_err(|error| crate::api_error::internal_legacy("password_policy.read", error))?;
+    Ok(Json(password_policy_response(policy)))
+}
+
+pub async fn set_password_policy(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(policy): Json<PasswordPolicy>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let caller = require_admin(&state, &headers).await?;
+    let event = crate::audit::AuditEvent::new("settings.update", "user")
+        .actor(caller.0, caller.1)
+        .tenant(caller.3)
+        .resource("setting", PASSWORD_POLICY_SETTING)
+        .context(crate::audit::actor_context_from_headers(&headers));
+    if let Err(message) = policy.check_bounds() {
+        state
+            .audit
+            .log(
+                event
+                    .outcome("failure")
+                    .changes(serde_json::json!({"reason": "invalid_min_length"}).to_string()),
+            )
+            .await;
+        return Err((StatusCode::BAD_REQUEST, message));
+    }
+    let before = state
+        .config_db
+        .password_policy()
+        .await
+        .map_err(|error| crate::api_error::internal_legacy("password_policy.read", error))?;
+    let value = serde_json::to_string(&policy)
+        .map_err(|error| crate::api_error::internal_legacy("password_policy.encode", error))?;
+    state
+        .config_db
+        .set_setting(PASSWORD_POLICY_SETTING, &value)
+        .await
+        .map_err(|error| crate::api_error::internal_legacy("password_policy.write", error))?;
+    state.audit.log(event.outcome("success")
+        .changes(serde_json::json!({"key": PASSWORD_POLICY_SETTING, "before": before, "after": policy}).to_string())
+        .description("global password policy updated")).await;
+    Ok(Json(password_policy_response(policy)))
 }
 
 #[derive(Debug, Deserialize)]
