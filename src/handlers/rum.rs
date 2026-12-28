@@ -321,6 +321,18 @@ pub struct RumVitalRow {
 }
 
 #[derive(Debug, serde::Serialize, clickhouse::Row, serde::Deserialize)]
+pub(crate) struct RumAppVitalRow {
+    #[serde(rename = "AppName")]
+    pub app_name: String,
+    #[serde(rename = "VitalName")]
+    pub vital_name: String,
+    pub p75: f64,
+    pub good_pct: f64,
+    pub needs_improvement_pct: f64,
+    pub poor_pct: f64,
+}
+
+#[derive(Debug, serde::Serialize, clickhouse::Row, serde::Deserialize)]
 pub struct RumPageRow {
     #[serde(rename = "PagePath")]
     pub page_path: String,

@@ -37,13 +37,15 @@ const VITAL_STATES: &str = "quantileState(0.75)(VitalValue) AS vital_state, \
 pub(crate) enum Kind {
     Pages,
     Vitals,
+    // Uses the same projection as Vitals, retaining AppName through the final merge.
+    AppVitals,
 }
 
 impl Kind {
     fn name(self) -> &'static str {
         match self {
             Self::Pages => "agg_rum_pages_5m_g256",
-            Self::Vitals => "agg_rum_vitals_1h_g16",
+            Self::Vitals | Self::AppVitals => "agg_rum_vitals_1h_g16",
         }
     }
 
@@ -52,7 +54,7 @@ impl Kind {
         // projection granules avoid decoding unrelated apps/tenants/event types.
         let granularity = match self {
             Self::Pages => 256,
-            Self::Vitals => 16,
+            Self::Vitals | Self::AppVitals => 16,
         };
         format!(
             "{} ({}) WITH SETTINGS (index_granularity = {granularity})",
@@ -67,7 +69,7 @@ impl Kind {
                 "toStartOfInterval(Timestamp, toIntervalMinute(5), 'UTC')",
                 300,
             ),
-            Self::Vitals => (
+            Self::Vitals | Self::AppVitals => (
                 "toStartOfInterval(Timestamp, toIntervalMinute(60), 'UTC')",
                 3600,
             ),
@@ -78,13 +80,14 @@ impl Kind {
         match self {
             Self::Pages => "PagePath",
             Self::Vitals => "VitalName",
+            Self::AppVitals => "AppName, VitalName",
         }
     }
 
     fn states(self) -> &'static str {
         match self {
             Self::Pages => PAGE_STATES,
-            Self::Vitals => VITAL_STATES,
+            Self::Vitals | Self::AppVitals => VITAL_STATES,
         }
     }
 
@@ -101,7 +104,9 @@ impl Kind {
     fn dimensions(self) -> &'static str {
         match self {
             Self::Pages => "tenant_id, AppName, Environment, PagePath",
-            Self::Vitals => "tenant_id, AppName, Environment, EventType, VitalName",
+            Self::Vitals | Self::AppVitals => {
+                "tenant_id, AppName, Environment, EventType, VitalName"
+            }
         }
     }
 
@@ -110,7 +115,9 @@ impl Kind {
         matches!(field.as_str(), "AppName" | "Environment")
             || match self {
                 Self::Pages => field == "PagePath",
-                Self::Vitals => matches!(field.as_str(), "EventType" | "VitalName"),
+                Self::Vitals | Self::AppVitals => {
+                    matches!(field.as_str(), "EventType" | "VitalName")
+                }
             }
     }
 }
@@ -240,7 +247,7 @@ impl RumRollups {
     fn flag(&self, kind: Kind) -> &AtomicBool {
         match kind {
             Kind::Pages => &self.pages,
-            Kind::Vitals => &self.vitals,
+            Kind::Vitals | Kind::AppVitals => &self.vitals,
         }
     }
 
@@ -294,7 +301,7 @@ impl Plan {
 
 fn filters(kind: Kind, req: &RumQueryRequest) -> Vec<Filter> {
     let mut filters = req.filters.clone();
-    if matches!(kind, Kind::Vitals) {
+    if matches!(kind, Kind::Vitals | Kind::AppVitals) {
         filters.push(Filter {
             field: "EventType".into(),
             op: FilterOp::Eq,
@@ -311,7 +318,7 @@ fn full_bucket_window(req: &RumQueryRequest, kind: Kind) -> Option<(i64, i64)> {
     let to = parse_rfc3339(&req.time_range.to).ok()?.unix_timestamp();
     let minimum_span = match kind {
         Kind::Pages => MIN_ROLLUP_SPAN_SECS,
-        Kind::Vitals => 24 * 3600,
+        Kind::Vitals | Kind::AppVitals => 24 * 3600,
     };
     if from < 0 || to > u32::MAX as i64 || to - from < minimum_span {
         return None;
@@ -324,6 +331,7 @@ fn full_bucket_window(req: &RumQueryRequest, kind: Kind) -> Option<(i64, i64)> {
 
 fn raw_sql(kind: Kind, req: &RumQueryRequest, tenant: &str, filters: &[Filter]) -> String {
     let clauses = build_rum_where(filters, &req.time_range.from, &req.time_range.to, tenant);
+    let key = kind.key();
     match kind {
         Kind::Pages => format!(
             "SELECT PagePath, countIf(EventType = 'pageview') AS views, \
@@ -334,12 +342,12 @@ fn raw_sql(kind: Kind, req: &RumQueryRequest, tenant: &str, filters: &[Filter]) 
             clauses.with_where_extra("PagePath != ''").to_sql(),
             req.limit.min(100),
         ),
-        Kind::Vitals => format!(
-            "SELECT VitalName, quantile(0.75)(VitalValue) AS p75, \
+        Kind::Vitals | Kind::AppVitals => format!(
+            "SELECT {key}, quantile(0.75)(VitalValue) AS p75, \
              countIf(VitalRating = 'good') * 100.0 / count() AS good_pct, \
              countIf(VitalRating = 'needs-improvement') * 100.0 / count() AS needs_improvement_pct, \
              countIf(VitalRating = 'poor') * 100.0 / count() AS poor_pct \
-             FROM rum {} GROUP BY VitalName ORDER BY VitalName",
+             FROM rum {} GROUP BY {key} ORDER BY {key}",
             clauses.to_sql(),
         ),
     }
@@ -391,12 +399,12 @@ fn rollup_sql(
     );
     let merged = match kind {
         Kind::Pages => {
-            "PagePath, countIfMerge(views_state) AS views, \
+            "countIfMerge(views_state) AS views, \
             uniqExactMerge(sessions_state) AS unique_sessions, \
             avgIfMerge(load_state) AS avg_load_ms, countIfMerge(errors_state) AS error_count"
         }
-        Kind::Vitals => {
-            "VitalName, quantileMerge(0.75)(vital_state) AS p75, \
+        Kind::Vitals | Kind::AppVitals => {
+            "quantileMerge(0.75)(vital_state) AS p75, \
             countIfMerge(good_state) * 100.0 / countMerge(total_state) AS good_pct, \
             countIfMerge(needs_state) * 100.0 / countMerge(total_state) AS needs_improvement_pct, \
             countIfMerge(poor_state) * 100.0 / countMerge(total_state) AS poor_pct"
@@ -404,10 +412,10 @@ fn rollup_sql(
     };
     let order = match kind {
         Kind::Pages => format!("ORDER BY views DESC LIMIT {}", req.limit.min(100)),
-        Kind::Vitals => "ORDER BY VitalName".into(),
+        Kind::Vitals | Kind::AppVitals => format!("ORDER BY {key}"),
     };
     format!(
-        "SELECT {merged} FROM ({interior} UNION ALL {head} UNION ALL {tail}) GROUP BY {key} {order}"
+        "SELECT {key}, {merged} FROM ({interior} UNION ALL {head} UNION ALL {tail}) GROUP BY {key} {order}"
     )
 }
 
@@ -432,7 +440,7 @@ fn density_sql(kind: Kind, tenant: &str, filters: &[Filter], from: i64, to: i64)
     // aggregation to justify the three branches and smaller projection granules.
     let (minimum_events, per_bucket) = match kind {
         Kind::Pages => (500_000, 64),
-        Kind::Vitals => (0, 4 * 8192),
+        Kind::Vitals | Kind::AppVitals => (0, 4 * 8192),
     };
     format!(
         "SELECT toUInt8(count() > 0 AND sum(samples) >= {minimum_events} AND sum(samples) >= {per_bucket} * count()) \

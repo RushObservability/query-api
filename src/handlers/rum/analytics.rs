@@ -6,7 +6,7 @@ use clickhouse::Row;
 use serde::{Deserialize, Serialize};
 
 use super::sessions::{BOUNCED, PER_SESSION, SessionStats, fetch_session_stats, session_clauses};
-use super::{RumAppQuery, RumVitalRow, build_rum_where, query_failed};
+use super::{RumAppQuery, RumAppVitalRow, RumVitalRow, build_rum_where, query_failed};
 use crate::models::query::{Filter, FilterOp};
 use crate::query_builder::{ERROR_SPAN, QueryClauses, escape_string_literal, sanitize_datetime};
 use crate::timestamps::{TimestampExt, parse_rfc3339};
@@ -204,8 +204,8 @@ fn vitals_sql(clauses: &QueryClauses, percentile: u8, by_page: bool, limit: u64)
 }
 
 /// POST /api/v1/rum/vitals — web vitals. Without `group_by`/`percentile` this
-/// is the p75 rollup read; `group_by: "page_path"` and `percentile` (75, 90
-/// or 99) return `value` rows instead.
+/// is the p75 rollup read. Grouping by app_name adds AppName to each p75 row
+/// for apps with matching web vitals. Page grouping or p90/p99 return value rows.
 pub async fn vitals(
     State(state): State<AppState>,
     Extension(tenant): Extension<TenantContext>,
@@ -218,13 +218,39 @@ pub async fn vitals(
             "percentile must be 75, 90 or 99".into(),
         ));
     }
+    let query = req.base.scoped();
+    let tenant_id = &tenant.tenant_id;
     let by_page = match req.group_by.as_deref() {
         None => false,
         Some("page_path") => true,
-        Some(_) => return Err((StatusCode::BAD_REQUEST, "group_by must be page_path".into())),
+        Some("app_name") => {
+            if percentile != 75 {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "app_name grouping requires p75".into(),
+                ));
+            }
+            let rows = state
+                .rum_rollups
+                .fetch_all::<RumAppVitalRow>(
+                    crate::rum_rollup::Kind::AppVitals,
+                    &query,
+                    tenant_id,
+                    &state.ch,
+                )
+                .await
+                .map_err(query_failed("vitals"))?;
+            return Ok(Json(
+                serde_json::json!({ "vitals": rows, "percentile": 75 }),
+            ));
+        }
+        Some(_) => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "group_by must be page_path or app_name".into(),
+            ));
+        }
     };
-    let query = req.base.scoped();
-    let tenant_id = &tenant.tenant_id;
     if percentile == 75 && !by_page {
         let rows = state
             .rum_rollups
