@@ -959,7 +959,8 @@ fn query_workload_for_request(req: &Request) -> Option<WorkloadClass> {
         || path == "/api/v1/insights"
         || path == "/api/v1/usage"
         || path.starts_with("/api/v1/usage/cardinality/")
-        || path.starts_with("/api/v1/anomaly-events/") && path.ends_with("/correlations");
+        || path.starts_with("/api/v1/anomaly-events/")
+            && (path.ends_with("/correlations") || path.ends_with("/evidence"));
     if !managed {
         return None;
     }
@@ -4122,6 +4123,10 @@ async fn main() -> anyhow::Result<()> {
             get(handlers::anomalies::get_event_correlations),
         )
         .route(
+            "/api/v1/anomaly-events/{event_id}/evidence",
+            post(handlers::anomalies::event_evidence),
+        )
+        .route(
             "/api/v1/anomaly-events/{event_id}/analyze",
             post(handlers::anomalies::analyze_anomaly_event),
         )
@@ -5456,6 +5461,7 @@ mod tenant_auth_tests {
             (Method::GET, "/api/v1/usage"),
             (Method::GET, "/api/v1/usage/cardinality/http_requests_total"),
             (Method::GET, "/api/v1/anomaly-events/e-1/correlations"),
+            (Method::POST, "/api/v1/anomaly-events/e-1/evidence"),
         ] {
             let request = Request::builder()
                 .method(method)

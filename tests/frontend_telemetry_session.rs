@@ -268,6 +268,127 @@ async fn check_service_detail(
     Ok(())
 }
 
+async fn check_anomaly_evidence(
+    client: &Client,
+    base: &str,
+    clickhouse: &str,
+    viewer: &str,
+) -> Result<()> {
+    let db = clickhouse::Client::default().with_url(clickhouse);
+    let now = time::OffsetDateTime::now_utc();
+    let at = now.format(&time::format_description::well_known::Rfc3339)?;
+    db.query(
+        r#"INSERT INTO config_anomaly_events (id, tenant_id, metric, created_at)
+           VALUES ('errors','default','requests_total{status_code="502"}',?),
+                  ('private','frontend-other','requests_total{status_code="502"}',?),
+                  ('cpu','default','cpu',?)"#,
+    )
+    .bind(&at)
+    .bind(&at)
+    .bind(&at)
+    .execute()
+    .await?;
+
+    // The quiet service is older than every busy row, at the inclusive window edge.
+    let quiet = "shop.v2?'s";
+    let ts = now.unix_timestamp();
+    for (table, columns, fields) in [
+        (
+            "logs",
+            "Timestamp, ServiceName, TraceId, Body",
+            "'evidence'",
+        ),
+        (
+            "spans",
+            "timestamp, service_name, trace_id, http_status_code, event_names, event_timestamps, event_attributes",
+            "502, ['exception'], [at], ['{}']",
+        ),
+    ] {
+        db.query(&format!(
+            "INSERT INTO observability.{table} (tenant_id, {columns})
+             WITH toDateTime({ts}) - number AS at
+             SELECT 'default', at, 'busy', toString(number), {fields} FROM numbers(105)"
+        ))
+        .execute()
+        .await?;
+        db.query(&format!(
+            "INSERT INTO observability.{table} (tenant_id, {columns})
+             WITH toDateTime({ts} + delta) AS at
+             SELECT tenant, at, if(name = 'quiet', ?, name), trace, {fields} FROM values(
+                'tenant String, delta Int64, name String, trace String',
+                ('default', -300, 'quiet', 'edge'),
+                ('default', -301, 'quiet', 'old'),
+                ('default', 301, 'quiet', 'future'),
+                ('default', 0, 'excluded', 'unselected'),
+                ('frontend-other', 0, 'quiet', 'foreign'))"
+        ))
+        .bind(quiet)
+        .execute()
+        .await?;
+    }
+    db.query("INSERT INTO observability.spans (tenant_id, timestamp, service_name, trace_id, http_status_code)
+              VALUES ('default', ?, ?, 'wrong-code', 500)")
+        .bind(ts).bind(quiet).execute().await?;
+    let post = |id: &str| {
+        client
+            .post(format!("{base}/api/v1/anomaly-events/{id}/evidence"))
+            .header(header::ORIGIN, base)
+            .json(&json!({"services": ["busy", quiet]}))
+    };
+    assert_eq!(
+        post("errors").send().await?.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let read = |id: &str| post(id).header(header::COOKIE, viewer);
+    assert_eq!(
+        read("private").send().await?.status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        read("errors")
+            .header("x-rush-tenant", "frontend-other")
+            .send()
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let empty = read("cpu")
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<Value>()
+        .await?;
+    assert_eq!(
+        empty,
+        json!({"logs": [], "spans": [], "meta": {"partial": false}})
+    );
+    let result = read("errors")
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<Value>()
+        .await?;
+    assert_eq!(result["meta"]["partial"], false);
+    for (signal, service, trace) in [
+        ("logs", "ServiceName", "TraceId"),
+        ("spans", "service_name", "trace_id"),
+    ] {
+        let rows = result[signal].as_array().context("missing evidence")?;
+        assert_eq!(rows.len(), 101);
+        assert_eq!(rows[0][trace], "0");
+        assert_eq!(rows[99][trace], "99");
+        assert_eq!(rows[100][trace], "edge");
+        assert_eq!(rows[100][service], quiet);
+    }
+    assert_eq!(result["logs"][0]["Body"], "evidence");
+    assert_eq!(result["spans"][0]["event_names"], json!(["exception"]));
+    assert_eq!(
+        result["spans"][0]["event_timestamps"][0],
+        ts * 1_000_000_000
+    );
+    Ok(())
+}
+
 async fn check_app_vitals(
     client: &Client,
     base: &str,
@@ -669,6 +790,7 @@ async fn session_cookie_delivery_preserves_general_ingest_isolation() -> Result<
         assert_eq!(attrs["duration_ms_sum"], 42);
     }
     check_service_detail(&client, &base, &clickhouse, &viewer_cookie).await?;
+    check_anomaly_evidence(&client, &base, &clickhouse, &viewer_cookie).await?;
     check_app_vitals(&client, &base, &clickhouse, &viewer_cookie).await?;
     // Both sessions can read the saved rules, but only admins can change them.
     let policy_url = format!("{base}/api/v1/settings/password-policy");
