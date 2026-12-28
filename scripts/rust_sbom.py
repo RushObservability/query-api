@@ -6,6 +6,7 @@ import subprocess
 import tomllib
 from pathlib import Path
 from urllib.parse import quote
+from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parents[1]
 TARGETS = {"amd64": "x86_64-unknown-linux-gnu", "arm64": "aarch64-unknown-linux-gnu"}
@@ -59,7 +60,9 @@ def inventory(version, target, packages, tree):
 
     if not components:
         raise ValueError("No Rust dependencies found")
+    # actions/attest uses the serial number to recognize CycloneDX documents.
     return {"bomFormat": "CycloneDX", "specVersion": "1.6", "version": 1,
+            "serialNumber": uuid4().urn,
             "metadata": {"component": app},
             "components": [components[key] for key in sorted(components)],
             "dependencies": [{"ref": key, "dependsOn": sorted(edges[key])} for key in sorted(edges)]}
