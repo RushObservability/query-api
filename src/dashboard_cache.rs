@@ -353,7 +353,10 @@ fn eligible(req: &Request) -> Option<bool> {
     {
         return None;
     }
-    if matches!(req.uri().path(), "/api/v1/rum/pages" | "/api/v1/rum/vitals") {
+    if matches!(
+        req.uri().path(),
+        "/api/v1/rum/pages" | "/api/v1/rum/vitals" | "/api/v1/rum/analytics/batch"
+    ) {
         return Some(false);
     }
     if !dashboard {
