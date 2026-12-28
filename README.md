@@ -210,6 +210,11 @@ to API-key source networks and `RUSH_TRUSTED_PROXY_CIDRS`.
 | `RUSH_SPOOL_DIR` · `RUSH_SPOOL_MAX_BYTES` | `./data/spool` · 2 GiB | durable ingest spool |
 | `RUSH_BUFFER_BACKEND` | `disk` | `disk` or shared `object_store` |
 | `RUSH_BUFFER_REQUIRE_OBJECT_STORE` | `false` | refuse unsafe fallback to disk |
+| `RUSH_BUFFER_S3_BUCKET` | _(required for `object_store`)_ | bucket for the shared buffer |
+| `RUSH_BUFFER_S3_PREFIX` | `ingest/` | object prefix for the shared buffer |
+| `RUSH_BUFFER_S3_ENDPOINT` | `AWS_ENDPOINT_URL_S3`, then `AWS_ENDPOINT_URL`, then AWS S3 | endpoint of MinIO or another S3-compatible store; the `AWS_*` values apply only without static `RUSH_BUFFER_S3_*` keys; production requires HTTPS |
+| `RUSH_BUFFER_S3_REGION` | `AWS_REGION`, then `us-east-1` | bucket region; `AWS_REGION` applies only without static `RUSH_BUFFER_S3_*` keys |
+| `RUSH_BUFFER_S3_ACCESS_KEY` / `RUSH_BUFFER_S3_SECRET_KEY` | _(unset)_ | static keys; set both, or neither to use AWS credentials from the environment. One key alone stops startup. See [Buffer credentials](#buffer-credentials) |
 | `RUSH_EXPECTED_QUERY_API_REPLICAS` | `1` | deployment contract for HA buffering |
 | `RUSH_RUN_REPLAYER` | `true` | set `false` on HA API replicas |
 | `RUSH_DRAIN_WORKER_ONLY` | `false` | run one shared-buffer drain worker |
@@ -218,6 +223,49 @@ to API-key source networks and `RUSH_TRUSTED_PROXY_CIDRS`.
 | `RUSH_SHUTDOWN_TOKEN` | _(empty)_ | when set, every `POST /shutdown` caller, loopback included, must send it in `X-Rush-Shutdown-Token`; set it when a same-pod proxy forwards outside traffic from loopback |
 | `RUSH_RUNTIME_METRICS_INTERVAL_SECS` | `15` | process/runtime metric sampling interval |
 | `RUST_LOG` | _(unset)_ | tracing filter, for example `rush_api=info` |
+
+### Buffer credentials
+
+With `RUSH_BUFFER_BACKEND=object_store`, the buffer uses the first credential
+source in this list that is configured:
+
+1. Static keys: `RUSH_BUFFER_S3_ACCESS_KEY` and `RUSH_BUFFER_S3_SECRET_KEY`. Use
+   these for MinIO. The buffer then ignores all `AWS_*` variables.
+2. AWS keys: `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, with an optional
+   `AWS_SESSION_TOKEN`.
+3. IAM Roles for Service Accounts (IRSA): `AWS_WEB_IDENTITY_TOKEN_FILE` and
+   `AWS_ROLE_ARN`.
+4. ECS task role: `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI`.
+5. EKS Pod Identity: `AWS_CONTAINER_CREDENTIALS_FULL_URI` and
+   `AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE`.
+6. EC2 instance metadata.
+
+EKS sets the variables for IRSA and Pod Identity in the pod. Do not set static
+keys there, because they come first. The role needs `s3:ListBucket` on the bucket
+and `s3:GetObject`, `s3:PutObject`, and `s3:DeleteObject` on the prefix.
+
+- An empty key counts as unset. A key without its partner stops startup, and a
+  `RUSH_BUFFER_S3_*` key does not combine with an `AWS_*` key.
+- If no source gives credentials within 30 seconds, the buffer does not start. A
+  single replica then uses the disk spool, unless
+  `RUSH_BUFFER_REQUIRE_OBJECT_STORE=true`. Other deployments stop.
+- IRSA and Pod Identity each need both of their variables. If one is missing, the
+  API logs a warning at startup and the buffer uses the next source. That source
+  can be the role of the EC2 node.
+- Without static keys, the buffer also obeys other `AWS_*` settings, for example
+  `AWS_ENDPOINT_URL` and `AWS_PROXY_URL`. The `RUSH_BUFFER_S3_*` bucket, endpoint,
+  and region come first.
+- Sources 4 to 6 use plain HTTP. If `HTTP_PROXY` or `ALL_PROXY` is set, these
+  requests go through the proxy, which can then read the tokens and the temporary
+  keys. Add the address of the source to `NO_PROXY`:
+  - ECS: `169.254.170.2`
+  - EKS Pod Identity: `169.254.170.23`, or `fd00:ec2::23` in an IPv6 cluster. Do
+    not put brackets around the IPv6 address.
+  - EC2 instance metadata: `169.254.169.254`
+- If you set `AWS_PROXY_URL`, `NO_PROXY` has no effect on the buffer. Put the
+  addresses in `AWS_PROXY_EXCLUDES`.
+- Export jobs also read the `RUSH_BUFFER_S3_*` variables, but they do not ignore
+  empty keys. To use a role for exports, remove the key variables.
 
 ## Part of Rush
 

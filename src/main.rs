@@ -2754,22 +2754,27 @@ use axum::extract::State;
 
 /// Build the object-store ingest buffer from `RUSH_BUFFER_S3_*` env (reuses the
 /// standard S3/MinIO settings). Returns an error if required vars are missing so
-/// the caller can fall back to disk.
-async fn build_object_store_buffer(max_bytes: u64) -> anyhow::Result<IngestBuffer> {
+/// the caller can fall back to disk. The caller parses the credentials at
+/// startup, because the fallback must not hide an incomplete key pair.
+async fn build_object_store_buffer(
+    max_bytes: u64,
+    credentials: &rush_api::object_store_spool::BufferCredentials,
+) -> anyhow::Result<IngestBuffer> {
     let endpoint = std::env::var("RUSH_BUFFER_S3_ENDPOINT").unwrap_or_default();
     let bucket = std::env::var("RUSH_BUFFER_S3_BUCKET").map_err(|_| {
         anyhow::anyhow!("RUSH_BUFFER_S3_BUCKET is required for object_store backend")
     })?;
     let prefix = std::env::var("RUSH_BUFFER_S3_PREFIX").unwrap_or_else(|_| "ingest/".to_string());
-    let region = std::env::var("RUSH_BUFFER_S3_REGION").unwrap_or_else(|_| "us-east-1".to_string());
-    let access = std::env::var("RUSH_BUFFER_S3_ACCESS_KEY")
-        .or_else(|_| std::env::var("AWS_ACCESS_KEY_ID"))
-        .unwrap_or_default();
-    let secret = std::env::var("RUSH_BUFFER_S3_SECRET_KEY")
-        .or_else(|_| std::env::var("AWS_SECRET_ACCESS_KEY"))
-        .unwrap_or_default();
+    let region = std::env::var("RUSH_BUFFER_S3_REGION")
+        .ok()
+        .filter(|region| !region.trim().is_empty());
     let s = rush_api::object_store_spool::ObjectStoreSpool::open_s3(
-        &endpoint, &bucket, &prefix, &region, &access, &secret, max_bytes,
+        &endpoint,
+        &bucket,
+        &prefix,
+        region.as_deref(),
+        credentials,
+        max_bytes,
     )
     .await?;
     Ok(IngestBuffer::ObjectStore(s))
@@ -2860,6 +2865,21 @@ async fn main() -> anyhow::Result<()> {
     }
     let listen_address = rush_api::listen::api_address_from_env()
         .map_err(|error| anyhow::anyhow!("invalid listen configuration: {error}"))?;
+    let backend = std::env::var("RUSH_BUFFER_BACKEND").unwrap_or_else(|_| "disk".to_string());
+    // Check the keys here: the export store reads the same variables, and the
+    // disk fallback below would hide an incomplete pair.
+    let buffer_credentials = (backend == "object_store")
+        .then(rush_api::object_store_spool::BufferCredentials::from_env)
+        .transpose()
+        .map_err(|error| anyhow::anyhow!("invalid object-store buffer configuration: {error}"))?;
+    for (set, missing) in buffer_credentials
+        .iter()
+        .flat_map(|credentials| credentials.incomplete_identities())
+    {
+        tracing::warn!(
+            "{set} is set but {missing} is missing or empty; the object-store buffer ignores this AWS identity and uses the next credential source, which can be the EC2 node role"
+        );
+    }
 
     let clickhouse_url = std::env::var("CLICKHOUSE_URL")
         .unwrap_or_else(|_| rush_api::clickhouse_client::DEFAULT_URL.to_string());
@@ -3409,7 +3429,6 @@ async fn main() -> anyhow::Result<()> {
     let require_object_store = std::env::var("RUSH_BUFFER_REQUIRE_OBJECT_STORE")
         .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes"))
         .unwrap_or(false);
-    let backend = std::env::var("RUSH_BUFFER_BACKEND").unwrap_or_else(|_| "disk".to_string());
     let shutdown_controller = rush_api::shutdown::ShutdownController::new();
 
     // Validate the deployment contract before starting engines. For an HA
@@ -3552,10 +3571,13 @@ async fn main() -> anyhow::Result<()> {
     // Backend selection. Disk is the default and needs no object store. The
     // object-store backend is opt-in via RUSH_BUFFER_BACKEND=object_store; a
     // single-replica deployment may fall back to disk, while HA must fail closed.
-    let (buffer, effective_backend) = if backend == "object_store" {
-        match build_object_store_buffer(spool_max_bytes).await {
+    let (buffer, effective_backend) = if let Some(credentials) = &buffer_credentials {
+        match build_object_store_buffer(spool_max_bytes, credentials).await {
             Ok(b) => {
-                tracing::info!("ingest buffer backend: object_store");
+                tracing::info!(
+                    credentials = credentials.mode(),
+                    "ingest buffer backend: object_store"
+                );
                 (std::sync::Arc::new(b), "object_store")
             }
             Err(e) => {
