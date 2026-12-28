@@ -3854,6 +3854,8 @@ async fn main() -> anyhow::Result<()> {
         // Service catalog
         .route("/api/v1/services", get(handlers::services::list_services))
         .route("/api/v1/services/graph", get(handlers::services::service_graph))
+        .route("/api/v1/services/signals", get(handlers::services::service_signals))
+        .route("/api/v1/services/overview", get(handlers::services::service_overview))
         .route("/api/v1/services/time-breakdown", get(handlers::services::service_time_breakdown))
         .route("/api/v1/services/tag-breakdown", get(handlers::services::service_tag_breakdown))
         .route("/api/v1/services/time-breakdown/timeseries", get(handlers::services::service_time_breakdown_timeseries))

@@ -331,6 +331,7 @@ fn eligible(req: &Request) -> Option<bool> {
         && matches!(
             req.uri().path(),
             "/api/v1/services/graph"
+                | "/api/v1/services/overview"
                 | "/api/v1/services/time-breakdown"
                 | "/api/v1/services/time-breakdown/timeseries"
                 | "/api/v1/services/latency-histogram"
