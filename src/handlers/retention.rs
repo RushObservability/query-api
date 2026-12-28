@@ -212,11 +212,22 @@ pub struct SetRetentionRequest {
     pub logs_days: Option<i32>,
 }
 
-#[derive(serde::Serialize)]
+#[derive(Default, serde::Serialize)]
 pub struct TenantRetentionResponse {
     pub metrics_days: Option<i32>,
     pub traces_days: Option<i32>,
     pub logs_days: Option<i32>,
+}
+
+impl TenantRetentionResponse {
+    pub(super) fn set(&mut self, signal: &str, days: i32) {
+        match signal {
+            "metrics" => self.metrics_days = Some(days),
+            "traces" => self.traces_days = Some(days),
+            "logs" => self.logs_days = Some(days),
+            _ => {}
+        }
+    }
 }
 
 /// GET /api/v1/tenants/{id}/retention
@@ -247,19 +258,9 @@ pub async fn get_tenant_retention(
             (StatusCode::INTERNAL_SERVER_ERROR, "internal error".into())
         })?;
 
-    let mut resp = TenantRetentionResponse {
-        metrics_days: None,
-        traces_days: None,
-        logs_days: None,
-    };
-
+    let mut resp = TenantRetentionResponse::default();
     for (signal, days) in overrides {
-        match signal.as_str() {
-            "metrics" => resp.metrics_days = Some(days),
-            "traces" => resp.traces_days = Some(days),
-            "logs" => resp.logs_days = Some(days),
-            _ => {}
-        }
+        resp.set(&signal, days);
     }
 
     Ok(Json(resp))

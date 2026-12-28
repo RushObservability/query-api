@@ -1,6 +1,6 @@
 use axum::{
     Json,
-    extract::{ConnectInfo, Path, State},
+    extract::{ConnectInfo, Path, Query, State},
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
 };
@@ -40,6 +40,8 @@ pub struct UserResponse {
     pub tenant_id: String,
     pub enabled: bool,
     pub created_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group_ids: Option<Vec<String>>,
 }
 
 /// Extract the calling user from the session cookie.
@@ -215,22 +217,50 @@ fn user_response(row: (String, String, String, String, bool, String)) -> UserRes
         tenant_id: row.3,
         enabled: row.4,
         created_at: row.5,
+        group_ids: None,
     }
 }
 
-/// GET /api/v1/users
+#[derive(serde::Deserialize)]
+pub struct ListUsers {
+    #[serde(default)]
+    pub include_groups: bool,
+}
+
+/// GET /api/v1/users?include_groups=true
 pub async fn list_users(
     State(state): State<AppState>,
     headers: HeaderMap,
+    Query(params): Query<ListUsers>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
-    require_admin(&state, &headers).await?;
+    let caller = require_admin(&state, &headers).await?;
 
     let rows = state.config_db.list_users().await.map_err(|e| {
         tracing::error!(error = %e, "internal error");
         (StatusCode::INTERNAL_SERVER_ERROR, "internal error".into())
     })?;
 
-    let users: Vec<UserResponse> = rows.into_iter().map(user_response).collect();
+    let mut users: Vec<UserResponse> = rows.into_iter().map(user_response).collect();
+    if params.include_groups {
+        let mut memberships = state.config_db.list_user_memberships().await.map_err(|e| {
+            tracing::error!(error = %e, "could not load user memberships");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal error".into())
+        })?;
+        for user in &mut users {
+            user.group_ids = Some(memberships.remove(&user.id).unwrap_or_default());
+        }
+        state
+            .audit
+            .log(
+                crate::audit::AuditEvent::new("user.group_membership_read", "user")
+                    .actor(caller.0, caller.1)
+                    .tenant(caller.3)
+                    .resource("user_directory", "all")
+                    .changes(serde_json::json!({ "user_count": users.len() }).to_string())
+                    .context(crate::audit::actor_context_from_headers(&headers)),
+            )
+            .await;
+    }
 
     Ok(Json(serde_json::json!({ "users": users })))
 }

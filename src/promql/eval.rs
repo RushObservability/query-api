@@ -101,6 +101,77 @@ pub async fn evaluate_range_query(
     .await
 }
 
+/// A card needs one stable series per metric. Pick it in ClickHouse before
+/// returning samples, then use the same lookback and counter resets as PromQL.
+pub(crate) async fn metric_previews(
+    ch: &Client,
+    tenant: &str,
+    names: &[String],
+    start: i64,
+    end: i64,
+) -> Result<Vec<TimeSeries>, String> {
+    #[derive(clickhouse::Row, serde::Deserialize)]
+    struct Sample {
+        name: String,
+        ts_ms: i64,
+        value: f64,
+    }
+    let lookback = prom_lookback_secs();
+    let steps = generate_steps(
+        start as f64,
+        end as f64,
+        ((end - start) as f64 / 60.0).max(1.0),
+    )?;
+    let mut rows = crate::tenant_query(
+        ch,
+        "SELECT MetricName AS name, toUnixTimestamp64Milli(TimeUnix) AS ts_ms, Value AS value
+         FROM (
+           SELECT tenant_id, MetricName, ServiceName, Attributes, TimeUnix, Value FROM metrics_gauge
+           UNION ALL
+           SELECT tenant_id, MetricName, ServiceName, Attributes, TimeUnix, Value FROM metrics_sum
+         )
+         WHERE tenant_id = ? AND MetricName IN ?
+           AND TimeUnix BETWEEN toDateTime64(?, 9) AND toDateTime64(?, 9)
+         QUALIFY dense_rank() OVER (PARTITION BY MetricName ORDER BY ServiceName, Attributes) = 1
+         ORDER BY MetricName, TimeUnix",
+        tenant,
+    )
+    .bind(tenant)
+    .bind(names)
+    .bind(start.saturating_sub(lookback.max(300.0).ceil() as i64))
+    .bind(end)
+    .fetch::<Sample>()
+    .map_err(metrics_query_error)?;
+    let mut raw = BTreeMap::<String, Vec<(f64, f64)>>::new();
+    while let Some(row) = rows.next().await.map_err(metrics_query_error)? {
+        raw.entry(row.name)
+            .or_default()
+            .push((row.ts_ms as f64 / 1000.0, row.value));
+    }
+    let mut gauges = Vec::new();
+    let mut counters = Vec::new();
+    for (name, samples) in raw {
+        // Match MetricsExplore.suggestedQuery, including dotted OTLP names.
+        let counter = ["_total", "_count", "_bucket", "_sum"]
+            .iter()
+            .any(|suffix| name.ends_with(suffix));
+        let series = TimeSeries {
+            labels: BTreeMap::from([("__name__".into(), name)]),
+            samples,
+        };
+        if counter {
+            counters.push(series)
+        } else {
+            gauges.push(series)
+        }
+    }
+    let mut results = step_align_series(gauges, &steps, lookback);
+    results.extend(
+        evaluate_range_at_steps(&counters, types::RangeFunc::Rate, 300.0, &steps, None).await,
+    );
+    Ok(results)
+}
+
 /// Parse a query that fits the size, operator, selector and depth caps.
 fn parse_query(query: &str) -> Result<Expr, String> {
     if query.len() > MAX_QUERY_BYTES {
@@ -820,7 +891,6 @@ fn rows_to_series(gauge_rows: &[MetricSample], sum_rows: &[MetricSample]) -> Vec
 ///
 /// Executable reference for the SQL-side bucketing (see `query_clickhouse`); tests pin
 /// the SQL bucket-index formula against this function.
-#[cfg_attr(not(test), allow(dead_code))]
 fn step_align_series(
     series: Vec<TimeSeries>,
     step_timestamps: &[f64],

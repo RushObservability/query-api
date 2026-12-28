@@ -3814,6 +3814,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/v1/query/count", post(handlers::query::count_query))
         .route("/api/v1/query/group", post(handlers::query::group_query))
         .route("/api/v1/query/timeseries", post(handlers::query::timeseries_query))
+        .route("/api/v1/query/metric-previews", post(handlers::metrics::metric_previews))
         .route("/api/v1/query/scatter", post(handlers::dashboard_panels::scatter))
         .route("/api/v1/explore/search", post(handlers::explore::search))
         .route("/api/v1/explore/diagnose", post(handlers::query_diagnostics::diagnose))
