@@ -1,3 +1,4 @@
+use crate::storage::queries::anomalies::{correlation_logs_sql, service_buckets};
 use crate::timestamps::{TimestampExt, parse_rfc3339};
 use axum::{
     Extension, Json,
@@ -32,36 +33,6 @@ async fn load_event(
         .await
         .map_err(|e| crate::api_error::internal_legacy("anomalies", e))?
         .ok_or_else(|| (StatusCode::NOT_FOUND, "anomaly event not found".to_string()))
-}
-
-/// Recent logs of the correlated services. `from`/`to` are formatted
-/// `YYYY-MM-DD HH:MM:SS` times and `services` are already quoted literals.
-/// `Timestamp` is not in the logs primary key, so the key columns bound the
-/// read to the window instead of every partition.
-fn correlation_logs_sql(
-    escaped_tenant: &str,
-    from: &str,
-    to: &str,
-    services: &[String],
-    limit: u32,
-) -> String {
-    format!(
-        "SELECT toString(Timestamp) as timestamp, \
-                ServiceName as service_name, \
-                SeverityText as severity_text, \
-                Body as body, \
-                TraceId as trace_id \
-         FROM logs \
-         WHERE tenant_id = '{escaped_tenant}' \
-           AND TimestampDate >= toDate('{from}') AND TimestampDate <= toDate('{to}') \
-           AND TimestampTime >= toDateTime('{from}') AND TimestampTime <= toDateTime('{to}') \
-           AND Timestamp >= parseDateTimeBestEffort('{from}') \
-           AND Timestamp <= parseDateTimeBestEffort('{to}') \
-           AND ServiceName IN ({}) \
-         ORDER BY Timestamp DESC \
-         LIMIT {limit}",
-        services.join(", ")
-    )
 }
 
 pub async fn analyze_anomaly_event(
@@ -128,18 +99,7 @@ pub async fn analyze_anomaly_event(
                 let to_str = to.clickhouse_seconds();
 
                 // Service breakdown
-                let svc_query = format!(
-                    "SELECT service_name, \
-                            toString(toStartOfInterval(timestamp, INTERVAL 1 MINUTE)) as bucket, \
-                            count() as count \
-                     FROM spans \
-                     WHERE tenant_id = '{escaped_tenant}' \
-                       AND timestamp >= '{}' AND timestamp <= '{}' \
-                       AND http_status_code = {} \
-                     GROUP BY service_name, bucket \
-                     ORDER BY service_name, bucket",
-                    from_str, to_str, status_code
-                );
+                let svc_query = service_buckets(&escaped_tenant, &from_str, &to_str, status_code);
 
                 if let Ok(rows) = crate::tenant_query(&state.ch, &svc_query, tenant_id)
                     .fetch_all::<CorrelatedBucket>()
@@ -586,18 +546,7 @@ pub async fn get_event_correlations(
     };
 
     // 4. ClickHouse query — service breakdown with 1-minute buckets
-    let bucket_query = format!(
-        "SELECT service_name, \
-                toString(toStartOfInterval(timestamp, INTERVAL 1 MINUTE)) as bucket, \
-                count() as count \
-         FROM spans \
-         WHERE tenant_id = '{escaped_tenant}' \
-           AND timestamp >= '{}' AND timestamp <= '{}' \
-           AND http_status_code = {} \
-         GROUP BY service_name, bucket \
-         ORDER BY service_name, bucket",
-        from_str, to_str, status_code
-    );
+    let bucket_query = service_buckets(&escaped_tenant, &from_str, &to_str, status_code);
 
     let bucket_rows: Vec<CorrelatedBucket> =
         crate::tenant_query(&state.ch, &bucket_query, tenant_id)

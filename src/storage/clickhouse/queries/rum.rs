@@ -355,7 +355,7 @@ pub struct RumPageRow {
 /// serde_json::to_string solely to count bytes.
 /// Whether RUM is enabled (admin toggle in Settings → General). Defaults ON;
 /// only an explicit "false" disables it. Gates both RUM ingest endpoints.
-pub(super) async fn rum_enabled(state: &AppState) -> bool {
+pub(crate) async fn rum_enabled(state: &AppState) -> bool {
     if let Some(enabled) = cached_rum_enabled(std::time::Instant::now()) {
         return enabled;
     }
@@ -598,8 +598,8 @@ fn inflate<'a>(
     encoding: &str,
     body: &'a [u8],
 ) -> Result<Cow<'a, [u8]>, (StatusCode, String)> {
-    if super::dd_common::is_compressed_encoding(encoding) {
-        return super::dd_common::decompress_body_sync(
+    if crate::handlers::dd_common::is_compressed_encoding(encoding) {
+        return crate::handlers::dd_common::decompress_body_sync(
             limits,
             "rum",
             "invalid compressed RUM payload",
@@ -691,7 +691,7 @@ fn check_meta_fan_out(
 }
 
 /// Shared durable RUM write path after the route-specific credential and payload checks.
-pub(super) async fn ingest_events(
+pub(crate) async fn ingest_events(
     state: AppState,
     tenant: TenantContext,
     payload: RumIngestPayload,
@@ -1104,7 +1104,7 @@ pub async fn list_replay_sessions(
     let tenant_id = &tenant.tenant_id;
     let escaped_tenant = crate::query_builder::escape_string_literal(&tenant_id);
     let escaped_app = crate::query_builder::escape_string_literal(&app_name);
-    let days = super::retention::rum_replay_retention_days(&state.config_db)
+    let days = crate::handlers::retention::rum_replay_retention_days(&state.config_db)
         .await
         .map_err(|e| {
             tracing::error!(error = %e, signal = "rum", "replay retention unavailable");
@@ -1154,7 +1154,7 @@ pub async fn delete_replay(
     headers: HeaderMap,
     Path(session_id): Path<String>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
-    let caller = super::users::require_admin(&state, &headers).await?;
+    let caller = crate::handlers::users::require_admin(&state, &headers).await?;
     let tenant_id = &tenant.tenant_id;
     let scope = format!(
         "WHERE tenant_id = '{}' AND session_id = '{}'",

@@ -1,5 +1,6 @@
 //! Generate an unsaved dashboard from a tenant-visible investigation.
 //! The model selects observed telemetry; it cannot write dashboards or emit SQL.
+use crate::storage::queries::dashboard_drafts::catalog_sql;
 use crate::timestamps::TimestampExt;
 use axum::{
     Extension, Json,
@@ -85,22 +86,6 @@ struct Catalog {
 
 fn invalid(message: impl Into<String>) -> ApiError {
     (StatusCode::BAD_GATEWAY, message.into())
-}
-
-fn catalog_sql(
-    table: &str,
-    field: &str,
-    timestamp: &str,
-    tenant: &str,
-    from: &str,
-    to: &str,
-) -> String {
-    format!(
-        "SELECT DISTINCT {field} AS name FROM {table} PREWHERE tenant_id = '{}' AND {timestamp} >= parseDateTimeBestEffort('{}') AND {timestamp} <= parseDateTimeBestEffort('{}') WHERE name != '' AND length(name) <= 128 ORDER BY name LIMIT 100",
-        crate::query_builder::escape_string_literal(tenant),
-        crate::query_builder::sanitize_datetime(from),
-        crate::query_builder::sanitize_datetime(to)
-    )
 }
 
 fn bounded_read(ch: &clickhouse::Client, sql: &str, tenant: &str) -> clickhouse::query::Query {

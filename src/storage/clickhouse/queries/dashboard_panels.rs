@@ -53,7 +53,7 @@ fn validate(range: &TimeRange, filters: &[Filter]) -> Result<(), ApiError> {
         return Err(bad("At most 20 filters are allowed"));
     }
     for filter in filters {
-        super::log_views::validate_field(&filter.field)?;
+        crate::handlers::log_views::validate_field(&filter.field)?;
         if filter.field == "tenant_id"
             || serde_json::to_vec(&filter.value).map_or(true, |v| v.len() > 2048)
         {
@@ -164,7 +164,7 @@ pub struct ScatterPoint {
 }
 
 fn numeric_field(source: &ScatterSource, field: &str) -> Result<String, ApiError> {
-    super::log_views::validate_field(field)?;
+    crate::handlers::log_views::validate_field(field)?;
     if field == "tenant_id" {
         return Err(bad("tenant_id is not a numeric axis"));
     }
@@ -359,34 +359,55 @@ mod tests {
     }
 
     /// Uses only inline synthetic rows. Never reads or changes stored telemetry.
-    #[test]
-    #[ignore = "requires RUSH_TEST_CLICKHOUSE_CONTAINER and Docker"]
-    fn clickhouse_executes_pattern_and_scatter_sql() {
-        fn execute(sql: String) -> Vec<serde_json::Value> {
-            let container =
-                std::env::var("RUSH_TEST_CLICKHOUSE_CONTAINER").expect("test container");
+    #[tokio::test]
+    #[ignore = "requires RUSH_TEST_CLICKHOUSE_URL or a local ClickHouse container"]
+    async fn clickhouse_executes_pattern_and_scatter_sql() {
+        async fn execute(sql: String) -> Vec<serde_json::Value> {
             // CTE-backed inline rows do not support PREWHERE. Preserve every
             // predicate but move it to WHERE for this synthetic-only test.
             let sql = sql.replace(" PREWHERE ", " WHERE ");
-            let output = std::process::Command::new("docker")
-                .args([
-                    "exec",
-                    &container,
-                    "clickhouse-client",
-                    "--output_format_json_quote_64bit_integers=0",
-                    "--query",
-                    &format!("{sql} FORMAT JSONEachRow"),
-                ])
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            String::from_utf8(output.stdout)
-                .unwrap()
-                .lines()
+            let query = format!("{sql} FORMAT JSONEachRow");
+            let body = if let Ok(url) = std::env::var("RUSH_TEST_CLICKHOUSE_URL") {
+                let mut url = url::Url::parse(&url).unwrap();
+                url.query_pairs_mut()
+                    .append_pair("output_format_json_quote_64bit_integers", "0");
+                reqwest::Client::new()
+                    .post(url)
+                    .basic_auth(
+                        std::env::var("RUSH_TEST_CLICKHOUSE_USER").unwrap_or("default".into()),
+                        std::env::var("RUSH_TEST_CLICKHOUSE_PASSWORD").ok(),
+                    )
+                    .body(query)
+                    .send()
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap()
+                    .text()
+                    .await
+                    .unwrap()
+            } else {
+                let container =
+                    std::env::var("RUSH_TEST_CLICKHOUSE_CONTAINER").expect("test container");
+                let output = std::process::Command::new("docker")
+                    .args([
+                        "exec",
+                        &container,
+                        "clickhouse-client",
+                        "--output_format_json_quote_64bit_integers=0",
+                        "--query",
+                        &query,
+                    ])
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                String::from_utf8(output.stdout).unwrap()
+            };
+            body.lines()
                 .map(|line| serde_json::from_str(line).unwrap())
                 .collect()
         }
@@ -401,7 +422,7 @@ mod tests {
             filters: vec![],
             limit: 1,
         };
-        let rows = execute(format!("{logs} {}", pattern_sql(&req, "one").unwrap()));
+        let rows = execute(format!("{logs} {}", pattern_sql(&req, "one").unwrap())).await;
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["count"].as_u64(), Some(2));
         assert_eq!(rows[0]["total_count"].as_u64(), Some(3));
@@ -421,7 +442,7 @@ mod tests {
             y_field: "duration_ms".into(),
             limit: 10,
         };
-        let rows = execute(format!("{spans} {}", scatter_sql(&req, "one").unwrap()));
+        let rows = execute(format!("{spans} {}", scatter_sql(&req, "one").unwrap())).await;
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0]["x"].as_f64(), Some(12.5));
         assert_eq!(rows[0]["y"].as_f64(), Some(3.0));
@@ -441,7 +462,7 @@ mod tests {
             y_field: "log.latency".into(),
             limit: 10,
         };
-        let rows = execute(format!("{logs} {}", scatter_sql(&req, "one").unwrap()));
+        let rows = execute(format!("{logs} {}", scatter_sql(&req, "one").unwrap())).await;
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["x"].as_f64(), Some(0.0));
         assert_eq!(rows[0]["y"].as_f64(), Some(7.0));

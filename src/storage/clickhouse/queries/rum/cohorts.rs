@@ -278,7 +278,24 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires a disposable ClickHouse at RUSH_TEST_CLICKHOUSE_URL"]
     async fn report_counts_users_and_sessions_within_the_app_and_tenant() -> anyhow::Result<()> {
-        let db = Client::default().with_url(std::env::var("RUSH_TEST_CLICKHOUSE_URL")?);
+        let admin = Client::default()
+            .with_url(std::env::var("RUSH_TEST_CLICKHOUSE_URL")?)
+            .with_user(std::env::var("RUSH_TEST_CLICKHOUSE_USER").unwrap_or("default".into()))
+            .with_password(std::env::var("RUSH_TEST_CLICKHOUSE_PASSWORD").unwrap_or_default());
+        let database = format!("test_cohorts_{}", uuid::Uuid::new_v4().simple());
+        admin
+            .query(&format!("CREATE DATABASE {database}"))
+            .execute()
+            .await?;
+        let result = check_cohorts(admin.clone().with_database(&database)).await;
+        admin
+            .query(&format!("DROP DATABASE {database} SYNC"))
+            .execute()
+            .await?;
+        result
+    }
+
+    async fn check_cohorts(db: Client) -> anyhow::Result<()> {
         db.query(
             "CREATE TABLE rum (
             tenant_id LowCardinality(String),

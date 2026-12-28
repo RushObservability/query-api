@@ -1,20 +1,8 @@
-/// Durable ClickHouse write path with disk-based backpressure spool.
-///
-/// Normal path:  caller builds a `SpoolBatch`, calls `ChWriter::write`.
-///               `write` calls `try_insert` directly → zero extra latency.
-///
-/// Failure path: if `try_insert` returns an error the batch is serialised (see
-///               `encode_spool`: zstd-compressed MessagePack) and handed to
-///               `Spool::append`.  If the spool is full a
-///               `WriteError::Backpressure` is returned (→ HTTP 429).
-///
-/// Replay:       `spawn_replayer` consumes the oldest segment every ~5 s,
-///               retrying with exponential back-off up to 60 s.
+//! Shared batching, durable spooling and retry logic for telemetry writes.
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use clickhouse::Client;
 use futures_util::{StreamExt, stream};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore};
@@ -768,12 +756,21 @@ impl BatchAccumulator {
     }
 }
 
-// ─── ChWriter ────────────────────────────────────────────────────────────────
+/// The sink owns the wire format and distinguishes bad rows from transient
+/// failures. Live writes and replay always go through the same implementation.
+pub trait IngestSink: Clone + Send + Sync + 'static {
+    type Error: std::fmt::Display + Send;
+    fn insert_batch(
+        &self,
+        batch: &SpoolBatch,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send;
+    fn is_permanent_rejection(error: &Self::Error) -> bool;
+}
 
-/// Cloneable ClickHouse writer with an integrated durable buffer (spool).
+/// Cloneable batch writer with an integrated durable buffer (spool).
 #[derive(Clone)]
-pub struct ChWriter {
-    ch: Client,
+pub struct BatchWriter<S> {
+    sink: S,
     metrics: Arc<SelfMetrics>,
     /// Durable failure-path buffer. Backend-agnostic: `Disk` (default, no object
     /// store) or, later, `ObjectStore`. See `crate::spool::IngestBuffer`.
@@ -782,19 +779,19 @@ pub struct ChWriter {
     /// insert/spool). Refreshed by a background task and on config change.
     pub firewall: Arc<std::sync::RwLock<Arc<crate::metric_firewall::MetricFirewall>>>,
     /// Cross-request insert batcher. Rows from multiple ingest requests coalesce
-    /// here into fewer, larger ClickHouse inserts (see `BatchAccumulator`).
+    /// here into fewer, larger inserts (see `BatchAccumulator`).
     batcher: Arc<BatchAccumulator>,
 }
 
-impl ChWriter {
+impl<S: IngestSink> BatchWriter<S> {
     /// Construct with batching config from the environment (see `BatchConfig`).
-    pub fn new(ch: Client, buffer: Arc<IngestBuffer>) -> Self {
-        Self::with_batch_config(ch, buffer, BatchConfig::from_env())
+    pub fn new(sink: S, buffer: Arc<IngestBuffer>) -> Self {
+        Self::with_batch_config(sink, buffer, BatchConfig::from_env())
     }
 
-    pub fn with_batch_config(ch: Client, buffer: Arc<IngestBuffer>, cfg: BatchConfig) -> Self {
-        ChWriter {
-            ch,
+    pub fn with_batch_config(sink: S, buffer: Arc<IngestBuffer>, cfg: BatchConfig) -> Self {
+        BatchWriter {
+            sink,
             metrics: Arc::new(SelfMetrics::new()),
             buffer,
             firewall: Arc::new(std::sync::RwLock::new(Arc::new(
@@ -1220,7 +1217,7 @@ impl ChWriter {
             started: Instant::now(),
             outcome: "cancelled",
         };
-        match try_insert(&self.ch, &batch).await {
+        match self.sink.insert_batch(&batch).await {
             Ok(()) => {
                 observation.outcome = "inserted";
                 Ok(())
@@ -1235,7 +1232,7 @@ impl ChWriter {
                     error = %e,
                     table = table,
                     rows = row_count,
-                    "ch insert failed — spooling batch"
+                    "insert failed — spooling batch"
                 );
 
                 // Serialise for the spool (zstd-compressed MessagePack).
@@ -1535,31 +1532,11 @@ struct ReplayProgress {
     rejected_bytes: u64,
 }
 
-/// Passes in a row that ClickHouse may reject a record as invalid before the
+/// Passes in a row that the sink may reject a record as invalid before the
 /// replayer drops it, so one bad record cannot block the spool forever.
 const REPLAY_MAX_REJECTIONS: u32 = 5;
 
-/// ClickHouse error codes meaning the rows themselves can never be inserted
-/// (unparseable, mistyped or out-of-range values). Everything else, including
-/// overload, a missing table during migrations, and network errors, is retried.
-const PERMANENT_INSERT_ERRORS: [u32; 14] =
-    [6, 26, 27, 32, 33, 38, 41, 53, 69, 70, 72, 117, 131, 349];
-
-fn is_permanent_rejection(error: &clickhouse::error::Error) -> bool {
-    let clickhouse::error::Error::BadResponse(reason) = error else {
-        return false;
-    };
-    let code = reason
-        .strip_prefix("Code: ")
-        .and_then(|rest| rest.split(|c: char| !c.is_ascii_digit()).next())
-        .and_then(|code| code.parse::<u32>().ok());
-    // 252 also means "too many parts" (merge backlog), which is transient; only
-    // the per-block partition limit is a property of the rows themselves.
-    code.is_some_and(|code| PERMANENT_INSERT_ERRORS.contains(&code))
-        || (code == Some(252) && reason.contains("Too many partitions for single INSERT block"))
-}
-
-impl ChWriter {
+impl<S: IngestSink> BatchWriter<S> {
     /// Insert the drained records from where the last pass stopped. Returns
     /// whether every record was delivered or deliberately skipped, i.e. whether
     /// the batch may be committed.
@@ -1594,11 +1571,11 @@ impl ChWriter {
                     if progress.done.contains(&i) {
                         continue;
                     }
-                    match try_insert(&self.ch, part).await {
+                    match self.sink.insert_batch(part).await {
                         Ok(()) => progress.done.push(i),
-                        Err(e) if is_permanent_rejection(&e) => rejected = Some(e),
+                        Err(e) if S::is_permanent_rejection(&e) => rejected = Some(e),
                         Err(e) => {
-                            tracing::warn!(error = %e, table = table, "replayer: CH insert failed — backing off");
+                            tracing::warn!(error = %e, table = table, "replayer: insert failed — backing off");
                             self.metrics.inc_counter(
                                 "rush_ingest_replay_records_total",
                                 &[("backend", backend), ("outcome", "insert_error")],
@@ -1608,7 +1585,7 @@ impl ChWriter {
                         }
                     }
                 }
-                // Rows from many tenants share one insert. When ClickHouse rejects
+                // Rows from many tenants share one insert. When the sink rejects
                 // the rows, retry per tenant so one sender's bad rows cannot hold
                 // back everyone else's.
                 if rejected.is_some() && !progress.split {
@@ -1623,7 +1600,7 @@ impl ChWriter {
             if let Some(e) = rejected {
                 progress.rejections += 1;
                 if progress.rejections < REPLAY_MAX_REJECTIONS {
-                    tracing::warn!(error = %e, table = table, "replayer: CH insert failed — backing off");
+                    tracing::warn!(error = %e, table = table, "replayer: insert failed — backing off");
                     self.metrics.inc_counter(
                         "rush_ingest_replay_records_total",
                         &[("backend", backend), ("outcome", "insert_error")],
@@ -1666,119 +1643,13 @@ impl ChWriter {
     }
 }
 
-// ─── try_insert helper ───────────────────────────────────────────────────────
-
-/// Upper bound for one INSERT, connect included. A server that accepts the
-/// connection and then stops answering would otherwise hold the table slot,
-/// the age flusher and shutdown for as long as the TCP connection survives.
-const INSERT_TIMEOUT: Duration = Duration::from_secs(60);
-
-/// Perform the actual typed ClickHouse INSERT for any `SpoolBatch` variant.
-/// This is used both by `ChWriter::write` (normal path) and the replayer.
-/// A timeout is an ordinary insert failure, so the caller spools or retries.
-pub async fn try_insert(ch: &Client, batch: &SpoolBatch) -> Result<(), clickhouse::error::Error> {
-    insert_within(ch, batch, INSERT_TIMEOUT).await
-}
-
-async fn insert_within(
-    ch: &Client,
-    batch: &SpoolBatch,
-    limit: Duration,
-) -> Result<(), clickhouse::error::Error> {
-    tokio::time::timeout(limit, insert_rows(ch, batch))
-        .await
-        .unwrap_or(Err(clickhouse::error::Error::TimedOut))
-}
-
-async fn insert_rows(ch: &Client, batch: &SpoolBatch) -> Result<(), clickhouse::error::Error> {
-    match batch {
-        SpoolBatch::Profiles(rows) => {
-            let mut ins = ch.insert::<ProfileRow>("profile_samples").await?;
-            for r in rows {
-                ins.write(r).await?;
-            }
-            ins.end().await
-        }
-        SpoolBatch::SpansRaw(rows) => {
-            let mut ins = ch.insert::<TraceInsertRow>("spans_raw").await?;
-            for r in rows {
-                ins.write(r).await?;
-            }
-            ins.end().await
-        }
-        SpoolBatch::Spans(rows) => {
-            let mut ins = ch.insert::<WideEvent>("spans").await?;
-            for r in rows {
-                ins.write(r).await?;
-            }
-            ins.end().await
-        }
-        SpoolBatch::Logs(rows) => {
-            let mut ins = ch.insert::<LogInsertRow>("logs").await?;
-            for r in rows {
-                ins.write(r).await?;
-            }
-            ins.end().await
-        }
-        SpoolBatch::Gauge(rows) => {
-            let mut ins = ch.insert::<GaugeRow>("metrics_gauge").await?;
-            for r in rows {
-                ins.write(r).await?;
-            }
-            ins.end().await
-        }
-        SpoolBatch::Sum(rows) => {
-            let mut ins = ch.insert::<SumRow>("metrics_sum").await?;
-            for r in rows {
-                ins.write(r).await?;
-            }
-            ins.end().await
-        }
-        SpoolBatch::Rum(rows) => {
-            let mut ins = ch.insert::<RumRecord>("rum").await?;
-            for r in rows {
-                ins.write(r).await?;
-            }
-            ins.end().await
-        }
-        SpoolBatch::RumReplay(rows) => {
-            let mut ins = ch.insert::<RumReplayChunk>("rum_replay").await?;
-            for r in rows {
-                ins.write(r).await?;
-            }
-            ins.end().await
-        }
-        SpoolBatch::Histogram(rows) => {
-            let mut ins = ch.insert::<HistogramRow>("metrics_histogram").await?;
-            for r in rows {
-                ins.write(r).await?;
-            }
-            ins.end().await
-        }
-        SpoolBatch::ExpHistogram(rows) => {
-            let mut ins = ch
-                .insert::<ExpHistogramRow>("metrics_exp_histogram")
-                .await?;
-            for r in rows {
-                ins.write(r).await?;
-            }
-            ins.end().await
-        }
-        SpoolBatch::Summary(rows) => {
-            let mut ins = ch.insert::<SummaryRow>("metrics_summary").await?;
-            for r in rows {
-                ins.write(r).await?;
-            }
-            ins.end().await
-        }
-    }
-}
-
 // ─── Batching trigger unit tests (no live ClickHouse) ───────────────────────────
 
 #[cfg(test)]
 mod batch_tests {
     use super::*;
+    use crate::ch_writer::{ChWriter, insert_within};
+    use clickhouse::Client;
     #[test]
     fn profiles_have_a_distinct_signal_slot_and_spool_round_trip() {
         let batch = SpoolBatch::Profiles(vec![]);
@@ -2141,7 +2012,8 @@ mod batch_tests {
     #[test]
     fn only_data_errors_count_as_permanent_rejections() {
         use clickhouse::error::Error;
-        let rejected = |reason: &str| is_permanent_rejection(&Error::BadResponse(reason.into()));
+        let rejected =
+            |reason: &str| Client::is_permanent_rejection(&Error::BadResponse(reason.into()));
         assert!(rejected("Code: 27. DB::Exception: Cannot parse input"));
         assert!(rejected("Code: 53"));
         assert!(!rejected("Code: 241. DB::Exception: Memory limit exceeded"));
@@ -2154,7 +2026,7 @@ mod batch_tests {
         assert!(!rejected(
             "Code: 252. DB::Exception: Too many parts (300). Merges are processing significantly slower than inserts. (TOO_MANY_PARTS)"
         ));
-        assert!(!is_permanent_rejection(&Error::TimedOut));
+        assert!(!Client::is_permanent_rejection(&Error::TimedOut));
     }
 
     #[tokio::test]

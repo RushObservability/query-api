@@ -1188,7 +1188,7 @@ mod tests {
         assert!(main.contains("validate_cookie_security()"));
         assert!(
             main.find("validate_cookie_security()").unwrap()
-                < main.find("ConfigDb::open(").unwrap()
+                < main.find("storage::open_api(").unwrap()
         );
         let sso = include_str!("sso.rs");
         let helper = sso

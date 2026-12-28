@@ -42,7 +42,7 @@ pub struct LogSuggestRequest {
 }
 
 fn log_suggest_sql(req: &LogSuggestRequest, tenant: &str) -> Result<String, (StatusCode, String)> {
-    super::log_views::validate_field(&req.field)?;
+    crate::handlers::log_views::validate_field(&req.field)?;
     if req.prefix.len() > 200 || req.filters.len() > 20 {
         return Err((
             StatusCode::BAD_REQUEST,

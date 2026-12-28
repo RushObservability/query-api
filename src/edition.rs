@@ -64,7 +64,7 @@ mod tests {
             );
         }
 
-        let storage = include_str!("clickhouse_config.rs");
+        let storage = include_str!("storage/clickhouse/clickhouse_config.rs");
         for paid_table in [
             "config_integration_targets",
             "config_pg_explain_jobs",

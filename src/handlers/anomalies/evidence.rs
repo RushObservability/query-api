@@ -1,10 +1,7 @@
 use super::*;
-use crate::handlers::logs::{LOG_ORDER, build_log_where};
-use crate::query_builder::build_where_clause;
+
 use clickhouse::Row;
 use serde::{Deserialize, Serialize};
-
-const ROWS_PER_SERVICE: usize = 100;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -102,24 +99,12 @@ async fn fetch_evidence(
             "time range exceeds the configured workload limit".into(),
         ));
     }
-    // LIMIT BY prevents a busy service from consuming the entire result.
-    // The outer limit lets ClickHouse stop once all services are full.
-    let limit = ROWS_PER_SERVICE * services.len();
-    let logs_where = build_log_where(&[], &window.from, &window.to, None, tenant_id)?
-        .with_where_extra("ServiceName IN ?")
-        .to_sql();
-    let logs_sql = format!(
-        "SELECT ?fields FROM logs {logs_where} ORDER BY {LOG_ORDER} \
-         LIMIT {ROWS_PER_SERVICE} BY ServiceName LIMIT {limit}"
-    );
-    let spans_where = build_where_clause(&[], &window.from, &window.to)
-        .with_prewhere_prefix("tenant_id = ?")
-        .with_where_extra("service_name IN ? AND http_status_code = ?")
-        .to_sql();
-    let spans_sql = format!(
-        "SELECT ?fields FROM spans {spans_where} ORDER BY timestamp DESC, span_id DESC \
-         LIMIT {ROWS_PER_SERVICE} BY service_name LIMIT {limit}"
-    );
+    let (logs_sql, spans_sql) = crate::storage::queries::anomalies::evidence_queries(
+        tenant_id,
+        &window.from,
+        &window.to,
+        services.len(),
+    )?;
     let (logs, spans) = tokio::join!(
         crate::tenant_query(ch, &logs_sql, tenant_id)
             .bind(services)

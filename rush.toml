@@ -6,6 +6,9 @@
 # policy and the TTL-MOVE rules to the data tables. The credentials here mirror
 # the MinIO dev setup; ClickHouse itself uses the ones in storage.xml.
 
+[storage]
+backend = "clickhouse"
+
 [storage.s3]
 endpoint = "http://minio:9000"
 bucket = "wide-clickhouse"
