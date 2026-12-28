@@ -398,6 +398,8 @@ fn only_summary_routes_and_verified_dashboard_aggregates_are_eligible() {
     req.headers_mut()
         .insert("x-rush-workload", "dashboard".parse().unwrap());
     assert_eq!(eligible(&req), None);
+    *req.uri_mut() = "/api/v1/rum/analytics/batch".parse().unwrap();
+    assert_eq!(eligible(&req), Some(false));
     for path in [
         "/api/v1/query",
         "/api/v1/query/export",

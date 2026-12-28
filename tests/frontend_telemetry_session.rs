@@ -389,6 +389,115 @@ async fn check_anomaly_evidence(
     Ok(())
 }
 
+async fn check_rum_analytics(
+    client: &Client,
+    base: &str,
+    clickhouse: &str,
+    viewer: &str,
+) -> Result<()> {
+    use time::format_description::well_known::Rfc3339;
+
+    let db = clickhouse::Client::default().with_url(clickhouse);
+    db.query(
+        "INSERT INTO observability.rum
+         (tenant_id, Timestamp, AppName, Environment, SessionId, EventType, PagePath, Referrer, BrowserName, Country)
+         VALUES
+         ('default',now()-90,'shop','prod','a','pageview','/cart','https://search.test/','Chrome','CA'),
+         ('default',now()-80,'shop','prod','a','pageview','/cart','','Chrome','CA'),
+         ('default',now()-70,'shop','prod','a','pageview','/pay','','Chrome','CA'),
+         ('default',now()-60,'shop','prod','b','pageview','/pay','','Firefox','US'),
+         ('default',now()-50,'shop','prod','c','error','','','',''),
+         ('default',now()-4000,'shop','prod','prev','pageview','/old','','',''),
+         ('default',now()-30,'shop','prod','','pageview','/no-session','','',''),
+         ('default',now()-30,'shop','dev','d','pageview','/dev','','',''),
+         ('default',now()-30,'other','prod','e','pageview','/other','','',''),
+         ('frontend-other',now()-30,'shop','prod','f','pageview','/foreign','','','')",
+    ).execute().await?;
+    db.query(
+        "INSERT INTO observability.rum
+         (tenant_id, Timestamp, AppName, Environment, EventType, PagePath, VitalName, VitalValue, VitalRating)
+         VALUES ('default',now()-30,'shop','prod','web_vital','/cart','LCP',250,'good'),
+                ('default',now()-30,'shop','dev','web_vital','/dev','LCP',999,'poor'),
+                ('frontend-other',now()-30,'shop','prod','web_vital','/foreign','LCP',999,'poor')",
+    ).execute().await?;
+
+    let post = |path: &str, body: &Value| {
+        client
+            .post(format!("{base}/api/v1/rum/{path}"))
+            .header(header::ORIGIN, base)
+            .header(header::COOKIE, viewer)
+            .json(body)
+    };
+    let read = async |path: &str, body: &Value| {
+        post(path, body)
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<Value>()
+            .await
+    };
+    let now = time::OffsetDateTime::now_utc();
+    let mut body = json!({
+        "app_name": "shop",
+        "filters": [{"field": "Environment", "op": "=", "value": "prod"}],
+        "time_range": { "from": (now - time::Duration::hours(1)).format(&Rfc3339)?, "to": now.format(&Rfc3339)? },
+        "percentile": 90,
+        "dimensions": ["path", "referrer_domain", "browser", "country"]
+    });
+    let batch = read("analytics/batch", &body).await?;
+    assert_eq!(batch["meta"]["partial"], false, "{batch}");
+    assert_eq!(batch["overview"], read("analytics/overview", &body).await?);
+    assert_eq!(batch["overview"]["current"]["sessions"], 3);
+    assert_eq!(batch["overview"]["current"]["page_views"], 4);
+    assert_eq!(batch["overview"]["previous"]["sessions"], 1);
+    assert_eq!(batch["breakdowns"]["path"][0]["value"], "/pay");
+    assert_eq!(batch["breakdowns"]["path"][1]["page_views"], 2);
+    let mut vitals = body.clone();
+    vitals["group_by"] = json!("page_path");
+    assert_eq!(batch["vitals"], read("vitals", &vitals).await?["vitals"]);
+    assert_eq!(batch["percentile"], 90);
+    assert_eq!(batch["vitals"].as_array().unwrap().len(), 1);
+    assert_eq!(batch["vitals"][0]["PagePath"], "/cart");
+
+    // Compare every supported dimension, including empty labels and repeated paths.
+    for dimensions in [
+        &["path", "referrer_domain", "browser", "country"][..],
+        &["entry_page", "utm_source", "os", "language"],
+        &["exit_page", "utm_medium", "device", "utm_campaign"],
+        &["referrer"],
+    ] {
+        body["dimensions"] = json!(dimensions);
+        let batch = read("analytics/batch", &body).await?;
+        for dimension in dimensions {
+            let mut single = body.clone();
+            single["dimension"] = json!(dimension);
+            let single = read("analytics/breakdown", &single).await?;
+            assert_eq!(
+                batch["breakdowns"][*dimension], single["rows"],
+                "{dimension}"
+            );
+        }
+    }
+    body["dimensions"] = json!(["path", "country"]);
+    body["breakdown_limit"] = json!(1);
+    let limited = read("analytics/batch", &body).await?;
+    for dimension in ["path", "country"] {
+        assert_eq!(
+            limited["breakdowns"][dimension].as_array().unwrap().len(),
+            1
+        );
+    }
+    assert_eq!(
+        post("analytics/batch", &body)
+            .header("x-rush-tenant", "frontend-other")
+            .send()
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    Ok(())
+}
+
 async fn check_app_vitals(
     client: &Client,
     base: &str,
@@ -792,6 +901,7 @@ async fn session_cookie_delivery_preserves_general_ingest_isolation() -> Result<
     check_service_detail(&client, &base, &clickhouse, &viewer_cookie).await?;
     check_anomaly_evidence(&client, &base, &clickhouse, &viewer_cookie).await?;
     check_app_vitals(&client, &base, &clickhouse, &viewer_cookie).await?;
+    check_rum_analytics(&client, &base, &clickhouse, &viewer_cookie).await?;
     // Both sessions can read the saved rules, but only admins can change them.
     let policy_url = format!("{base}/api/v1/settings/password-policy");
     let policy = json!({

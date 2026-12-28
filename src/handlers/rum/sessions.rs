@@ -74,14 +74,14 @@ pub(crate) struct SessionStats {
 }
 
 pub(crate) async fn fetch_session_stats(
-    state: &AppState,
+    ch: &clickhouse::Client,
     tenant: &str,
     filters: &[Filter],
     from: &str,
     to: &str,
 ) -> Result<SessionStats, (StatusCode, String)> {
     let sql = session_stats_sql(&session_clauses(filters, from, to, tenant));
-    crate::tenant_query(&state.ch, &sql, tenant)
+    crate::tenant_query(ch, &sql, tenant)
         .fetch_one::<SessionStats>()
         .await
         .map_err(query_failed("session_stats"))
@@ -95,7 +95,7 @@ pub async fn summary(
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
     let req = req.scoped();
     let s = fetch_session_stats(
-        &state,
+        &state.ch,
         &tenant.tenant_id,
         &req.filters,
         &req.time_range.from,

@@ -4423,6 +4423,7 @@ async fn main() -> anyhow::Result<()> {
             "/api/v1/rum/config/{app_name}",
             get(handlers::rum::get_config).put(handlers::rum::put_config),
         )
+        .route("/api/v1/rum/analytics/batch", post(handlers::rum::analytics_batch))
         .route("/api/v1/rum/analytics/overview", post(handlers::rum::analytics_overview))
         .route("/api/v1/rum/analytics/breakdown", post(handlers::rum::analytics_breakdown))
         .route("/api/v1/rum/page-backend", post(handlers::rum::page_backend))

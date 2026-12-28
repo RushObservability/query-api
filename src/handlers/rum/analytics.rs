@@ -1,12 +1,17 @@
 //! Web analytics reads: period overview, dimension breakdowns, per-page
 //! vitals, the backend endpoints behind a page, and click/scroll heatmaps.
 
+mod batch;
+pub use batch::analytics_batch;
+
 use axum::{Extension, Json, extract::State, http::StatusCode, response::IntoResponse};
 use clickhouse::Row;
 use serde::{Deserialize, Serialize};
 
 use super::sessions::{BOUNCED, PER_SESSION, SessionStats, fetch_session_stats, session_clauses};
-use super::{RumAppQuery, RumAppVitalRow, RumVitalRow, build_rum_where, query_failed};
+use super::{
+    RumAppQuery, RumAppVitalRow, RumQueryRequest, RumVitalRow, build_rum_where, query_failed,
+};
 use crate::models::query::{Filter, FilterOp};
 use crate::query_builder::{ERROR_SPAN, QueryClauses, escape_string_literal, sanitize_datetime};
 use crate::timestamps::{TimestampExt, parse_rfc3339};
@@ -44,9 +49,20 @@ impl From<SessionStats> for Period {
 }
 
 /// The equal-length window that ends where `from..to` starts.
-fn previous_window(from: &str, to: &str) -> Option<(String, String)> {
-    let (from, to) = (parse_rfc3339(from).ok()?, parse_rfc3339(to).ok()?);
-    (to > from).then(|| ((from - (to - from)).to_rfc3339(), from.to_rfc3339()))
+fn previous_window(from: &str, to: &str) -> Result<(String, String), ApiError> {
+    let invalid = || {
+        (
+            StatusCode::BAD_REQUEST,
+            "time_range must be RFC 3339 with from before to".to_string(),
+        )
+    };
+    let from = parse_rfc3339(from).map_err(|_| invalid())?;
+    let to = parse_rfc3339(to).map_err(|_| invalid())?;
+    let start = from
+        .checked_sub(to - from)
+        .filter(|t| t.year() >= 0 && *t < from)
+        .ok_or_else(invalid)?;
+    Ok((start.to_rfc3339(), from.to_rfc3339()))
 }
 
 /// POST /api/v1/rum/analytics/overview — this period against the previous one.
@@ -56,20 +72,27 @@ pub async fn analytics_overview(
     Json(req): Json<RumAppQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
     let query = req.scoped();
+    let previous = previous_window(&query.time_range.from, &query.time_range.to)?;
+    fetch_overview(&state.ch, &tenant.tenant_id, &query, previous)
+        .await
+        .map(Json)
+}
+
+async fn fetch_overview(
+    ch: &clickhouse::Client,
+    tenant_id: &str,
+    query: &RumQueryRequest,
+    (prev_from, prev_to): (String, String),
+) -> Result<serde_json::Value, ApiError> {
     let (from, to) = (&query.time_range.from, &query.time_range.to);
-    let (prev_from, prev_to) = previous_window(from, to).ok_or((
-        StatusCode::BAD_REQUEST,
-        "time_range must be RFC 3339 with from before to".to_string(),
-    ))?;
-    let tenant_id = &tenant.tenant_id;
     let (current, previous) = tokio::try_join!(
-        fetch_session_stats(&state, tenant_id, &query.filters, from, to),
-        fetch_session_stats(&state, tenant_id, &query.filters, &prev_from, &prev_to),
+        fetch_session_stats(ch, tenant_id, &query.filters, from, to),
+        fetch_session_stats(ch, tenant_id, &query.filters, &prev_from, &prev_to),
     )?;
-    Ok(Json(serde_json::json!({
+    Ok(serde_json::json!({
         "current": Period::from(current),
         "previous": Period::from(previous),
-    })))
+    }))
 }
 
 /// Per-session array of the dimension's values: every viewed path for
@@ -203,6 +226,16 @@ fn vitals_sql(clauses: &QueryClauses, percentile: u8, by_page: bool, limit: u64)
     )
 }
 
+fn checked_percentile(percentile: Option<u8>) -> Result<u8, ApiError> {
+    match percentile.unwrap_or(75) {
+        p @ (75 | 90 | 99) => Ok(p),
+        _ => Err((
+            StatusCode::BAD_REQUEST,
+            "percentile must be 75, 90 or 99".into(),
+        )),
+    }
+}
+
 /// POST /api/v1/rum/vitals — web vitals. Without `group_by`/`percentile` this
 /// is the p75 rollup read. Grouping by app_name adds AppName to each p75 row
 /// for apps with matching web vitals. Page grouping or p90/p99 return value rows.
@@ -211,13 +244,7 @@ pub async fn vitals(
     Extension(tenant): Extension<TenantContext>,
     Json(req): Json<VitalsRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let percentile = req.percentile.unwrap_or(75);
-    if !matches!(percentile, 75 | 90 | 99) {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "percentile must be 75, 90 or 99".into(),
-        ));
-    }
+    let percentile = checked_percentile(req.percentile)?;
     let query = req.base.scoped();
     let tenant_id = &tenant.tenant_id;
     let by_page = match req.group_by.as_deref() {
@@ -266,6 +293,19 @@ pub async fn vitals(
             serde_json::json!({ "vitals": rows, "percentile": 75 }),
         ));
     }
+    let rows = fetch_vitals(&state.ch, tenant_id, &query, percentile, by_page).await?;
+    Ok(Json(
+        serde_json::json!({ "vitals": rows, "percentile": percentile }),
+    ))
+}
+
+async fn fetch_vitals(
+    ch: &clickhouse::Client,
+    tenant_id: &str,
+    query: &RumQueryRequest,
+    percentile: u8,
+    by_page: bool,
+) -> Result<Vec<VitalPercentileRow>, ApiError> {
     let mut filters = query.filters.clone();
     filters.push(filter("EventType", FilterOp::Eq, "web_vital".into()));
     let clauses = build_rum_where(
@@ -275,13 +315,10 @@ pub async fn vitals(
         tenant_id,
     );
     let sql = vitals_sql(&clauses, percentile, by_page, query.limit);
-    let rows = crate::tenant_query(&state.ch, &sql, tenant_id)
+    crate::tenant_query(ch, &sql, tenant_id)
         .fetch_all::<VitalPercentileRow>()
         .await
-        .map_err(query_failed("vitals"))?;
-    Ok(Json(
-        serde_json::json!({ "vitals": rows, "percentile": percentile }),
-    ))
+        .map_err(query_failed("vitals"))
 }
 
 #[derive(Debug, Deserialize)]
@@ -514,8 +551,8 @@ mod tests {
             (from.as_str(), to.as_str()),
             ("2026-12-01T00:00:00+00:00", "2026-12-08T00:00:00+00:00")
         );
-        assert!(previous_window("2026-12-08T00:00:00Z", "2026-12-08T00:00:00Z").is_none());
-        assert!(previous_window("yesterday", "2026-12-08T00:00:00Z").is_none());
+        assert!(previous_window("2026-12-08T00:00:00Z", "2026-12-08T00:00:00Z").is_err());
+        assert!(previous_window("yesterday", "2026-12-08T00:00:00Z").is_err());
     }
 
     #[test]

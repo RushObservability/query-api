@@ -5,7 +5,9 @@ mod errors;
 mod sessions;
 mod sourcemap;
 mod stack;
-pub use analytics::{analytics_breakdown, analytics_overview, heatmap, page_backend, vitals};
+pub use analytics::{
+    analytics_batch, analytics_breakdown, analytics_overview, heatmap, page_backend, vitals,
+};
 pub use cohorts::returning_users;
 pub use config::{get_config, put_config};
 pub use errors::{
