@@ -10,7 +10,7 @@ use axum::{
 use clickhouse::Row;
 use serde::{Deserialize, Serialize};
 
-use super::{RumAppQuery, build_rum_where, has_replay_sql, query_failed};
+use super::{RumAppQuery, RumQueryRequest, build_rum_where, has_replay_sql, query_failed};
 use crate::models::query::{Filter, FilterOp};
 use crate::query_builder::{QueryClauses, escape_string_literal, sanitize_datetime};
 use crate::{AppState, TenantContext};
@@ -93,10 +93,19 @@ pub async fn summary(
     Extension(tenant): Extension<TenantContext>,
     Json(req): Json<RumAppQuery>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
-    let req = req.scoped();
+    fetch_summary(&state.ch, &tenant.tenant_id, &req.scoped())
+        .await
+        .map(Json)
+}
+
+pub(super) async fn fetch_summary(
+    ch: &clickhouse::Client,
+    tenant: &str,
+    req: &RumQueryRequest,
+) -> Result<serde_json::Value, (StatusCode, String)> {
     let s = fetch_session_stats(
-        &state.ch,
-        &tenant.tenant_id,
+        ch,
+        tenant,
         &req.filters,
         &req.time_range.from,
         &req.time_range.to,
@@ -107,7 +116,7 @@ pub async fn summary(
     } else {
         s.error_sessions as f64 / s.sessions as f64
     };
-    Ok(Json(serde_json::json!({
+    Ok(serde_json::json!({
         "sessions": s.sessions,
         "users": s.users,
         "visitors": s.visitors,
@@ -117,7 +126,7 @@ pub async fn summary(
         "error_rate": error_rate,
         "avg_load_ms": s.avg_load_ms,
         "bounce_rate": s.bounce_rate,
-    })))
+    }))
 }
 
 #[derive(Debug, Deserialize)]
@@ -146,11 +155,8 @@ const SESSION_COLUMNS: &str = "SessionId AS session_id, \
     max(max_browser) AS browser, max(max_os) AS os, max(max_device) AS device, \
     max(max_country) AS country, max(max_environment) AS environment";
 
-/// The session list over the rollup `table`. Request filters (on raw RUM
-/// columns) select sessions through a raw subquery. With `count`, the number of
-/// matching sessions instead of a page of them.
-fn sessions_sql(table: &str, tenant: &str, req: &SessionsRequest, count: bool) -> String {
-    let query = &req.base.query;
+/// Both session lists use the same rollup bounds and raw event filters.
+fn session_scope(tenant: &str, app: &str, query: &RumQueryRequest) -> (String, Vec<String>) {
     let escaped_tenant = escape_string_literal(tenant);
     let from = sanitize_datetime(&query.time_range.from);
     let to = sanitize_datetime(&query.time_range.to);
@@ -160,11 +166,8 @@ fn sessions_sql(table: &str, tenant: &str, req: &SessionsRequest, count: bool) -
         format!("event_day >= toDate(parseDateTimeBestEffort('{from}')) - 1"),
         format!("event_day <= toDate(parseDateTimeBestEffort('{to}'))"),
     ];
-    if !req.base.app_name.is_empty() {
-        conditions.push(format!(
-            "AppName = '{}'",
-            escape_string_literal(&req.base.app_name)
-        ));
+    if !app.is_empty() {
+        conditions.push(format!("AppName = '{}'", escape_string_literal(app)));
     }
     if !query.filters.is_empty() {
         let raw = build_rum_where(
@@ -178,10 +181,16 @@ fn sessions_sql(table: &str, tenant: &str, req: &SessionsRequest, count: bool) -
             raw.to_sql()
         ));
     }
-    let mut having = vec![
+    let having = vec![
         format!("max(last_seen) >= parseDateTimeBestEffort('{from}')"),
         format!("min(first_seen) <= parseDateTimeBestEffort('{to}')"),
     ];
+    (conditions.join(" AND "), having)
+}
+
+fn sessions_sql(table: &str, tenant: &str, req: &SessionsRequest, count: bool) -> String {
+    let query = &req.base.query;
+    let (conditions, mut having) = session_scope(tenant, &req.base.app_name, query);
     for (flag, condition) in [
         (req.has_replay, "has_replay"),
         (req.has_error, "error_count > 0"),
@@ -196,9 +205,8 @@ fn sessions_sql(table: &str, tenant: &str, req: &SessionsRequest, count: bool) -
     let base = format!(
         "SELECT {SESSION_COLUMNS}, {} AS has_replay, \
          click_count + 5 * frustration_count + 10 * error_count + page_views AS activity_score \
-         FROM {table} WHERE {} GROUP BY SessionId HAVING {}",
-        has_replay_sql(&escaped_tenant),
-        conditions.join(" AND "),
+         FROM {table} WHERE {conditions} GROUP BY SessionId HAVING {}",
+        has_replay_sql(&escape_string_literal(tenant)),
         having.join(" AND "),
     );
     if count {
@@ -283,6 +291,41 @@ async fn sessions_table(state: &AppState) -> Result<&'static str, (StatusCode, S
         })
         .await
         .map(String::as_str)
+}
+
+#[derive(Row, Deserialize, Serialize)]
+pub(super) struct RecentSession {
+    #[serde(rename = "SessionId")]
+    session_id: String,
+    #[serde(rename = "UserId")]
+    user_id: String,
+    browser: String,
+    page_count: u64,
+    error_count: u64,
+    duration_s: f64,
+}
+
+/// The app overview needs neither a pagination count nor a replay lookup.
+pub(super) async fn recent_sessions(
+    state: &AppState,
+    tenant: &str,
+    app: &str,
+    query: &RumQueryRequest,
+) -> Result<Vec<RecentSession>, (StatusCode, String)> {
+    let table = sessions_table(state).await?;
+    let (conditions, having) = session_scope(tenant, app, query);
+    let sql = format!(
+        "SELECT SessionId, max(max_user_id) AS UserId, max(max_browser) AS browser,
+         sum(pageview_events) AS page_count, sum(error_events) AS error_count,
+         greatest(0, dateDiff('millisecond', min(first_seen), max(last_seen))) / 1000 AS duration_s
+         FROM {table} WHERE {conditions} GROUP BY SessionId HAVING {}
+         ORDER BY min(first_seen) DESC LIMIT 20",
+        having.join(" AND "),
+    );
+    crate::tenant_query(&state.ch, &sql, tenant)
+        .fetch_all::<RecentSession>()
+        .await
+        .map_err(query_failed("recent_sessions"))
 }
 
 /// POST /api/v1/rum/sessions — filterable, sortable session list.

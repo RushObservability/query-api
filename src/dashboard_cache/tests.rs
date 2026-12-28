@@ -405,6 +405,7 @@ fn only_summary_routes_and_verified_dashboard_aggregates_are_eligible() {
         "/api/v1/query/export",
         "/api/v1/auth/login",
         "/api/v1/rum/query",
+        "/api/v1/rum/overview",
         "/api/v1/rum/replay",
         "/api/v1/settings/rum",
     ] {
