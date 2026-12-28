@@ -365,7 +365,8 @@ fn requires_csrf_origin(
         )
 }
 
-/// Outermost layer: fix the audited client IP before any layer writes a row.
+/// Fix the audited client IP before any layer writes a row. Only
+/// `listen::canonical_peer_middleware` runs before this layer.
 async fn audit_client_ip_middleware(
     State(state): State<AppState>,
     mut req: Request,
@@ -2856,6 +2857,8 @@ async fn main() -> anyhow::Result<()> {
             "RUSH_ALLOWED_ORIGINS is unset or empty; cross-origin browser access is disabled"
         );
     }
+    let listen_address = rush_api::listen::api_address_from_env()
+        .map_err(|error| anyhow::anyhow!("invalid listen configuration: {error}"))?;
 
     let clickhouse_url = std::env::var("CLICKHOUSE_URL")
         .unwrap_or_else(|_| rush_api::clickhouse_client::DEFAULT_URL.to_string());
@@ -4645,26 +4648,26 @@ async fn main() -> anyhow::Result<()> {
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             audit_client_ip_middleware,
+        ))
+        // Keep this layer last (outermost): every check of the client address
+        // depends on it when the listener is dual-stack.
+        .layer(axum::middleware::from_fn(
+            rush_api::listen::canonical_peer_middleware,
         ));
     let shutdown_writer = state.writer.clone();
 
-    let port: u16 = std::env::var("RUSH_PORT")
-        .ok()
-        .and_then(|p| p.parse().ok())
-        .unwrap_or(8080);
-    let addr = SocketAddr::from(([0, 0, 0, 0], port));
     rush_api::handlers::sso::validate_base_url_config()
         .map_err(|error| anyhow::anyhow!("invalid canonical URL configuration: {error}"))?;
 
+    let listener = rush_api::listen::bind(listen_address).await?;
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
-        port = port,
+        address = %listener.local_addr()?,
         clickhouse_url = %clickhouse_url,
         row_policies = rush_api::row_policy_supported(),
         "rush-api started"
     );
 
-    let listener = tokio::net::TcpListener::bind(addr).await?;
     // Graceful shutdown: on SIGINT/SIGTERM, stop accepting new connections, let
     // in-flight requests finish, then flush any buffered ingest rows so the
     // cross-request batcher never drops in-memory rows on a clean shutdown.
@@ -6941,6 +6944,21 @@ mod tenant_auth_tests {
                 < resolver.find("cache.fallback").unwrap()
         );
         assert!(resolver.contains("cache.remove(&key_hash)"));
+    }
+
+    /// On a dual-stack listener, a layer outside the conversion sees
+    /// `::ffff:a.b.c.d`, which no IPv4 address rule matches.
+    #[test]
+    fn peer_address_conversion_stays_the_outermost_layer() {
+        let app = include_str!("main.rs")
+            .split_once("let app = Router::new()")
+            .unwrap()
+            .1
+            .split_once("let shutdown_writer")
+            .unwrap()
+            .0;
+        let outermost = &app[app.rfind(".layer(").unwrap()..];
+        assert!(outermost.contains("canonical_peer_middleware"));
     }
 
     #[test]

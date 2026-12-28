@@ -24,6 +24,7 @@ pub mod integrations;
 pub mod internal_auth;
 pub mod leader;
 pub mod license;
+pub mod listen;
 pub mod llm_gateway;
 pub mod llm_providers;
 pub mod metric_firewall;

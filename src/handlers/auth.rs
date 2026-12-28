@@ -124,6 +124,8 @@ fn is_trusted_proxy(address: IpAddr, trusted_proxy_cidrs: &[String]) -> bool {
         && crate::api_key_auth::source_allowed(address, trusted_proxy_cidrs)
 }
 
+/// A dual-stack proxy can forward IPv4 clients as `::ffff:a.b.c.d`, so forwarded
+/// addresses are compared and returned in their IPv4 form.
 pub(crate) fn resolve_login_client_ip(
     peer_ip: IpAddr,
     headers: &HeaderMap,
@@ -139,7 +141,7 @@ pub(crate) fn resolve_login_client_ip(
     {
         let chain = raw
             .split(',')
-            .map(|value| value.trim().parse::<IpAddr>())
+            .map(|value| value.trim().parse::<IpAddr>().map(|ip| ip.to_canonical()))
             .collect::<Result<Vec<_>, _>>();
         let Ok(chain) = chain else {
             return peer_ip;
@@ -158,6 +160,7 @@ pub(crate) fn resolve_login_client_ip(
         .get("x-real-ip")
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.trim().parse::<IpAddr>().ok())
+        .map(|ip| ip.to_canonical())
         .unwrap_or(peer_ip)
 }
 
@@ -1271,6 +1274,26 @@ mod tests {
             resolve_login_client_ip("10.1.2.3".parse().unwrap(), &headers, &trusted),
             "203.0.113.9".parse::<IpAddr>().unwrap()
         );
+    }
+
+    #[test]
+    fn forwarded_ipv4_mapped_addresses_follow_the_ipv4_rules() {
+        let resolve = |name: &'static str, value: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(name, value.parse().unwrap());
+            let trusted = vec!["10.0.0.0/8".to_string()];
+            resolve_login_client_ip("10.1.2.3".parse().unwrap(), &headers, &trusted).to_string()
+        };
+
+        assert_eq!(
+            resolve(
+                "x-forwarded-for",
+                "198.51.100.1, ::ffff:203.0.113.9, ::ffff:10.20.30.40"
+            ),
+            "203.0.113.9"
+        );
+        assert_eq!(resolve("x-real-ip", "::ffff:203.0.113.9"), "203.0.113.9");
+        assert_eq!(resolve("x-real-ip", "2001:db8::9"), "2001:db8::9");
     }
 
     #[test]
