@@ -4202,6 +4202,10 @@ async fn main() -> anyhow::Result<()> {
         )
         .route("/api/v1/settings/config", get(handlers::settings::get_runtime_config))
         .route(
+            "/api/v1/settings/password-policy",
+            get(handlers::settings::get_password_policy).put(handlers::settings::set_password_policy),
+        )
+        .route(
             "/api/v1/settings/session-policy",
             get(handlers::settings::get_session_policy).put(handlers::settings::set_session_policy),
         )
@@ -6460,8 +6464,13 @@ mod tenant_auth_tests {
             &Method::PUT,
             "/api/v1/settings/session-policy"
         ));
+        assert!(!allows_unauthenticated_tenant_request(
+            &Method::PUT,
+            "/api/v1/settings/password-policy"
+        ));
         for path in [
             "/api/v1/auth/me",
+            "/api/v1/settings/password-policy",
             "/api/v1/settings/session-policy",
             "/api/v1/sso/providers",
             "/api/v1/sso/setup-token",
