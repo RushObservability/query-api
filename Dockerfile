@@ -47,6 +47,10 @@ COPY --from=builder /app/target/release/rush-anomaly-engine /usr/local/bin/anoma
 # entry, which this distroless runtime doesn't have. 999 matches the Helm
 # chart's fsGroup.
 USER 999:999
+# The program listens on loopback by default, which published ports and
+# Kubernetes probes cannot reach. `::` accepts IPv6 and IPv4 clients; the
+# container network and the published ports control the exposure.
+ENV RUSH_LISTEN_ADDR=::
 EXPOSE 8080
 
 CMD ["rush-api"]

@@ -514,6 +514,7 @@ pub async fn get_runtime_config(
 
     let session_default = |secs: i64| Some(secs.to_string());
     let mut runtime = vec![
+        config_entry("RUSH_LISTEN_ADDR", Some("127.0.0.1"), false, false),
         config_entry("RUSH_PORT", Some("8080"), false, false),
         config_entry(
             "CLICKHOUSE_URL",

@@ -120,10 +120,37 @@ orchestrator-managed secrets for production.
 Migrations run on startup, creating any missing schema objects and materialized
 views. Send collector traffic to port `8080` to start ingesting data.
 
+### Listen address
+
+The program listens on `127.0.0.1:8080` by default, so other machines cannot
+connect to it. Set `RUSH_LISTEN_ADDR` to accept network traffic:
+
+| `RUSH_LISTEN_ADDR` | Accepts |
+|---|---|
+| `127.0.0.1` or `localhost` | IPv4 clients on the same machine (default) |
+| `::1` | IPv6 clients on the same machine |
+| `0.0.0.0` | IPv4 clients on all interfaces |
+| `::` | IPv6 and IPv4 clients on all interfaces |
+| one interface address, such as `10.0.0.5` | clients that can reach that address |
+
+The container image sets `RUSH_LISTEN_ADDR=::`, because published ports and
+Kubernetes probes cannot reach loopback in a container. If the host has no IPv6
+support, `::` accepts IPv4 clients only and the API logs a warning. With
+`--network host`, the container listens on all IPv4 and IPv6 interfaces of the
+host, so set a narrower address or check the firewall rules for both families.
+
+IPv4 clients of a `::` listener keep their IPv4 address in API-key source
+networks, `RUSH_TRUSTED_PROXY_CIDRS`, login limits, and the audit log. Clients
+and proxies that connect over IPv6 match only IPv6 ranges, so add those ranges
+to API-key source networks and `RUSH_TRUSTED_PROXY_CIDRS`.
+
 ## Configuration
 
 | Variable | Default | |
 |---|---|---|
+| `RUSH_LISTEN_ADDR` | `127.0.0.1` (`::` in the container image) | one IP address without a port, or `localhost`; host names and lists stop startup. See [Listen address](#listen-address) |
+| `RUSH_PORT` | `8080` | API port; an invalid value stops startup |
+| `RUSH_WORKER_METRICS_ADDR` | `127.0.0.1:9090` | `address:port` of the unauthenticated `/metrics` listener in drain workers and the anomaly engine, such as `[::]:9090`; follows the same address rules, and an empty value disables it |
 | `CLICKHOUSE_URL` | `http://localhost:8123` | database endpoint |
 | `CLICKHOUSE_DATABASE` | `observability` | created on first run |
 | `CLICKHOUSE_USER` / `CLICKHOUSE_PASSWORD` | `default` / empty | migration, configuration, and write identity |
