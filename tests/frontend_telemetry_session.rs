@@ -161,6 +161,113 @@ async fn check_frontend_reads(
     Ok(())
 }
 
+async fn check_service_detail(
+    client: &Client,
+    base: &str,
+    clickhouse: &str,
+    viewer: &str,
+) -> Result<()> {
+    let db = clickhouse::Client::default().with_url(clickhouse);
+    db.query(
+        r#"INSERT INTO config_monitors (id, tenant_id, query_config, enabled, state, version, is_deleted)
+           VALUES ('direct','default','{"service":"shop","filters":[{"field":"service_name","value":"shop"}]}',1,'alert',1,0),
+                  ('filter','default','{"filters":[{"field":"ServiceName","value":"shop"}]}',1,'warn',1,0),
+                  ('field','default','{"filters":[{"field":"service_name","value":"shop"}]}',1,'ok',1,0),
+                  ('wrong','default','{"filters":[{"field":"host","value":"shop"}]}',1,'alert',1,0),
+                  ('disabled','default','{"service":"shop"}',0,'warn',1,0),
+                  ('other','frontend-other','{"service":"shop"}',1,'alert',1,0),
+                  ('removed','default','{"service":"shop"}',1,'alert',1,0),
+                  ('removed','default','{"service":"shop"}',1,'alert',2,1)"#,
+    ).execute().await?;
+    for (table, state) in [
+        ("config_slos", "breaching"),
+        ("config_anomaly_rules", "anomalous"),
+    ] {
+        db.query(&format!(
+            "INSERT INTO {table} (id, tenant_id, service_name, enabled, state, version)
+             VALUES ('matched','default','shop',1,'{state}',1),
+                    ('disabled','default','shop',0,'{state}',1),
+                    ('other','frontend-other','shop',1,'{state}',1),
+                    ('different','default','cart',1,'{state}',1)"
+        ))
+        .execute()
+        .await?;
+    }
+    let get = |path: &str| {
+        client
+            .get(format!("{base}/api/v1/services/{path}"))
+            .header(header::COOKIE, viewer)
+    };
+    let read = async |path: &str| {
+        get(path)
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<Value>()
+            .await
+    };
+    let anonymous = client
+        .get(format!("{base}/api/v1/services/signals?service=shop"))
+        .send()
+        .await?;
+    assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+    for route in ["signals", "overview"] {
+        assert_eq!(
+            get(&format!("{route}?service=%20")).send().await?.status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            get(&format!("{route}?service=shop"))
+                .header("x-rush-tenant", "frontend-other")
+                .send()
+                .await?
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+    assert_eq!(
+        read("signals?service=shop").await?,
+        json!({
+            "monitors": {"total":3, "alerting":1, "warning":1},
+            "slos": {"total":1, "breaching":1},
+            "anomaly_rules": {"total":1, "firing":1}
+        })
+    );
+
+    // Only a client span fails, exercising the endpoint errors fallback.
+    db.query(
+        r#"INSERT INTO observability.spans
+           (tenant_id, timestamp, service_name, trace_id, kind, duration_ns, http_method, http_path, http_status_code, attributes)
+           VALUES ('default',now()-30,'shop','a','SPAN_KIND_SERVER',100000000,'GET','/pay',200,'{}'),
+                  ('default',now()-30,'shop','a','SPAN_KIND_CLIENT',25000000,'POST','/charge',503,'{"db.system":"postgresql"}'),
+                  ('default',now()-900,'shop','b','SPAN_KIND_SERVER',100000000,'GET','/old',500,'{}'),
+                  ('frontend-other',now()-30,'shop','c','SPAN_KIND_SERVER',100000000,'GET','/other',500,'{}')"#,
+    ).execute().await?;
+    let empty = read("overview?service=missing").await?;
+    assert_eq!(empty["meta"]["partial"], false);
+    assert_eq!(empty["latency_histogram"]["total"], 0);
+    assert_eq!(empty["endpoints"]["endpoints"], json!([]));
+    let query = "service=shop&minutes=10&interval=10s";
+    let overview = read(&format!("overview?{query}")).await?;
+    assert_eq!(overview["meta"]["partial"], false, "{overview}");
+    assert_eq!(overview["latency_histogram"]["total"], 2);
+    assert_eq!(overview["endpoint_errors"]["groups"][0]["path"], "/charge");
+    for (field, route) in [
+        ("latency_histogram", "latency-histogram"),
+        ("time_breakdown", "time-breakdown"),
+        ("time_breakdown_timeseries", "time-breakdown/timeseries"),
+        ("endpoints", "endpoints"),
+        ("endpoint_errors", "errors"),
+    ] {
+        assert_eq!(
+            overview[field],
+            read(&format!("{route}?{query}")).await?,
+            "{field}"
+        );
+    }
+    Ok(())
+}
+
 async fn check_app_vitals(
     client: &Client,
     base: &str,
@@ -561,6 +668,7 @@ async fn session_cookie_delivery_preserves_general_ingest_isolation() -> Result<
         assert_eq!(attrs["count"], 1);
         assert_eq!(attrs["duration_ms_sum"], 42);
     }
+    check_service_detail(&client, &base, &clickhouse, &viewer_cookie).await?;
     check_app_vitals(&client, &base, &clickhouse, &viewer_cookie).await?;
     // Both sessions can read the saved rules, but only admins can change them.
     let policy_url = format!("{base}/api/v1/settings/password-policy");

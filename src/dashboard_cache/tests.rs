@@ -417,6 +417,10 @@ fn only_summary_routes_and_verified_dashboard_aggregates_are_eligible() {
     *req.uri_mut() = "/api/v1/services/graph?minutes=60".parse().unwrap();
     *req.method_mut() = Method::GET;
     assert_eq!(eligible(&req), Some(false));
+    *req.uri_mut() = "/api/v1/services/overview?service=shop".parse().unwrap();
+    assert_eq!(eligible(&req), Some(false));
+    *req.uri_mut() = "/api/v1/services/signals?service=shop".parse().unwrap();
+    assert_eq!(eligible(&req), None);
     *req.uri_mut() = "/api/v1/retention/global".parse().unwrap();
     *req.method_mut() = Method::PUT;
     assert!(invalidates(&req));

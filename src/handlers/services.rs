@@ -32,7 +32,9 @@ fn time_breakdown_query(
 #[cfg(test)]
 mod aggregation_tests;
 
+mod detail;
 mod tag_breakdown;
+pub use detail::{service_overview, service_signals};
 pub use tag_breakdown::service_tag_breakdown;
 
 #[derive(Debug, Serialize, Deserialize, Row)]
@@ -423,8 +425,17 @@ pub async fn service_time_breakdown(
     Extension(tenant): Extension<TenantContext>,
     Query(params): Query<TimeBreakdownParams>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
-    let tenant_id = &tenant.tenant_id;
-    let escaped_tenant = crate::query_builder::escape_string_literal(&tenant_id);
+    fetch_time_breakdown(&state.ch, &tenant.tenant_id, &params)
+        .await
+        .map(Json)
+}
+
+async fn fetch_time_breakdown(
+    ch: &clickhouse::Client,
+    tenant_id: &str,
+    params: &TimeBreakdownParams,
+) -> Result<ServiceTimeBreakdownResponse, (StatusCode, String)> {
+    let escaped_tenant = crate::query_builder::escape_string_literal(tenant_id);
     let escaped_service = crate::query_builder::escape_string_literal(&params.service);
     let minutes = params.minutes.min(10080); // max 7d
 
@@ -493,8 +504,8 @@ pub async fn service_time_breakdown(
     );
 
     let (totals_result, databases_result) = tokio::join!(
-        time_breakdown_query(&state.ch, &totals_sql, tenant_id).fetch_one::<TimeBreakdownTotals>(),
-        time_breakdown_query(&state.ch, &databases_sql, tenant_id).fetch_all::<DatabaseTimeRow>(),
+        time_breakdown_query(ch, &totals_sql, tenant_id).fetch_one::<TimeBreakdownTotals>(),
+        time_breakdown_query(ch, &databases_sql, tenant_id).fetch_all::<DatabaseTimeRow>(),
     );
 
     let totals = totals_result.map_err(|e| {
@@ -506,8 +517,8 @@ pub async fn service_time_breakdown(
         (StatusCode::INTERNAL_SERVER_ERROR, "query failed".into())
     })?;
 
-    Ok(Json(ServiceTimeBreakdownResponse {
-        service_name: params.service,
+    Ok(ServiceTimeBreakdownResponse {
+        service_name: params.service.clone(),
         minutes,
         request_count: totals.request_count,
         wall_time_ms: totals.wall_time_ms,
@@ -516,7 +527,7 @@ pub async fn service_time_breakdown(
         database_call_time_ms: totals.database_call_time_ms,
         database_calls: totals.database_calls,
         databases,
-    }))
+    })
 }
 
 fn time_breakdown_timeseries_sql(
@@ -554,12 +565,21 @@ pub async fn service_time_breakdown_timeseries(
     Extension(tenant): Extension<TenantContext>,
     Query(params): Query<TimeBreakdownParams>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
-    let tenant_id = &tenant.tenant_id;
+    fetch_time_breakdown_timeseries(&state.ch, &tenant.tenant_id, &params)
+        .await
+        .map(Json)
+}
+
+async fn fetch_time_breakdown_timeseries(
+    ch: &clickhouse::Client,
+    tenant_id: &str,
+    params: &TimeBreakdownParams,
+) -> Result<ServiceTimeBreakdownTimeseriesResponse, (StatusCode, String)> {
     let minutes = params.minutes.min(10080); // max 7d
     let (interval, bucket_secs) = breakdown_interval(minutes, &params.interval);
     let sql = time_breakdown_timeseries_sql(tenant_id, &params.service, minutes, bucket_secs);
 
-    let buckets = time_breakdown_query(&state.ch, &sql, tenant_id)
+    let buckets = time_breakdown_query(ch, &sql, tenant_id)
         .fetch_all::<ServiceTimeBreakdownAggregateBucket>()
         .await
         .map_err(|e| {
@@ -570,12 +590,12 @@ pub async fn service_time_breakdown_timeseries(
         .map(ServiceTimeBreakdownBucket::from)
         .collect();
 
-    Ok(Json(ServiceTimeBreakdownTimeseriesResponse {
-        service_name: params.service,
+    Ok(ServiceTimeBreakdownTimeseriesResponse {
+        service_name: params.service.clone(),
         minutes,
         interval: interval.to_string(),
         buckets,
-    }))
+    })
 }
 
 // ═══ Latency Histogram ═══
@@ -600,7 +620,7 @@ pub struct LatencyHistBucket {
     pub count: u64,
 }
 
-#[derive(Debug, Deserialize, Row)]
+#[derive(Debug, Default, Deserialize, Row)]
 struct LatencyPercentilesRow {
     p50_ms: f64,
     p95_ms: f64,
@@ -622,10 +642,25 @@ pub async fn service_latency_histogram(
     Extension(tenant): Extension<TenantContext>,
     Query(params): Query<LatencyHistParams>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
-    let tenant_id = &tenant.tenant_id;
-    let escaped_tenant = crate::query_builder::escape_string_literal(&tenant_id);
-    let escaped_service = crate::query_builder::escape_string_literal(&params.service);
-    let minutes = params.minutes.min(10080); // max 7d
+    fetch_latency_histogram(
+        &state.ch,
+        &tenant.tenant_id,
+        &params.service,
+        params.minutes,
+    )
+    .await
+    .map(Json)
+}
+
+async fn fetch_latency_histogram(
+    ch: &clickhouse::Client,
+    tenant_id: &str,
+    service: &str,
+    minutes: u64,
+) -> Result<LatencyHistResponse, (StatusCode, String)> {
+    let escaped_tenant = crate::query_builder::escape_string_literal(tenant_id);
+    let escaped_service = crate::query_builder::escape_string_literal(service);
+    let minutes = minutes.min(10080); // max 7d
 
     // Bucket by log2(ms). greatest(..., 0.001) floors at 1µs so log2 stays finite
     // for zero/near-zero durations; those land in the smallest bucket.
@@ -653,8 +688,8 @@ pub async fn service_latency_histogram(
     );
 
     let (buckets_res, pct_res) = tokio::join!(
-        crate::tenant_query(&state.ch, &bucket_sql, tenant_id).fetch_all::<LatencyHistBucket>(),
-        crate::tenant_query(&state.ch, &pct_sql, tenant_id).fetch_one::<LatencyPercentilesRow>(),
+        crate::tenant_query(ch, &bucket_sql, tenant_id).fetch_all::<LatencyHistBucket>(),
+        crate::tenant_query(ch, &pct_sql, tenant_id).fetch_optional::<LatencyPercentilesRow>(),
     );
 
     let buckets = buckets_res.map_err(|e| {
@@ -662,21 +697,18 @@ pub async fn service_latency_histogram(
         (StatusCode::INTERNAL_SERVER_ERROR, "query failed".into())
     })?;
 
-    // No rows ⇒ no traffic in window; return an empty distribution rather than 500.
-    let pct = pct_res.unwrap_or(LatencyPercentilesRow {
-        p50_ms: 0.0,
-        p95_ms: 0.0,
-        p99_ms: 0.0,
-        total: 0,
-    });
+    // Only an empty result is zero traffic. A query failure makes the panel unavailable.
+    let pct = pct_res
+        .map_err(|e| crate::api_error::internal_legacy("service_latency_histogram", e))?
+        .unwrap_or_default();
 
-    Ok(Json(LatencyHistResponse {
+    Ok(LatencyHistResponse {
         buckets,
         p50_ms: pct.p50_ms,
         p95_ms: pct.p95_ms,
         p99_ms: pct.p99_ms,
         total: pct.total,
-    }))
+    })
 }
 
 // ═══ Endpoint / Operation breakdown ═══
@@ -725,11 +757,28 @@ pub async fn service_endpoints(
     Extension(tenant): Extension<TenantContext>,
     Query(params): Query<EndpointParams>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
-    let tenant_id = &tenant.tenant_id;
-    let escaped_tenant = crate::query_builder::escape_string_literal(&tenant_id);
-    let escaped_service = crate::query_builder::escape_string_literal(&params.service);
-    let minutes = params.minutes.min(10080); // max 7d
-    let operation_mode = params.mode == "operation";
+    fetch_endpoints(
+        &state.ch,
+        &tenant.tenant_id,
+        &params.service,
+        params.minutes,
+        &params.mode,
+    )
+    .await
+    .map(Json)
+}
+
+async fn fetch_endpoints(
+    ch: &clickhouse::Client,
+    tenant_id: &str,
+    service: &str,
+    minutes: u64,
+    mode: &str,
+) -> Result<EndpointsResponse, (StatusCode, String)> {
+    let escaped_tenant = crate::query_builder::escape_string_literal(tenant_id);
+    let escaped_service = crate::query_builder::escape_string_literal(service);
+    let minutes = minutes.min(10080); // max 7d
+    let operation_mode = mode == "operation";
 
     // Common RED aggregates; only the grouping key + filter differ by mode.
     let err_expr = format!("countIf({ERROR_SPAN}) AS errors");
@@ -765,7 +814,7 @@ pub async fn service_endpoints(
         )
     };
 
-    let endpoints = crate::tenant_query(&state.ch, &sql, tenant_id)
+    let endpoints = crate::tenant_query(ch, &sql, tenant_id)
         .fetch_all::<EndpointRow>()
         .await
         .map_err(|e| {
@@ -773,14 +822,14 @@ pub async fn service_endpoints(
             (StatusCode::INTERNAL_SERVER_ERROR, "query failed".into())
         })?;
 
-    Ok(Json(EndpointsResponse {
+    Ok(EndpointsResponse {
         endpoints,
         mode: if operation_mode {
             "operation".into()
         } else {
             "server".into()
         },
-    }))
+    })
 }
 
 // ═══ Top Errors (error grouping) ═══
@@ -938,11 +987,28 @@ pub async fn service_errors(
     Extension(tenant): Extension<TenantContext>,
     Query(params): Query<ErrorsParams>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
-    let tenant_id = &tenant.tenant_id;
-    let escaped_tenant = crate::query_builder::escape_string_literal(&tenant_id);
-    let escaped_service = crate::query_builder::escape_string_literal(&params.service);
-    let minutes = params.minutes.min(10080); // max 7d
-    let message_mode = params.mode == "message";
+    fetch_errors(
+        &state.ch,
+        &tenant.tenant_id,
+        &params.service,
+        params.minutes,
+        &params.mode,
+    )
+    .await
+    .map(Json)
+}
+
+async fn fetch_errors(
+    ch: &clickhouse::Client,
+    tenant_id: &str,
+    service: &str,
+    minutes: u64,
+    mode: &str,
+) -> Result<ErrorsResponse, (StatusCode, String)> {
+    let escaped_tenant = crate::query_builder::escape_string_literal(tenant_id);
+    let escaped_service = crate::query_builder::escape_string_literal(service);
+    let minutes = minutes.min(10080); // max 7d
+    let message_mode = mode == "message";
 
     let sql = if message_mode {
         let template = LOG_BODY_TEMPLATE;
@@ -966,7 +1032,6 @@ pub async fn service_errors(
         endpoint_errors_sql(&escaped_tenant, &escaped_service, minutes, true)
     };
 
-    let ch = &state.ch;
     let fetch = |sql: String| async move {
         crate::tenant_query(ch, &sql, tenant_id)
             .fetch_all::<ErrorGroup>()
@@ -997,12 +1062,12 @@ pub async fn service_errors(
         .await?;
     }
 
-    Ok(Json(ErrorsResponse {
+    Ok(ErrorsResponse {
         groups,
         mode: if message_mode {
             "message".into()
         } else {
             "endpoint".into()
         },
-    }))
+    })
 }
