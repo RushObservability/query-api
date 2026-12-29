@@ -2110,28 +2110,53 @@ fn internal_sre_route_allowed(method: &Method, path: &str) -> bool {
 
 /// Collectors with a revoked key retry constantly. Record one audit event per
 /// key prefix per minute so the append-only audit chain isn't flooded.
-fn should_audit_rejected_key(prefix: &str) -> bool {
-    static LAST_AUDITED: std::sync::LazyLock<dashmap::DashMap<String, std::time::Instant>> =
-        std::sync::LazyLock::new(dashmap::DashMap::new);
-    const WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
-    let now = std::time::Instant::now();
-    if LAST_AUDITED.len() > 10_000 {
-        LAST_AUDITED.retain(|_, at| now.duration_since(*at) < WINDOW);
+const REJECTED_KEY_AUDIT_WINDOW: Duration = Duration::from_secs(60);
+const REJECTED_KEY_AUDIT_MAX_PREFIXES: usize = 10_000;
+
+struct RejectedKeyAuditThrottle {
+    last_audited: std::collections::HashMap<String, std::time::Instant>,
+    last_pruned: std::time::Instant,
+}
+
+impl RejectedKeyAuditThrottle {
+    fn new() -> Self {
+        Self {
+            last_audited: std::collections::HashMap::new(),
+            last_pruned: std::time::Instant::now(),
+        }
     }
-    let mut due = false;
-    LAST_AUDITED
-        .entry(prefix.to_string())
-        .and_modify(|at| {
-            if now.duration_since(*at) >= WINDOW {
-                *at = now;
-                due = true;
+
+    fn should_audit(&mut self, prefix: &str, now: std::time::Instant) -> bool {
+        if let Some(at) = self.last_audited.get_mut(prefix) {
+            if now.duration_since(*at) < REJECTED_KEY_AUDIT_WINDOW {
+                return false;
             }
-        })
-        .or_insert_with(|| {
-            due = true;
-            now
-        });
-    due
+            *at = now;
+            return true;
+        }
+        if self.last_audited.len() >= REJECTED_KEY_AUDIT_MAX_PREFIXES {
+            // Prune at most once every five seconds, even under a flood of new keys.
+            if now.duration_since(self.last_pruned) >= Duration::from_secs(5) {
+                self.last_audited
+                    .retain(|_, at| now.duration_since(*at) < REJECTED_KEY_AUDIT_WINDOW);
+                self.last_pruned = now;
+            }
+            if self.last_audited.len() >= REJECTED_KEY_AUDIT_MAX_PREFIXES {
+                return false;
+            }
+        }
+        self.last_audited.insert(prefix.to_string(), now);
+        true
+    }
+}
+
+fn should_audit_rejected_key(prefix: &str) -> bool {
+    static THROTTLE: std::sync::LazyLock<std::sync::Mutex<RejectedKeyAuditThrottle>> =
+        std::sync::LazyLock::new(|| std::sync::Mutex::new(RejectedKeyAuditThrottle::new()));
+    THROTTLE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .should_audit(prefix, std::time::Instant::now())
 }
 
 fn should_audit_route_denial(signal: Option<&str>) -> bool {
@@ -5009,8 +5034,9 @@ mod query_deadline_tests {
 #[cfg(test)]
 mod tenant_auth_tests {
     use super::{
-        CredentialKind, DashboardSourceChecks, DashboardSourceLookup, KeyLookup, SourceAccess,
-        TenantResolution, WorkloadSourceKind, allows_unauthenticated_tenant_request,
+        CredentialKind, DashboardSourceChecks, DashboardSourceLookup, KeyLookup,
+        REJECTED_KEY_AUDIT_MAX_PREFIXES, REJECTED_KEY_AUDIT_WINDOW, RejectedKeyAuditThrottle,
+        SourceAccess, TenantResolution, WorkloadSourceKind, allows_unauthenticated_tenant_request,
         api_key_public_prefix, credential_route_denial, dashboard_source_candidate,
         dashboard_upgrade, effective_route_ingest_auth_required, explicit_ingest_tenant,
         ingest_signal_for_route, internal_sre_route_allowed, is_explain_collector_route,
@@ -6662,6 +6688,20 @@ mod tenant_auth_tests {
         assert!(should_audit_rejected_key(&prefix));
         assert!(!should_audit_rejected_key(&prefix));
         assert!(should_audit_rejected_key(&format!("{prefix}x")));
+    }
+
+    #[test]
+    fn rejected_key_audit_map_stays_bounded_and_reuses_expired_slots() {
+        let mut throttle = RejectedKeyAuditThrottle::new();
+        let now = std::time::Instant::now();
+        for index in 0..REJECTED_KEY_AUDIT_MAX_PREFIXES {
+            assert!(throttle.should_audit(&format!("rush_{index:07}"), now));
+        }
+        assert!(!throttle.should_audit("rush_overflow", now));
+        assert_eq!(throttle.last_audited.len(), REJECTED_KEY_AUDIT_MAX_PREFIXES);
+        assert!(throttle.should_audit("rush_0000000", now + REJECTED_KEY_AUDIT_WINDOW));
+        assert!(throttle.should_audit("rush_overflow", now + REJECTED_KEY_AUDIT_WINDOW));
+        assert_eq!(throttle.last_audited.len(), 2);
     }
 
     #[test]
