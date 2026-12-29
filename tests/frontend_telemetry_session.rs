@@ -1743,6 +1743,10 @@ async fn session_cookie_delivery_preserves_general_ingest_isolation() -> Result<
         "create isolated viewer failed: {}",
         viewer.status()
     );
+    let viewer_id = viewer.json::<Value>().await?["id"]
+        .as_str()
+        .context("viewer id")?
+        .to_owned();
     let viewer_cookie = login(&client, &base, "frontendviewer", &viewer_password).await?;
     let viewer_request = || {
         client
@@ -1964,10 +1968,6 @@ async fn session_cookie_delivery_preserves_general_ingest_isolation() -> Result<
         .await?;
     assert_eq!(saved["policy"], policy);
 
-    let viewer_id = viewer.json::<Value>().await?["id"]
-        .as_str()
-        .context("viewer id")?
-        .to_owned();
     let reset = |new_password: &str| {
         client
             .put(format!("{base}/api/v1/users/{viewer_id}/password"))
