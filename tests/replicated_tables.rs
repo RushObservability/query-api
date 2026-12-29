@@ -127,18 +127,29 @@ async fn startup_rejects_data_that_is_not_replicated(cluster: &Cluster) -> anyho
         error.contains("replica-2: default.config_tenants"),
         "{error}"
     );
-    cluster
-        .run(2, "DROP TABLE default.config_tenants SYNC")
-        .await?;
 
+    // An installation that ran without the option has all of these. One error
+    // names everything.
     cluster
         .run(1, "CREATE DATABASE observability ENGINE = Atomic")
         .await?;
+    cluster
+        .run(
+            1,
+            "CREATE TABLE observability.logs (id String) ENGINE = MergeTree ORDER BY id",
+        )
+        .await?;
     let error = format!("{:#}", cluster.migrate().await.unwrap_err());
-    assert!(
-        error.contains("replica-1: observability (Atomic)"),
-        "{error}"
-    );
+    for expected in [
+        "replica-1: observability (Atomic)",
+        "replica-1: observability.logs",
+        "replica-2: default.config_tenants",
+    ] {
+        assert!(error.contains(expected), "{expected} is not in: {error}");
+    }
+    cluster
+        .run(2, "DROP TABLE default.config_tenants SYNC")
+        .await?;
     cluster.run(1, "DROP DATABASE observability SYNC").await
 }
 

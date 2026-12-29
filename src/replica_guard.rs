@@ -96,23 +96,31 @@ pub(crate) async fn preflight(client: &Client, replicated: bool) -> anyhow::Resu
     .fetch_all::<String>()
     .await
     .map_err(explain_replica_error)?;
+    let tables: Vec<_> = plain_tables(client)
+        .await?
+        .into_iter()
+        .map(|(host, table)| format!("{host}: {table}"))
+        .collect();
+    // An existing installation has both. Report them together, so that the
+    // operator sees all the data that is in the way.
+    let mut found = Vec::new();
+    if !databases.is_empty() {
+        found.push(format!(
+            "these databases are not Replicated: {}",
+            databases.join(", ")
+        ));
+    }
+    if !tables.is_empty() {
+        found.push(format!(
+            "these tables are not replicated: {}",
+            tables.join(", ")
+        ));
+    }
     ensure!(
-        databases.is_empty(),
-        "{REPLICATION_ENV} is on, but these databases are not Replicated: {}. Rush does not \
-         convert existing data. Use an empty ClickHouse cluster",
-        databases.join(", ")
-    );
-
-    let tables = plain_tables(client).await?;
-    ensure!(
-        tables.is_empty(),
-        "{REPLICATION_ENV} is on, but these tables are not replicated: {}. Rush does not \
-         convert existing data. Use an empty ClickHouse cluster",
-        tables
-            .iter()
-            .map(|(host, table)| format!("{host}: {table}"))
-            .collect::<Vec<_>>()
-            .join(", ")
+        found.is_empty(),
+        "{REPLICATION_ENV} is on, but {}. Rush does not convert existing data. Use an empty \
+         ClickHouse cluster",
+        found.join("; and ")
     );
     Ok(())
 }
