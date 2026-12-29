@@ -268,6 +268,106 @@ async fn check_service_detail(
     Ok(())
 }
 
+async fn check_trace_funnels(
+    client: &Client,
+    base: &str,
+    clickhouse: &str,
+    admin: &str,
+) -> Result<()> {
+    let start = time::OffsetDateTime::now_utc().unix_timestamp() - 60;
+    let db = clickhouse::Client::default().with_url(clickhouse);
+    // Offsets are in nanoseconds. Insert out of order and reuse trace IDs across tenants.
+    db.query(
+        "INSERT INTO observability.spans
+         (tenant_id, trace_id, timestamp, span_id, parent_span_id, service_name, http_path, http_status_code, duration_ns)
+         SELECT tenant, trace, fromUnixTimestamp64Nano(? + ns), span, parent,
+                if(path = '/charge', 'payments', 'risk'), path, code, duration
+         FROM values(
+            'tenant String, trace String, ns UInt64, span String, parent String, path String, code UInt16, duration UInt64',
+            ('default','retry',5,'c','','/check',0,0),
+            ('default','retry',1,'a','','/check',0,0),
+            ('default','retry',3,'b','','/charge',201,6),
+            ('default','retry',6,'d','','/check',0,0),
+            ('default','child',2,'a','','/charge',201,5),
+            ('default','child',2,'b','a','/check',0,0),
+            ('default','declined',2,'a','','/charge',402,6),
+            ('default','declined',3,'b','','/check',0,0),
+            ('default','late-response',2,'a','','/charge',201,8),
+            ('default','late-response',3,'b','','/check',0,0),
+            ('default','reversed',4,'a','','/charge',201,5),
+            ('default','reversed',2,'b','','/check',0,0),
+            ('default','collision',1,'a','','/charge',201,8),
+            ('frontend-other','collision',3,'b','','/check',0,0),
+            ('default','unrelated',3,'a','','/charge',201,6),
+            ('default','unrelated',3,'b','','/check',0,0),
+            ('default','skipped',2,'a','','/charge',201,4),
+            ('default','orphan',3,'b','','/check',0,0),
+            ('default','outside',0,'a','','/charge',201,6),
+            ('default','outside',3,'b','','/check',0,0),
+            ('default','',2,'a','','/charge',201,4),
+            ('default','',3,'b','','/check',0,0)
+         )",
+    )
+    .bind(start * 1_000_000_000)
+    .execute()
+    .await?;
+
+    let post = |path: &str| {
+        client
+            .post(format!("{base}/api/v1/funnels{path}"))
+            .header(header::ORIGIN, base)
+            .header(header::COOKIE, admin)
+    };
+    let run = async |steps: Value| -> Result<Value> {
+        let created = post("")
+            .json(&json!({"name":"Charge","steps":steps}))
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<Value>()
+            .await?;
+        let id = created["id"].as_str().context("funnel ID")?;
+        let time = |ns| {
+            time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(start) * 1_000_000_000 + ns)
+                .unwrap()
+                .format(&time::format_description::well_known::Rfc3339)
+                .unwrap()
+        };
+        let result = post(&format!("/{id}/run"))
+            .json(&json!({"from":time(1), "to":time(9)}))
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<Value>()
+            .await?;
+        assert_eq!(result["ordered"], true);
+        assert_eq!(result["funnel_id"], id);
+        Ok(result["steps"].clone())
+    };
+    let check = json!({"label":"Check","service_name":"risk","http_path_prefix":"/check"});
+    let result = run(json!([
+        {"label":"Start","service_name":"payments","http_path_prefix":"/charge"},
+        check,
+        {"label":"Approved","http_path_prefix":"/charge","min_status_code":200,"max_status_code":299}
+    ])).await?;
+    assert_eq!(
+        result,
+        json!([
+            {"label":"Start","count":8,"pct_of_first":100.0,"pct_of_prev":100.0,"drop_off":0},
+            {"label":"Check","count":4,"pct_of_first":50.0,"pct_of_prev":50.0,"drop_off":4},
+            {"label":"Approved","count":2,"pct_of_first":25.0,"pct_of_prev":50.0,"drop_off":2}
+        ])
+    );
+    // Only the retry trace has two distinct check events.
+    let repeated = run(json!([check, check])).await?;
+    assert_eq!(repeated[1]["count"], 1);
+    let empty = run(json!([{"label":"Missing","service_name":"absent"}, check])).await?;
+    assert_eq!(empty[0]["count"], 0);
+    assert_eq!(empty[1]["count"], 0);
+    assert_eq!(empty[1]["pct_of_first"], 0.0);
+    Ok(())
+}
+
 async fn check_anomaly_evidence(
     client: &Client,
     base: &str,
@@ -1089,6 +1189,7 @@ async fn session_cookie_delivery_preserves_general_ingest_isolation() -> Result<
         assert_eq!(attrs["count"], 1);
         assert_eq!(attrs["duration_ms_sum"], 42);
     }
+    check_trace_funnels(&client, &base, &clickhouse, &cookie).await?;
     check_service_detail(&client, &base, &clickhouse, &viewer_cookie).await?;
     check_anomaly_evidence(&client, &base, &clickhouse, &viewer_cookie).await?;
     check_app_vitals(&client, &base, &clickhouse, &viewer_cookie).await?;

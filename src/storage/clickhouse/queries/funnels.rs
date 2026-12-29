@@ -1,5 +1,6 @@
 use crate::handlers::users::{require_auth, require_write};
-use crate::query_builder::{QueryClauses, sanitize_datetime};
+use crate::query_builder::escape_string_literal;
+use crate::timestamps::TimestampExt;
 use crate::{AppState, TenantContext};
 use axum::{
     Json,
@@ -50,36 +51,24 @@ pub struct FunnelResultStep {
 #[derive(Debug, Serialize)]
 pub struct FunnelResult {
     pub funnel_id: String,
+    pub ordered: bool,
     pub steps: Vec<FunnelResultStep>,
 }
 
 #[derive(clickhouse::Row, serde::Deserialize)]
-struct TraceCountRow {
-    count: u64,
+struct FunnelCounts {
+    counts: Vec<u64>,
 }
 
-/// Build PREWHERE + WHERE clauses for a funnel step query on spans.
-/// PREWHERE: tenant_id + timestamp range (both in primary key) — granule-level filtering.
-/// WHERE: optional service/path/status filters.
-fn step_clauses(step: &FunnelStep, from: &str, to: &str, tenant_id: &str) -> QueryClauses {
-    let escaped_tenant = crate::query_builder::escape_string_literal(&tenant_id);
-    let safe_from = sanitize_datetime(from);
-    let safe_to = sanitize_datetime(to);
-    let prewhere = format!(
-        "tenant_id = '{escaped_tenant}' \
-         AND timestamp >= parseDateTimeBestEffort('{safe_from}') \
-         AND timestamp <= parseDateTimeBestEffort('{safe_to}')"
-    );
+fn step_condition(step: &FunnelStep) -> String {
     let mut conditions = Vec::new();
-    if let Some(svc) = &step.service_name {
-        let safe = crate::query_builder::escape_string_literal(svc);
-        conditions.push(format!("service_name = '{safe}'"));
+    if let Some(service) = &step.service_name {
+        let service = escape_string_literal(service);
+        conditions.push(format!("service_name = '{service}'"));
     }
     if let Some(prefix) = &step.http_path_prefix {
-        let safe = crate::query_builder::escape_string_literal(prefix)
-            .replace('%', "\\%")
-            .replace('_', "\\_");
-        conditions.push(format!("http_path LIKE '{safe}%'"));
+        let prefix = escape_string_literal(prefix);
+        conditions.push(format!("startsWith(http_path, '{prefix}')"));
     }
     if let Some(min) = step.min_status_code {
         conditions.push(format!("http_status_code >= {min}"));
@@ -87,27 +76,91 @@ fn step_clauses(step: &FunnelStep, from: &str, to: &str, tenant_id: &str) -> Que
     if let Some(max) = step.max_status_code {
         conditions.push(format!("http_status_code <= {max}"));
     }
-    QueryClauses {
-        prewhere,
-        where_clause: conditions.join(" AND "),
+    if conditions.is_empty() {
+        return "1".to_owned();
     }
+    conditions.join(" AND ")
 }
 
-/// Each run fans out one query per step, so its window gets the same
-/// workload cap as every other telemetry read.
+// Each trace advances at most once per step. Keep the earliest reachable time and
+// every reachable (time, span ID) pair so tied retries don't depend on row order.
+// At equal start times only a direct parent link proves which span came first.
+fn funnel_sql(steps: &[FunnelStep], tenant_id: &str, from: i64, to: i64) -> String {
+    let tenant = escape_string_literal(tenant_id);
+    let mut predicates = Vec::new();
+    let mut candidates = Vec::new();
+    let mut counts = Vec::new();
+    for (i, step) in steps.iter().enumerate() {
+        let condition = step_condition(step);
+        // A status describes the response, which can follow work inside this span.
+        let event = if step.min_status_code.is_some() || step.max_status_code.is_some() {
+            predicates.push(format!(
+                "({condition} AND duration_ns <= toUInt64({to} - started)) AS step_{i}"
+            ));
+            "closed"
+        } else {
+            predicates.push(format!("({condition}) AS step_{i}"));
+            "opened"
+        };
+        candidates.push(format!("groupArrayIf({event}, step_{i})"));
+        counts.push(format!("countIf(reached >= {})", i + 1));
+    }
+    let any_step = (0..steps.len())
+        .map(|i| format!("step_{i}"))
+        .collect::<Vec<_>>()
+        .join(" OR ");
+    let first = &candidates[0];
+    let rest = candidates[1..].join(", ");
+    let predicates = predicates.join(",\n             ");
+    let counts = counts.join(", ");
+    format!(
+        "SELECT [{counts}] AS counts
+         FROM (
+           WITH
+             toUnixTimestamp64Nano(timestamp) AS started,
+             (started, span_id, parent_span_id) AS opened,
+             (started + duration_ns, '', '') AS closed,
+             {predicates},
+             (depth, valid) -> (
+                 depth + toUInt64(notEmpty(valid)),
+                 arrayMin(e -> e.1, valid),
+                 arrayMap(e -> (e.1, e.2), valid)
+             ) AS advance
+           SELECT arrayFold(
+               (prev, candidates) -> if(empty(prev.3), prev,
+                   advance(prev.1, arrayFilter(e ->
+                       e.1 > prev.2 OR
+                       (e.1 = prev.2 AND notEmpty(e.3) AND e.2 != e.3 AND has(prev.3, (e.1, e.3))),
+                       candidates))),
+               [{rest}], advance(toUInt64(0), {first})
+           ).1 AS reached
+           FROM spans
+           PREWHERE tenant_id = '{tenant}'
+             AND timestamp >= fromUnixTimestamp64Nano({from}, 'UTC')
+             AND timestamp <= fromUnixTimestamp64Nano({to}, 'UTC')
+           WHERE notEmpty(trace_id) AND trace_id != '00000000000000000000000000000000'
+             AND ({any_step})
+           GROUP BY trace_id
+         )"
+    )
+}
+
 fn validate_run_range(
     req: &RunFunnelRequest,
     max_seconds: u64,
-) -> Result<(), (StatusCode, String)> {
-    crate::query_governor::ValidatedTimeRange::parse(&req.from, &req.to, max_seconds)
-        .map(|_| ())
-        .map_err(|_| {
-            (
-                StatusCode::BAD_REQUEST,
-                "from and to must be an ordered time range within the query workload limit"
-                    .to_string(),
-            )
-        })
+) -> Result<(i64, i64), (StatusCode, String)> {
+    let invalid = || {
+        (
+            StatusCode::BAD_REQUEST,
+            "from and to must be an ordered time range within the query workload limit".to_string(),
+        )
+    };
+    let range = crate::query_governor::ValidatedTimeRange::parse(&req.from, &req.to, max_seconds)
+        .map_err(|_| invalid())?;
+    Ok((
+        range.from.unix_nanos().ok_or_else(invalid)?,
+        range.to.unix_nanos().ok_or_else(invalid)?,
+    ))
 }
 
 pub async fn list_funnels(
@@ -231,7 +284,7 @@ pub async fn run_funnel(
     require_write(&state, &headers).await?;
     let max_range = crate::query_governor::active_budget()
         .map_or(30 * 86400, |budget| budget.max_time_range_secs);
-    validate_run_range(&req, max_range)?;
+    let (from, to) = validate_run_range(&req, max_range)?;
     let row = state
         .config_db
         .get_funnel(&id, &tenant.tenant_id)
@@ -242,31 +295,25 @@ pub async fn run_funnel(
     let steps: Vec<FunnelStep> = serde_json::from_str(&row.2)
         .map_err(|e| crate::api_error::internal_legacy("funnels", e))?;
 
-    // Build all SQL strings up front, then fire all step queries in parallel.
-    let sqls: Vec<String> = steps
-        .iter()
-        .map(|step| {
-            let clauses = step_clauses(step, &req.from, &req.to, &tenant.tenant_id);
-            format!(
-                "SELECT count(DISTINCT trace_id) as count FROM spans {}",
-                clauses.to_sql()
-            )
-        })
-        .collect();
-
-    let futures: Vec<_> = sqls
-        .iter()
-        .map(|sql| {
-            crate::tenant_query(&state.ch, sql, &tenant.tenant_id).fetch_one::<TraceCountRow>()
-        })
-        .collect();
-
-    let step_counts: Vec<u64> = futures_util::future::join_all(futures)
+    if !(2..=10).contains(&steps.len()) {
+        return Err(crate::api_error::internal_legacy(
+            "funnels",
+            "invalid stored step count",
+        ));
+    }
+    let sql = funnel_sql(&steps, &tenant.tenant_id, from, to);
+    let row = crate::tenant_query(&state.ch, &sql, &tenant.tenant_id)
+        .fetch_one::<FunnelCounts>()
         .await
-        .into_iter()
-        .map(|r| r.map(|row| row.count).unwrap_or(0))
-        .collect();
+        .map_err(|e| crate::api_error::internal_legacy("funnels", e))?;
+    Ok(Json(FunnelResult {
+        funnel_id: id,
+        ordered: true,
+        steps: result_steps(&steps, &row.counts),
+    }))
+}
 
+fn result_steps(steps: &[FunnelStep], step_counts: &[u64]) -> Vec<FunnelResultStep> {
     let first = *step_counts.first().unwrap_or(&0) as f64;
     let mut result_steps: Vec<FunnelResultStep> = Vec::new();
     let mut prev = 0u64;
@@ -299,10 +346,7 @@ pub async fn run_funnel(
         prev = count;
     }
 
-    Ok(Json(FunnelResult {
-        funnel_id: id,
-        steps: result_steps,
-    }))
+    result_steps
 }
 
 #[cfg(test)]
@@ -354,7 +398,7 @@ mod tests {
     }
 
     #[test]
-    fn step_clauses_escape_quotes_question_marks_and_like_wildcards() {
+    fn step_filters_escape_literals_and_preserve_literal_path_prefixes() {
         let step = FunnelStep {
             label: "checkout".into(),
             service_name: Some("svc'?".into()),
@@ -362,17 +406,13 @@ mod tests {
             min_status_code: None,
             max_status_code: None,
         };
-        let c = step_clauses(&step, "2026-01-01 00:00:00", "2026-01-01 01:00:00", "t?'");
-        let sql = format!("{} {}", c.prewhere, c.where_clause);
+        let sql = funnel_sql(&[step.clone(), step], "t?'", 1, 2);
         assert!(
             !sql.contains('?'),
             "raw ? would be a bind placeholder: {sql}"
         );
-        assert!(c.prewhere.contains("tenant_id = 't\\x3F'''"));
-        assert!(c.where_clause.contains("service_name = 'svc''\\x3F'"));
-        assert!(
-            c.where_clause
-                .contains("http_path LIKE '/a\\_b\\%\\x3F''%'")
-        );
+        assert!(sql.contains("tenant_id = 't\\x3F'''"));
+        assert!(sql.contains("service_name = 'svc''\\x3F'"));
+        assert!(sql.contains("startsWith(http_path, '/a_b%\\x3F''')"));
     }
 }
