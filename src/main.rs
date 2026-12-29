@@ -3863,7 +3863,7 @@ async fn main() -> anyhow::Result<()> {
         )
         .route(
             "/api/v1/funnels/{id}",
-            delete(handlers::funnels::delete_funnel),
+            put(handlers::funnels::update_funnel).delete(handlers::funnels::delete_funnel),
         )
         .route(
             "/api/v1/funnels/{id}/run",

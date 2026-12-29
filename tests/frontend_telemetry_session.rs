@@ -273,6 +273,7 @@ async fn check_trace_funnels(
     base: &str,
     clickhouse: &str,
     admin: &str,
+    viewer: &str,
 ) -> Result<()> {
     let start = time::OffsetDateTime::now_utc().unix_timestamp() - 60;
     let db = clickhouse::Client::default().with_url(clickhouse);
@@ -318,7 +319,7 @@ async fn check_trace_funnels(
             .header(header::ORIGIN, base)
             .header(header::COOKIE, admin)
     };
-    let run = async |steps: Value| -> Result<Value> {
+    let create = async |steps: Value| -> Result<String> {
         let created = post("")
             .json(&json!({"name":"Charge","steps":steps}))
             .send()
@@ -326,7 +327,9 @@ async fn check_trace_funnels(
             .error_for_status()?
             .json::<Value>()
             .await?;
-        let id = created["id"].as_str().context("funnel ID")?;
+        Ok(created["id"].as_str().context("funnel ID")?.to_owned())
+    };
+    let run = async |id: &str| -> Result<Value> {
         let time = |ns| {
             time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(start) * 1_000_000_000 + ns)
                 .unwrap()
@@ -345,11 +348,12 @@ async fn check_trace_funnels(
         Ok(result["steps"].clone())
     };
     let check = json!({"label":"Check","service_name":"risk","http_path_prefix":"/check"});
-    let result = run(json!([
+    let id = create(json!([
         {"label":"Start","service_name":"payments","http_path_prefix":"/charge"},
         check,
         {"label":"Approved","http_path_prefix":"/charge","min_status_code":200,"max_status_code":299}
     ])).await?;
+    let result = run(&id).await?;
     assert_eq!(
         result,
         json!([
@@ -358,10 +362,66 @@ async fn check_trace_funnels(
             {"label":"Approved","count":2,"pct_of_first":25.0,"pct_of_prev":50.0,"drop_off":2}
         ])
     );
+    let list = async || -> Result<Value> {
+        Ok(client
+            .get(format!("{base}/api/v1/funnels"))
+            .header(header::COOKIE, admin)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?)
+    };
+    let original = list().await?;
+    let edit = |cookie: &str| {
+        client
+            .put(format!("{base}/api/v1/funnels/{id}"))
+            .header(header::ORIGIN, base)
+            .header(header::COOKIE, cookie)
+    };
+    let changes = json!({"name":"Retry", "steps":[check, check]});
+    assert_eq!(
+        edit(viewer).json(&changes).send().await?.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        edit(admin)
+            .header("x-rush-tenant", "frontend-other")
+            .json(&changes)
+            .send()
+            .await?
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    for invalid in [
+        json!({"name":"  ","steps":[check,check]}),
+        json!({"name":"Retry","steps":[check]}),
+        json!({"name":"Retry","steps":vec![check.clone();11]}),
+        json!({"name":"Retry","steps":[check,{"label":"Invalid","min_status_code":300,"max_status_code":200}]}),
+    ] {
+        assert_eq!(
+            edit(admin).json(&invalid).send().await?.status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert_eq!(list().await?, original);
+    let saved = edit(admin)
+        .json(&changes)
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<Value>()
+        .await?;
+    assert_eq!(saved["id"], id);
+    assert_eq!(saved["created_at"], original["funnels"][0]["created_at"]);
+    assert_eq!(saved["name"], "Retry");
+    assert_eq!(saved["steps"][1]["http_path_prefix"], "/check");
+    assert_eq!(list().await?["funnels"], json!([saved]));
     // Only the retry trace has two distinct check events.
-    let repeated = run(json!([check, check])).await?;
+    let repeated = run(&id).await?;
     assert_eq!(repeated[1]["count"], 1);
-    let empty = run(json!([{"label":"Missing","service_name":"absent"}, check])).await?;
+    let empty_id = create(json!([{"label":"Missing","service_name":"absent"}, check])).await?;
+    let empty = run(&empty_id).await?;
     assert_eq!(empty[0]["count"], 0);
     assert_eq!(empty[1]["count"], 0);
     assert_eq!(empty[1]["pct_of_first"], 0.0);
@@ -1189,7 +1249,7 @@ async fn session_cookie_delivery_preserves_general_ingest_isolation() -> Result<
         assert_eq!(attrs["count"], 1);
         assert_eq!(attrs["duration_ms_sum"], 42);
     }
-    check_trace_funnels(&client, &base, &clickhouse, &cookie).await?;
+    check_trace_funnels(&client, &base, &clickhouse, &cookie, &viewer_cookie).await?;
     check_service_detail(&client, &base, &clickhouse, &viewer_cookie).await?;
     check_anomaly_evidence(&client, &base, &clickhouse, &viewer_cookie).await?;
     check_app_vitals(&client, &base, &clickhouse, &viewer_cookie).await?;
