@@ -409,7 +409,15 @@ async fn check_trace_funnels(
         .await?;
     assert_eq!(trace["trace_id"], declined["trace_id"]);
     assert_eq!(trace["span_count"], 2);
-    assert_eq!(trace["spans"][0]["span_id"], declined["span_id"]);
+    // The trace has two independent roots, which can arrive in either order.
+    let entry = trace["spans"]
+        .as_array()
+        .context("missing trace spans")?
+        .iter()
+        .find(|span| span["span_id"] == declined["span_id"])
+        .context("drop-off entry span missing from trace")?;
+    assert_eq!(entry["http_path"], "/charge");
+    assert_eq!(entry["http_status_code"], 402);
     for body in [
         json!({"query":query,"step":1}),
         json!({"query":query,"step":4}),
