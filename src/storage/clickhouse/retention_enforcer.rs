@@ -46,9 +46,16 @@ pub fn spawn_retention_enforcer(
             let start = std::time::Instant::now();
             let ok = crate::leader::fenced(lease.clone(), async {
                 let mut ok = true;
+                // A replica that lacks rows answers with default or old limits,
+                // and a delete cannot be undone.
+                let config_is_complete = config_db.config_is_complete().await;
+                if !config_is_complete {
+                    tracing::warn!(engine = "retention", "retention settings were not applied, because a ClickHouse replica lacks config rows");
+                    ok = false;
+                }
                 // Apply table-level TTLs from the UI-editable global-retention store
                 // (the source of truth; rush.toml only seeds it and was applied at boot).
-                if !dry_run && crate::leader::ensure_leader().is_ok() {
+                if config_is_complete && !dry_run && crate::leader::ensure_leader().is_ok() {
                     if let Err(e) = apply_global_retention_ttls(&ch, &config_db).await {
                         tracing::error!(error = %e, engine = "retention", "applying global retention TTLs failed");
                         ok = false;
@@ -58,8 +65,10 @@ pub fn spawn_retention_enforcer(
                     tracing::error!(error = %e, engine = "retention", "global retention enforcement failed");
                     ok = false;
                 }
-                if let Err(e) =
-                    enforce_tenant_retention(&ch, &config, &config_db, &mut tenant_sql_done).await
+                if config_is_complete
+                    && let Err(e) =
+                        enforce_tenant_retention(&ch, &config, &config_db, &mut tenant_sql_done)
+                            .await
                 {
                     tracing::error!(error = %e, engine = "retention", "tenant retention enforcement failed");
                     ok = false;

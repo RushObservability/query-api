@@ -2,6 +2,7 @@
 pub mod ch_writer;
 pub mod clickhouse_client;
 pub mod clickhouse_config;
+pub mod clickhouse_ddl;
 pub mod detection_query;
 pub mod ingest_rate;
 pub mod leader;
@@ -13,6 +14,8 @@ pub mod queries;
 pub mod query_builder;
 mod reader;
 mod reader_grants;
+pub mod replica_guard;
+pub mod replicated_write;
 pub mod retention_enforcer;
 pub mod rum_rollup;
 pub mod slo_engine;
@@ -37,6 +40,8 @@ pub struct Store {
     pub control: Arc<ConfigDb>,
     database: String,
     ingest_settings: Vec<(&'static str, String)>,
+    /// The tenant read principal. `None` with the insecure development override.
+    read_user: Option<String>,
 }
 
 fn clickhouse_boolean_option(name: &str, default: &str) -> anyhow::Result<String> {
@@ -131,6 +136,7 @@ pub(super) async fn open(config: &RushConfig, role: Role) -> anyhow::Result<Stor
             Vec::new(),
         )
     };
+    let admin_ch = replicated_write::unconfirmed_writes(admin_ch);
     let insecure_tenant_reads = matches!(
         role,
         Role::Api {
@@ -139,10 +145,12 @@ pub(super) async fn open(config: &RushConfig, role: Role) -> anyhow::Result<Stor
     );
 
     // Tenant reads use a distinct SELECT-only principal. Startup is fail-closed:
-    // custom-setting support, every strict policy, and read-principal behavior
-    // must verify before HTTP traffic is accepted. Local development may opt in
-    // to the visibly insecure compatibility mode explicitly.
-    let read_user = std::env::var("CLICKHOUSE_READ_USER")
+    // custom-setting support, the tenant filter of each query, and
+    // read-principal behavior must verify before HTTP traffic is accepted. So
+    // must every strict policy, except on replicated ClickHouse, where one bad
+    // replica must not stop Rush. Local development may opt in to the visibly
+    // insecure compatibility mode explicitly.
+    let mut read_user = std::env::var("CLICKHOUSE_READ_USER")
         .ok()
         .filter(|value| !value.trim().is_empty());
     let read_password = std::env::var("CLICKHOUSE_READ_PASSWORD")
@@ -172,23 +180,24 @@ pub(super) async fn open(config: &RushConfig, role: Role) -> anyhow::Result<Stor
             anyhow::bail!("CLICKHOUSE_READ_USER must differ from CLICKHOUSE_USER");
         }
         probe_row_policy_support(&admin_ch).await?;
-        migrations::apply_row_policies(&admin_ch, user).await?;
-        migrations::verify_row_policies(&admin_ch, &ch, user).await?;
+        let policies_verified = migrations::enforce_row_policies(&admin_ch, &ch, user).await?;
         verify_read_grants(&admin_ch, &ch, user).await?;
-        anyhow::Ok(())
+        anyhow::Ok(policies_verified)
     }
     .await;
 
     match isolation_result {
-        Ok(()) => {
+        Ok(policies_verified) => {
             mark_row_policy_enforced();
             tracing::info!(
                 read_user = read_user.as_deref().unwrap_or(""),
-                "ClickHouse tenant row policies verified and enforcing"
+                policies_verified,
+                "ClickHouse tenant isolation verified and enforcing"
             );
         }
         Err(error) if insecure_tenant_reads => {
             ch = admin_ch.clone();
+            read_user = None;
             mark_insecure_tenant_read_override();
             tracing::error!(
                 error = %error,
@@ -206,6 +215,7 @@ pub(super) async fn open(config: &RushConfig, role: Role) -> anyhow::Result<Stor
         control: config_db,
         database: clickhouse_db,
         ingest_settings: ingest_async_settings,
+        read_user,
     })
 }
 
@@ -217,7 +227,13 @@ impl Store {
             .fold(self.admin.clone(), |ch, (name, value)| {
                 ch.with_setting(*name, value.clone())
             });
-        ChWriter::new(client, buffer).with_metrics(metrics)
+        ChWriter::new(replicated_write::telemetry_ingest(client), buffer).with_metrics(metrics)
+    }
+
+    /// Check all ClickHouse replicas now and every minute. Does nothing when
+    /// replication is off.
+    pub fn watch_replicas(&self, metrics: &Arc<SelfMetrics>) {
+        replica_guard::spawn(self.admin.clone(), self.read_user.clone(), metrics.clone());
     }
 
     pub async fn start_maintenance(

@@ -24,7 +24,7 @@ async fn main() -> anyhow::Result<()> {
         std::env::var("RUSH_CONFIG").unwrap_or_else(|_| "./rush.toml".to_string());
     let config = RushConfig::load(&wide_config_path)?;
     let storage = rush_api::storage::open_worker(&config).await?;
-    let config_db = storage.control;
+    let config_db = storage.control.clone();
     tracing::info!("config db opened");
 
     let smtp_config = SmtpConfig::from_env();
@@ -33,6 +33,7 @@ async fn main() -> anyhow::Result<()> {
     // The standalone worker exports the same bounded metrics as the API process.
     let self_metrics = Arc::new(rush_api::self_metrics::SelfMetrics::new());
     config_db.attach_metrics(self_metrics.clone());
+    storage.watch_replicas(&self_metrics);
     rush_api::process_metrics::spawn(self_metrics.clone());
     let query_limits = rush_api::query_governor::QueryGovernorConfig::at_startup(
         config_db
@@ -53,7 +54,7 @@ async fn main() -> anyhow::Result<()> {
     let _metrics_server =
         rush_api::worker_metrics::spawn(self_metrics.clone(), shutdown.clone()).await?;
     let election = rush_api::leader::LeaderElection::from_env(
-        config_db.client.clone(),
+        config_db.client.raw().clone(),
         &rush_api::stats_engine::configured_instance_id(),
         self_metrics.clone(),
         Some(shutdown.clone()),

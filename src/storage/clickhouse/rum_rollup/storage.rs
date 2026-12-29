@@ -145,7 +145,7 @@ async fn execute_operation(
     let Some(ddl) = ddl else {
         return Ok(false);
     };
-    client.query(&ddl).execute().await?;
+    crate::clickhouse_ddl::execute(client, &ddl).await?;
     Ok(true)
 }
 

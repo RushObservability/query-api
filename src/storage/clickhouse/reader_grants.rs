@@ -4,6 +4,8 @@ use anyhow::{Context, ensure};
 use clickhouse::Client;
 use std::collections::HashSet;
 
+use crate::replica_guard::on_every_server;
+
 #[derive(clickhouse::Row, serde::Deserialize)]
 struct Grant {
     privilege: String,
@@ -19,33 +21,37 @@ struct Role {
     delegable: u8,
 }
 
-pub(crate) async fn verify(admin: &Client, read: &Client, user: &str) -> anyhow::Result<()> {
-    let actual = read
-        .query("SELECT currentUser()")
-        .fetch_one::<String>()
-        .await?;
-    ensure!(
-        actual == user,
-        "CLICKHOUSE_READ_USER does not match the authenticated ClickHouse principal"
-    );
-
+pub(crate) async fn verify(admin: &Client, user: &str) -> anyhow::Result<()> {
     let protected = crate::migrations::tenant_policy_tables(admin).await?;
     // The bundled chart grants a prefix for ClickHouse-generated view backing
     // tables. Never accept that prefix if it also covers an unprotected table.
-    let backing = admin.query("SELECT name FROM system.tables WHERE database = 'observability' AND startsWith(name, '.inner_id.')")
-        .fetch_all::<String>().await?;
+    let backing = on_every_server(admin, |table| {
+        format!(
+            "SELECT name FROM {} WHERE database = 'observability' AND startsWith(name, '.inner_id.')",
+            table("tables")
+        )
+    })
+    .fetch_all::<String>()
+    .await?;
     let safe_prefix = backing.iter().all(|name| protected.contains(name));
     let mut pending = vec![("user_name", user.to_owned())];
     let mut roles = HashSet::new();
     let mut saw_grant = false;
     while let Some((kind, name)) = pending.pop() {
-        // Only the two column names above/below are interpolated. User and
-        // role names are bound values, even for externally provisioned roles.
-        let grants = admin.query(&format!(
-            "SELECT toString(access_type) AS privilege, ifNull(database, '') AS db, \
-             ifNull(table, '') AS object, is_wildcard AS wildcard, grant_option AS delegable \
-             FROM system.grants WHERE {kind} = ? AND NOT is_partial_revoke"
-        )).bind(&name).fetch_all::<Grant>().await
+        // Only fixed table and column names are interpolated. User and role
+        // names are bound values, even for externally provisioned roles.
+        // Users are local to each replica unless they are in Keeper.
+        let grants = on_every_server(admin, |table| {
+            format!(
+                "SELECT toString(access_type) AS privilege, ifNull(database, '') AS db, \
+                 ifNull(table, '') AS object, is_wildcard AS wildcard, grant_option AS delegable \
+                 FROM {} WHERE {kind} = ? AND NOT is_partial_revoke",
+                table("grants")
+            )
+        })
+            .bind(&name)
+            .fetch_all::<Grant>()
+            .await
             .context("cannot inspect CLICKHOUSE_READ_USER grants (check system.grants visibility and is_wildcard support)")?;
         for grant in grants {
             saw_grant = true;
@@ -57,15 +63,17 @@ pub(crate) async fn verify(admin: &Client, read: &Client, user: &str) -> anyhow:
                 grant.object
             );
         }
-        let memberships = admin
-            .query(&format!(
+        let memberships = on_every_server(admin, |table| {
+            format!(
                 "SELECT granted_role_name AS name, with_admin_option AS delegable \
-             FROM system.role_grants WHERE {kind} = ?"
-            ))
-            .bind(&name)
-            .fetch_all::<Role>()
-            .await
-            .context("cannot inspect CLICKHOUSE_READ_USER role grants")?;
+                 FROM {} WHERE {kind} = ?",
+                table("role_grants")
+            )
+        })
+        .bind(&name)
+        .fetch_all::<Role>()
+        .await
+        .context("cannot inspect CLICKHOUSE_READ_USER role grants")?;
         for role in memberships {
             ensure!(
                 role.delegable == 0,

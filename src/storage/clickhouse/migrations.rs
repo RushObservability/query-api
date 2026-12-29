@@ -1,3 +1,6 @@
+use std::collections::BTreeSet;
+
+use anyhow::Context;
 use clickhouse::Client;
 
 use crate::config::RushConfig;
@@ -178,6 +181,50 @@ fn ngram_index_switch(value: Option<&str>) -> Option<bool> {
 const PROFILE_SAMPLE_TYPE_UPGRADE: &str =
     "ADD COLUMN IF NOT EXISTS profile_type LowCardinality(String) DEFAULT 'cpu' AFTER pod";
 
+/// Persist original insert coordinates so slim list rows can lazy-load full
+/// attributes after background part merges. Metadata-only.
+const LOG_BLOCK_COLUMNS_DDL: &str = "ALTER TABLE observability.logs MODIFY SETTING \
+     enable_block_number_column = 1, enable_block_offset_column = 1";
+
+/// ClickHouse's BAD_ARGUMENTS error code.
+const BAD_ARGUMENTS: u32 = 36;
+/// ClickHouse's TIMEOUT_EXCEEDED error code.
+const TIMEOUT_EXCEEDED: u32 = 159;
+
+fn log_block_columns_enabled(engine_full: &str) -> bool {
+    ["enable_block_number_column", "enable_block_offset_column"]
+        .iter()
+        .all(|setting| engine_full.contains(&format!("{setting} = 1")))
+}
+
+/// Turn on the block columns for log tables created before they existed.
+/// Current ClickHouse patches reject this ALTER, even when the table already has
+/// both settings, so it runs only when one is missing. A rejection is not fatal:
+/// log details then use the lookup that does not need block coordinates.
+async fn ensure_log_block_columns(client: &Client) -> anyhow::Result<()> {
+    let engine_full = client
+        .query(
+            "SELECT engine_full FROM system.tables \
+             WHERE database = 'observability' AND name = 'logs'",
+        )
+        .fetch_one::<String>()
+        .await?;
+    if log_block_columns_enabled(&engine_full) {
+        return Ok(());
+    }
+    match crate::clickhouse_ddl::execute(client, LOG_BLOCK_COLUMNS_DDL).await {
+        Err(error) if crate::clickhouse_client::error_code(&error) == Some(BAD_ARGUMENTS) => {
+            tracing::warn!(
+                %error,
+                "ClickHouse refused to enable block columns on observability.logs; \
+                 log details use the slower lookup"
+            );
+            Ok(())
+        }
+        result => Ok(result?),
+    }
+}
+
 /// Upgrade the pre-measurement profile schema without rebuilding stored parts.
 /// Called after audit initialization, before the writer or HTTP server starts.
 /// Existing rows already store normalized CPU nanoseconds, so they default to cpu.
@@ -189,12 +236,11 @@ pub async fn upgrade_profile_sample_type(client: &Client, database: &str) -> any
     if exists > 0 {
         return Ok(false);
     }
-    client
-        .query(&format!(
-            "ALTER TABLE `{database}`.profile_samples {PROFILE_SAMPLE_TYPE_UPGRADE}"
-        ))
-        .execute()
-        .await?;
+    crate::clickhouse_ddl::execute(
+        client,
+        &format!("ALTER TABLE `{database}`.profile_samples {PROFILE_SAMPLE_TYPE_UPGRADE}"),
+    )
+    .await?;
     tracing::info!(
         database,
         "upgraded profile_samples: added profile_type with legacy CPU default"
@@ -569,10 +615,6 @@ ORDER BY (tenant_id, TimestampDate, TimestampTime, ServiceName, SeverityText, Ti
 TTL TimestampDate + toIntervalDay(30)
 SETTINGS index_granularity = 8192, ttl_only_drop_parts = 1,
     enable_block_number_column = 1, enable_block_offset_column = 1",
-    // Persist original insert coordinates so slim list rows can lazy-load full
-    // attributes after background part merges. Metadata-only and idempotent.
-    "ALTER TABLE observability.logs MODIFY SETTING \
-        enable_block_number_column = 1, enable_block_offset_column = 1",
     // ── Signal usage tracking (v2: multi-tenant) ──
     r"CREATE TABLE IF NOT EXISTS observability.signal_usage
 (
@@ -988,6 +1030,13 @@ pub(crate) fn quote_table_identifier(value: &str) -> anyhow::Result<String> {
     Ok(format!("`{value}`"))
 }
 
+/// Rows that a tenant read may return. The row policies and the filter in each
+/// query use the same rule. An empty tenant matches nothing.
+const TENANT_RULE: &str =
+    "notEmpty(getSetting('rush_tenant_id')) AND tenant_id = getSetting('rush_tenant_id')";
+/// A tenant that does not exist, so that a read as this one must find no rows.
+const POLICY_PROBE_TENANT: &str = "__rush_policy_probe__";
+
 fn row_policy_sql(table: &str, read_user: &str, alter: bool) -> anyhow::Result<String> {
     let verb = if alter {
         "ALTER ROW POLICY"
@@ -997,8 +1046,7 @@ fn row_policy_sql(table: &str, read_user: &str, alter: bool) -> anyhow::Result<S
     let table = quote_table_identifier(table)?;
     Ok(format!(
         "{verb} tenant_isolation ON observability.{table} \
-         FOR SELECT USING notEmpty(getSetting('rush_tenant_id')) \
-         AND tenant_id = getSetting('rush_tenant_id') TO {read_user}"
+         FOR SELECT USING {TENANT_RULE} TO {read_user}"
     ))
 }
 
@@ -1016,16 +1064,19 @@ fn is_managed_policy_table(table: &str) -> bool {
 /// `.inner_id.*` backing tables for materialized views, so their generated names
 /// must be discovered after migrations and protected before startup continues.
 pub(crate) async fn tenant_policy_tables(client: &Client) -> anyhow::Result<Vec<String>> {
-    let rows = client
-        .query(
-            "SELECT DISTINCT table FROM system.columns \
+    // A replica that is not ready yet does not have all tables.
+    let rows = crate::replica_guard::on_every_server(client, |table| {
+        format!(
+            "SELECT DISTINCT table FROM {} \
              WHERE database = 'observability' AND name = 'tenant_id' \
                AND NOT startsWith(table, 'config_') \
                AND table != 'audit_events' \
                AND NOT endsWith(table, '_mv')",
+            table("columns")
         )
-        .fetch_all::<TenantTableRow>()
-        .await?;
+    })
+    .fetch_all::<TenantTableRow>()
+    .await?;
     let missing: Vec<String> = rows
         .iter()
         .filter(|row| !is_managed_policy_table(&row.table))
@@ -1062,12 +1113,127 @@ pub async fn apply_row_policies(client: &Client, read_user: &str) -> anyhow::Res
         "applying row-level security policies ({} tables)",
         tables.len()
     );
+    let mut refused = None;
     for table in &tables {
-        let create = row_policy_sql(table, read_user, false)?;
-        client.query(&create).execute().await?;
+        for alter in [false, true] {
+            let sql = row_policy_sql(table, read_user, alter)?;
+            match crate::clickhouse_ddl::execute(client, &sql).await {
+                // One replica can refuse a policy that the others accept. Go on,
+                // so that the others get every policy. A timeout would repeat
+                // for each table.
+                Err(error)
+                    if crate::clickhouse_ddl::replicated()
+                        && crate::clickhouse_client::error_code(&error)
+                            .is_some_and(|code| code != TIMEOUT_EXCEEDED) =>
+                {
+                    refused.get_or_insert(error);
+                }
+                result => result?,
+            }
+        }
+    }
+    refused.map_or(Ok(()), |error| Err(error.into()))
+}
 
-        let alter = row_policy_sql(table, read_user, true)?;
-        client.query(&alter).execute().await?;
+/// Value of `additional_table_filters` that limits every tenant table to the
+/// tenant of the query. `tables` adds to the fixed ones.
+pub(crate) fn tenant_table_filters(tables: &BTreeSet<String>) -> String {
+    let names: BTreeSet<&str> = ROW_POLICY_TABLES
+        .iter()
+        .copied()
+        .chain(tables.iter().map(String::as_str))
+        // The names come from ClickHouse. One with a quote would end the text.
+        // Startup stops for such a name, because it cannot be protected.
+        .filter(|table| quote_table_identifier(table).is_ok())
+        .collect();
+    let rule = TENANT_RULE.replace('\'', "\\'");
+    let filters: Vec<_> = names
+        .iter()
+        .map(|table| format!("'observability.{table}':'{rule}'"))
+        .collect();
+    format!("{{{}}}", filters.join(","))
+}
+
+/// Set up both protections for tenant reads at startup: the filter that Rush
+/// sends with each query, and the row policies on the server.
+///
+/// The filter must work, or startup stops. Without replication, the policies
+/// must be correct too. On replicated ClickHouse, Rush also starts if a replica
+/// lacks policies: the filter holds there, and `replica_guard` reports and
+/// repairs the replica. False means that the policies are not verified.
+pub async fn enforce_row_policies(
+    admin: &Client,
+    read: &Client,
+    read_user: &str,
+) -> anyhow::Result<bool> {
+    let applied = apply_row_policies(admin, read_user).await;
+    if !crate::clickhouse_ddl::replicated() {
+        applied?;
+        verify_tenant_filter(admin, read, read_user).await?;
+        verify_row_policies(admin, read, read_user).await?;
+        return Ok(true);
+    }
+    verify_tenant_filter(admin, read, read_user).await?;
+    let verified = match applied {
+        Ok(()) => verify_row_policies(admin, read, read_user).await,
+        error => error,
+    };
+    if let Err(error) = &verified {
+        tracing::error!(
+            %error,
+            "tenant row policies are not verified on every ClickHouse replica; tenant reads are \
+             limited by the filter in each query"
+        );
+    }
+    Ok(verified.is_ok())
+}
+
+/// Verify that ClickHouse applies the filter that [`crate::tenant_query`] sends.
+async fn verify_tenant_filter(
+    admin: &Client,
+    read: &Client,
+    read_user: &str,
+) -> anyhow::Result<()> {
+    let tables = tenant_policy_tables(admin).await?;
+    super::add_tenant_tables(&tables);
+
+    // No policy limits `system.one`, so only the filter can hide its row.
+    let unfiltered = |client: &Client| {
+        client
+            .query("SELECT count() FROM system.one")
+            .with_setting("additional_table_filters", "{'system.one':'dummy = 1'}")
+            .fetch_one::<u64>()
+    };
+    let rows = match unfiltered(read).await {
+        Err(error) if crate::replica_guard::lacks_read_user(admin, read_user, &error).await => {
+            unfiltered(admin).await
+        }
+        result => result,
+    };
+    anyhow::ensure!(
+        rows.context("the tenant filter could not be verified")? == 0,
+        "ClickHouse does not apply additional_table_filters, which limits tenant reads"
+    );
+
+    // The admin user has no policy either, so a table with rows proves that the
+    // filter names it correctly.
+    for table in &tables {
+        let table_identifier = quote_table_identifier(table)?;
+        let sql = format!(
+            "SELECT count() FROM (SELECT 1 FROM observability.{table_identifier} \
+             WHERE tenant_id != getSetting('rush_tenant_id') LIMIT 1)"
+        );
+        let leaked = match crate::tenant_query(admin, &sql, POLICY_PROBE_TENANT)
+            .fetch_one::<u64>()
+            .await
+        {
+            Err(error) if crate::replica_guard::lacks_tables(&error) => continue,
+            result => result?,
+        };
+        anyhow::ensure!(
+            leaked == 0,
+            "the tenant filter does not limit observability.{table}"
+        );
     }
     Ok(())
 }
@@ -1080,6 +1246,13 @@ struct ShowPolicyRow {
 #[derive(clickhouse::Row, serde::Deserialize)]
 struct IsolationProbeRow {
     leaked: u64,
+}
+
+/// Whether a policy limits rows to the tenant setting and rejects an empty one.
+pub(crate) fn is_strict_policy(filter: &str) -> bool {
+    filter.contains("tenant_id = getSetting('rush_tenant_id')")
+        && filter.contains("notEmpty(getSetting('rush_tenant_id'))")
+        && !filter.contains("getSetting('rush_tenant_id') = ''")
 }
 
 /// Verify policy definition and behavior through the SELECT-only application
@@ -1098,15 +1271,7 @@ pub async fn verify_row_policies(
         let show =
             format!("SHOW CREATE ROW POLICY tenant_isolation ON observability.{table_identifier}");
         let ddl = admin.query(&show).fetch_one::<ShowPolicyRow>().await?;
-        if !ddl
-            .statement
-            .contains("tenant_id = getSetting('rush_tenant_id')")
-            || !ddl
-                .statement
-                .contains("notEmpty(getSetting('rush_tenant_id'))")
-            || ddl.statement.contains("getSetting('rush_tenant_id') = ''")
-            || !ddl.statement.contains(read_user)
-        {
+        if !is_strict_policy(&ddl.statement) || !ddl.statement.contains(read_user) {
             anyhow::bail!(
                 "row policy on observability.{table} is missing, permissive, or targets the wrong user"
             );
@@ -1118,7 +1283,7 @@ pub async fn verify_row_policies(
         );
         let row = read
             .query(&probe)
-            .with_setting("rush_tenant_id", "__rush_policy_probe__")
+            .with_setting("rush_tenant_id", POLICY_PROBE_TENANT)
             .with_setting("max_execution_time", "10")
             .fetch_one::<IsolationProbeRow>()
             .await?;
@@ -1145,7 +1310,14 @@ pub async fn run(
         .with_user(user)
         .with_password(password);
 
+    let replicated = crate::clickhouse_ddl::init_from_env()?;
+    crate::replica_guard::preflight(&client, replicated).await?;
+    if replicated {
+        crate::replica_guard::create_databases(&client).await?;
+    }
+
     tracing::info!(
+        replicated,
         "running clickhouse migrations ({} statements)",
         MIGRATIONS.len()
     );
@@ -1153,11 +1325,15 @@ pub async fn run(
     for (i, sql) in MIGRATIONS.iter().enumerate() {
         let preview: String = sql.chars().take(80).collect();
         tracing::debug!("migration {}/{}: {}...", i + 1, MIGRATIONS.len(), preview);
-        client.query(sql).execute().await.map_err(|e| {
-            tracing::error!("migration {}/{} failed: {e}", i + 1, MIGRATIONS.len());
-            e
-        })?;
+        crate::clickhouse_ddl::execute(&client, sql)
+            .await
+            .map_err(|e| {
+                tracing::error!("migration {}/{} failed: {e}", i + 1, MIGRATIONS.len());
+                e
+            })?;
     }
+
+    ensure_log_block_columns(&client).await?;
 
     // Audit log table. Built separately from the static MIGRATIONS list because
     // its TTL is env-driven (RUSH_AUDIT_RETENTION_DAYS) and must be format!ed in.
@@ -1222,17 +1398,15 @@ SETTINGS index_granularity = 8192"
     );
 
     tracing::info!(retention_days, "creating audit_events table");
-    client.query(&ddl).execute().await?;
+    crate::clickhouse_ddl::execute(client, &ddl).await?;
     // Additive migration for QAPI-SEC-11. Empty identifiers preserve the
     // canonical format and verification behavior of pre-rotation rows.
-    client
-        .query("ALTER TABLE audit_events ADD COLUMN IF NOT EXISTS key_id String DEFAULT '' AFTER metadata")
-        .execute()
-        .await?;
-    client
-        .query("ALTER TABLE audit_events ADD COLUMN IF NOT EXISTS segment_id String DEFAULT '' AFTER key_id")
-        .execute()
-        .await?;
+    crate::clickhouse_ddl::execute(
+        client,
+        "ALTER TABLE audit_events ADD COLUMN IF NOT EXISTS key_id String DEFAULT '' AFTER metadata",
+    )
+    .await?;
+    crate::clickhouse_ddl::execute(client, "ALTER TABLE audit_events ADD COLUMN IF NOT EXISTS segment_id String DEFAULT '' AFTER key_id").await?;
     Ok(())
 }
 
@@ -1247,10 +1421,11 @@ pub(crate) async fn upgrade_audit_writer_chains(client: &Client) -> anyhow::Resu
         return Ok(false);
     }
     // Empty chain_id preserves the old global chain and its signed bytes.
-    client
-        .query("ALTER TABLE audit_events ADD COLUMN IF NOT EXISTS chain_id String DEFAULT '' AFTER seq")
-        .execute()
-        .await?;
+    crate::clickhouse_ddl::execute(
+        client,
+        "ALTER TABLE audit_events ADD COLUMN IF NOT EXISTS chain_id String DEFAULT '' AFTER seq",
+    )
+    .await?;
     Ok(true)
 }
 
@@ -1529,7 +1704,7 @@ async fn apply_log_schema_optimizations(client: &Client) {
         columns = changed_columns.join(","),
         "optimizing logs columns"
     );
-    if let Err(e) = client.query(&alter_sql).execute().await {
+    if let Err(e) = crate::clickhouse_ddl::execute(client, &alter_sql).await {
         tracing::warn!(
             columns = changed_columns.join(","),
             error = %e,
@@ -1578,7 +1753,7 @@ async fn apply_log_service_projection(client: &Client) {
             projection = LOG_SERVICE_PROJECTION_NAME,
             "creating lightweight logs service projection"
         );
-        if let Err(e) = client.query(LOG_SERVICE_PROJECTION_DDL).execute().await {
+        if let Err(e) = crate::clickhouse_ddl::execute(client, LOG_SERVICE_PROJECTION_DDL).await {
             tracing::warn!(
                 projection = LOG_SERVICE_PROJECTION_NAME,
                 error = %e,
@@ -1598,7 +1773,7 @@ async fn apply_log_service_projection(client: &Client) {
         "ALTER TABLE observability.logs MATERIALIZE PROJECTION {LOG_SERVICE_PROJECTION_NAME} \
          SETTINGS mutations_sync = 1"
     );
-    if let Err(e) = client.query(&materialize).execute().await {
+    if let Err(e) = crate::clickhouse_ddl::execute(client, &materialize).await {
         tracing::warn!(
             projection = LOG_SERVICE_PROJECTION_NAME,
             error = %e,
@@ -1682,7 +1857,7 @@ async fn apply_log_attr_index_granularity(client: &Client) {
         if !index_exists(client, "logs", index.legacy).await {
             continue; // fresh install, or already upgraded
         }
-        if let Err(e) = client.query(index.ddl).execute().await {
+        if let Err(e) = crate::clickhouse_ddl::execute(client, index.ddl).await {
             tracing::warn!(index = index.name, error = %e, "failed to add logs attribute index; keeping the old one");
             continue;
         }
@@ -1690,7 +1865,7 @@ async fn apply_log_attr_index_granularity(client: &Client) {
             "ALTER TABLE observability.logs MATERIALIZE INDEX {} SETTINGS mutations_sync = 2",
             index.name
         );
-        if let Err(e) = client.query(&materialize).execute().await {
+        if let Err(e) = crate::clickhouse_ddl::execute(client, &materialize).await {
             tracing::warn!(index = index.name, error = %e, "failed to materialize logs attribute index; keeping the old one");
             continue;
         }
@@ -1703,7 +1878,7 @@ async fn apply_log_attr_index_granularity(client: &Client) {
             "ALTER TABLE observability.logs DROP INDEX IF EXISTS {}",
             index.legacy
         );
-        if let Err(e) = client.query(&drop_ddl).execute().await {
+        if let Err(e) = crate::clickhouse_ddl::execute(client, &drop_ddl).await {
             tracing::warn!(index = index.legacy, error = %e, "failed to drop granularity-1 logs attribute index");
         }
     }
@@ -1823,7 +1998,7 @@ async fn apply_skip_indexes(client: &Client) {
                         "ALTER TABLE observability.{} DROP INDEX IF EXISTS {}",
                         p.table, want_name
                     );
-                    if let Err(e) = client.query(&drop_ddl).execute().await {
+                    if let Err(e) = crate::clickhouse_ddl::execute(client, &drop_ddl).await {
                         tracing::warn!(table = p.table, index = want_name, error = %e,
                             "failed to drop stale search index — leaving it in place");
                     }
@@ -1834,7 +2009,7 @@ async fn apply_skip_indexes(client: &Client) {
         // 1. Ensure the desired index exists (create + materialize) BEFORE dropping anything.
         if !index_exists(client, p.table, want_name).await {
             tracing::info!(table = p.table, index = want_name, "creating search index");
-            if let Err(e) = client.query(want_ddl).execute().await {
+            if let Err(e) = crate::clickhouse_ddl::execute(client, want_ddl).await {
                 tracing::warn!(table = p.table, index = want_name, error = %e,
                     "failed to create search index — leaving existing indexes intact");
                 continue; // do NOT drop anything if we couldn't create the replacement
@@ -1843,7 +2018,7 @@ async fn apply_skip_indexes(client: &Client) {
                 "ALTER TABLE observability.{} MATERIALIZE INDEX {} SETTINGS mutations_sync = 2",
                 p.table, want_name
             );
-            if let Err(e) = client.query(&materialize).execute().await {
+            if let Err(e) = crate::clickhouse_ddl::execute(client, &materialize).await {
                 tracing::warn!(table = p.table, index = want_name, error = %e, "failed to materialize search index");
                 continue;
             }
@@ -1865,7 +2040,7 @@ async fn apply_skip_indexes(client: &Client) {
                     "ALTER TABLE observability.{} DROP INDEX IF EXISTS {}",
                     p.table, name
                 );
-                if let Err(e) = client.query(&drop_ddl).execute().await {
+                if let Err(e) = crate::clickhouse_ddl::execute(client, &drop_ddl).await {
                     tracing::warn!(table = p.table, index = name, error = %e, "failed to drop superseded index");
                 }
             }
@@ -1889,7 +2064,7 @@ async fn apply_skip_indexes(client: &Client) {
                         "ALTER TABLE observability.{} DROP INDEX IF EXISTS {}",
                         p.table, name
                     );
-                    if let Err(e) = client.query(&drop_ddl).execute().await {
+                    if let Err(e) = crate::clickhouse_ddl::execute(client, &drop_ddl).await {
                         tracing::warn!(table = p.table, index = name, error = %e, "failed to drop substring index");
                     }
                 }
@@ -1904,14 +2079,14 @@ async fn apply_skip_indexes(client: &Client) {
                 index = p.ngram_name,
                 "creating substring index"
             );
-            if let Err(e) = client.query(p.ngram_ddl).execute().await {
+            if let Err(e) = crate::clickhouse_ddl::execute(client, p.ngram_ddl).await {
                 tracing::warn!(table = p.table, index = p.ngram_name, error = %e, "failed to create substring index");
             } else {
                 let materialize = format!(
                     "ALTER TABLE observability.{} MATERIALIZE INDEX {} SETTINGS mutations_sync = 2",
                     p.table, p.ngram_name
                 );
-                match client.query(&materialize).execute().await {
+                match crate::clickhouse_ddl::execute(client, &materialize).await {
                     Ok(()) => {
                         ngram_ready = true;
                         ngram_materialized_now = true;
@@ -1938,7 +2113,7 @@ async fn apply_skip_indexes(client: &Client) {
                 "ALTER TABLE observability.{} MATERIALIZE INDEX {} SETTINGS mutations_sync = 2",
                 p.table, p.ngram_name
             );
-            if let Err(e) = client.query(&materialize).execute().await {
+            if let Err(e) = crate::clickhouse_ddl::execute(client, &materialize).await {
                 tracing::warn!(table = p.table, index = p.ngram_name, error = %e, "could not verify substring index materialization");
                 ngram_ready = false;
             }
@@ -1958,7 +2133,7 @@ async fn apply_skip_indexes(client: &Client) {
                     "ALTER TABLE observability.{} DROP INDEX IF EXISTS {}",
                     p.table, name
                 );
-                if let Err(e) = client.query(&drop_ddl).execute().await {
+                if let Err(e) = crate::clickhouse_ddl::execute(client, &drop_ddl).await {
                     tracing::warn!(table = p.table, index = name, error = %e, "failed to drop superseded substring index");
                 }
             }
@@ -1977,7 +2152,7 @@ async fn apply_skip_indexes(client: &Client) {
         if index_exists(client, "spans", name).await {
             tracing::info!(index = name, "dropping obsolete spans full-text index");
             let drop_ddl = format!("ALTER TABLE observability.spans DROP INDEX IF EXISTS {name}");
-            if let Err(e) = client.query(&drop_ddl).execute().await {
+            if let Err(e) = crate::clickhouse_ddl::execute(client, &drop_ddl).await {
                 tracing::warn!(index = name, error = %e, "failed to drop obsolete spans search index");
             }
         }
@@ -2012,7 +2187,7 @@ async fn ttl_matches(client: &Client, table: &str, days: u32) -> bool {
 async fn apply_retention_ttl(client: &Client, config: &RushConfig) -> anyhow::Result<()> {
     let days = config.retention.defaults.profiles_days.clamp(1, 3650);
     if !ttl_matches(client, "profile_samples", days).await {
-        client.query(&format!("ALTER TABLE observability.profile_samples MODIFY TTL toDateTime(timestamp) + INTERVAL {days} DAY DELETE SETTINGS materialize_ttl_after_modify = 0")).execute().await?;
+        crate::clickhouse_ddl::execute(client, &format!("ALTER TABLE observability.profile_samples MODIFY TTL toDateTime(timestamp) + INTERVAL {days} DAY DELETE SETTINGS materialize_ttl_after_modify = 0")).await?;
     }
     apply_retention_ttls(
         client,
@@ -2107,7 +2282,7 @@ pub async fn apply_retention_ttls(
                 continue;
             }
         };
-        if let Err(e) = client.query(&sql).execute().await {
+        if let Err(e) = crate::clickhouse_ddl::execute(client, &sql).await {
             tracing::warn!("failed to set TTL on {table}: {e}");
         }
     }
@@ -2121,14 +2296,8 @@ pub async fn apply_replay_retention_ttl(client: &Client, days: u32) -> anyhow::R
     if ttl_matches(client, "rum_replay", days).await {
         return Ok(());
     }
-    client
-        .query(&retention_ttl_sql(
-            "rum_replay",
-            "toDateTime(chunk_ts)",
-            days,
-        )?)
-        .execute()
-        .await?;
+    let sql = retention_ttl_sql("rum_replay", "toDateTime(chunk_ts)", days)?;
+    crate::clickhouse_ddl::execute(client, &sql).await?;
     Ok(())
 }
 
@@ -2224,7 +2393,7 @@ async fn apply_storage_policy(client: &Client, config: &RushConfig) {
         // Always assign the tiered policy so the cold volume is available
         let policy_sql =
             format!("ALTER TABLE observability.{table} MODIFY SETTING storage_policy = 'tiered'");
-        if let Err(e) = client.query(&policy_sql).execute().await {
+        if let Err(e) = crate::clickhouse_ddl::execute(client, &policy_sql).await {
             tracing::warn!("could not set tiered storage on {table} (non-fatal): {e}");
             continue; // no point setting TTL MOVE if the policy didn't apply
         }
@@ -2253,7 +2422,7 @@ async fn apply_storage_policy(client: &Client, config: &RushConfig) {
              {ts_expr} + INTERVAL {delete_days} DAY DELETE \
              SETTINGS materialize_ttl_after_modify = 0"
         );
-        if let Err(e) = client.query(&sql).execute().await {
+        if let Err(e) = crate::clickhouse_ddl::execute(client, &sql).await {
             tracing::warn!("could not set TTL MOVE on {table} (non-fatal): {e}");
         }
     }
@@ -2317,6 +2486,26 @@ mod row_policy_tests {
         assert_eq!(pod.expected_type, "String");
         assert!(pod.definition.starts_with("String MATERIALIZED"));
         assert!(fresh_schema.contains("`mat_k8s_pod` String MATERIALIZED"));
+    }
+
+    #[test]
+    fn log_block_columns_are_altered_only_when_a_setting_is_missing() {
+        let fresh_schema = MIGRATIONS
+            .iter()
+            .find(|sql| sql.starts_with("CREATE TABLE IF NOT EXISTS observability.logs"))
+            .expect("logs CREATE TABLE migration");
+        assert!(log_block_columns_enabled(fresh_schema));
+
+        let engine = "MergeTree PARTITION BY TimestampDate SETTINGS index_granularity = 8192";
+        assert!(!log_block_columns_enabled(engine));
+        assert!(!log_block_columns_enabled(&format!(
+            "{engine}, enable_block_number_column = 1"
+        )));
+        assert!(!log_block_columns_enabled(&format!(
+            "{engine}, enable_block_number_column = 1, enable_block_offset_column = 0"
+        )));
+        // Current ClickHouse patches reject the ALTER, so no install may run it blindly.
+        assert!(!MIGRATIONS.contains(&LOG_BLOCK_COLUMNS_DDL));
     }
 
     #[test]
@@ -2464,6 +2653,20 @@ mod row_policy_tests {
 
         let sql = row_policy_sql(table, "rushquery", false).unwrap();
         assert!(sql.contains("ON observability.`.inner_id.12f631ec-c195-4164-becb-584e3bf96aca`"));
+    }
+
+    #[test]
+    fn tenant_filters_use_the_policy_rule_for_every_tenant_table() {
+        let inner = ".inner_id.12f631ec-c195-4164-becb-584e3bf96aca";
+        let filters = tenant_table_filters(&[inner.to_string(), "x':'1','y".to_string()].into());
+        let rule = "notEmpty(getSetting(\\'rush_tenant_id\\')) \
+            AND tenant_id = getSetting(\\'rush_tenant_id\\')";
+        for table in ROW_POLICY_TABLES.iter().chain([&inner]) {
+            let entry = format!("'observability.{table}':'{rule}'");
+            assert!(filters.contains(&entry), "{table}: {filters}");
+        }
+        assert_eq!(filters.matches("':'").count(), ROW_POLICY_TABLES.len() + 1);
+        assert!(filters.starts_with("{'") && filters.ends_with("'}"));
     }
 
     #[test]

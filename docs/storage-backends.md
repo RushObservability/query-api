@@ -27,6 +27,10 @@ restricted to development and test environments.
   Implement `IngestSink` for typed inserts and permanent error classification.
 - `src/storage/clickhouse/` owns the clients, migrations, isolation checks,
   configuration store, insert format and background storage work.
+- `src/storage/clickhouse/clickhouse_ddl.rs` sends every schema statement and
+  writes its replicated form when `RUSH_CLICKHOUSE_REPLICATION` is on. Config and
+  audit writes go through `replicated_write.rs`, so that they wait for all
+  replicas.
 - `src/storage/clickhouse/queries/` owns ClickHouse query implementations,
   including the PromQL selector and SQL builders. Shared handlers keep the
   request checks for typed reads. The SQL-heavy route modules are provided

@@ -103,20 +103,25 @@ async fn check_isolation(admin: Client, read: Client, read_user: String) -> anyh
         "SELECT groupArray(a.tenant_id) AS tenants FROM observability.tenant_usage AS a INNER JOIN observability.tenant_usage AS b ON a.tenant_id = b.tenant_id WHERE a.signal = 'policy_probe' AND b.signal = 'policy_probe'",
         "WITH scoped AS (SELECT tenant_id FROM observability.tenant_usage WHERE signal = 'policy_probe') SELECT groupArray(tenant_id) AS tenants FROM scoped",
         "SELECT groupArray(t.tenant_id) AS tenants FROM (SELECT tenant_id FROM observability.tenant_usage WHERE signal = 'policy_probe') AS t",
+        "SELECT groupArray(tenant_id) AS tenants FROM observability.tenant_usage WHERE signal = 'policy_probe' SETTINGS join_algorithm = 'hash'",
     ];
 
-    for sql in query_shapes {
-        let row = rush_api::tenant_query(&read, sql, &tenant_a)
-            .fetch_one::<TenantRows>()
-            .await?;
-        assert!(
-            !row.tenants.is_empty(),
-            "query returned no tenant-a sentinel: {sql}"
-        );
-        assert!(
-            row.tenants.iter().all(|tenant| tenant == &tenant_a),
-            "cross-tenant row escaped policy for query: {sql}"
-        );
+    // No policy applies to the admin user, so there the filter that comes with
+    // each tenant query is the only protection.
+    for (client, protection) in [(&read, "policy"), (&admin, "filter")] {
+        for sql in query_shapes {
+            let row = rush_api::tenant_query(client, sql, &tenant_a)
+                .fetch_one::<TenantRows>()
+                .await?;
+            assert!(
+                !row.tenants.is_empty(),
+                "query returned no tenant-a sentinel: {sql}"
+            );
+            assert!(
+                row.tenants.iter().all(|tenant| tenant == &tenant_a),
+                "cross-tenant row escaped the {protection} for query: {sql}"
+            );
+        }
     }
 
     // QAPI-SEC-02 uses the same compiler and tenant read principal for preview

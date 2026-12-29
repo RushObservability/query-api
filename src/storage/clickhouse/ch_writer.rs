@@ -23,10 +23,7 @@ impl IngestSink for Client {
         let clickhouse::error::Error::BadResponse(reason) = error else {
             return false;
         };
-        let code = reason
-            .strip_prefix("Code: ")
-            .and_then(|rest| rest.split(|c: char| !c.is_ascii_digit()).next())
-            .and_then(|code| code.parse::<u32>().ok());
+        let code = super::clickhouse_client::error_code(error);
         // 252 also means "too many parts" (merge backlog), which is transient; only
         // the per-block partition limit is a property of the rows themselves.
         code.is_some_and(|code| PERMANENT_INSERT_ERRORS.contains(&code))

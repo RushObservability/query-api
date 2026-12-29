@@ -96,12 +96,13 @@ async fn drop_outdated_projection(client: &Client, database: &str) -> anyhow::Re
     }
     // Drop only this managed secondary index. Stored spans remain available
     // through the base table while the replacement is built.
-    client
-        .query(&format!(
+    crate::clickhouse_ddl::execute(
+        client,
+        &format!(
             "ALTER TABLE {database_identifier}.spans DROP PROJECTION IF EXISTS {PROJECTION_NAME}"
-        ))
-        .execute()
-        .await?;
+        ),
+    )
+    .await?;
     Ok(true)
 }
 
@@ -133,12 +134,9 @@ async fn add_projection(client: &Client, database: &str) -> anyhow::Result<bool>
     if exists != 0 {
         return Ok(false);
     }
-    client
-        .query(&format!(
+    crate::clickhouse_ddl::execute(client, &format!(
             "ALTER TABLE {database_identifier}.spans ADD PROJECTION IF NOT EXISTS {PROJECTION_NAME} ({PROJECTION_SELECT})"
-        ))
-        .execute()
-        .await?;
+        )).await?;
     Ok(true)
 }
 
@@ -176,13 +174,14 @@ async fn materialize_projection(client: &Client, database: &str) -> anyhow::Resu
         projection = PROJECTION_NAME,
         "materializing span service projection"
     );
-    client
-        .query(&format!(
+    crate::clickhouse_ddl::execute(
+        client,
+        &format!(
             "ALTER TABLE {database_identifier}.spans MATERIALIZE PROJECTION {PROJECTION_NAME} \
              SETTINGS mutations_sync = 1"
-        ))
-        .execute()
-        .await?;
+        ),
+    )
+    .await?;
     Ok(true)
 }
 

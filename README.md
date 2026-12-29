@@ -151,8 +151,9 @@ to API-key source networks and `RUSH_TRUSTED_PROXY_CIDRS`.
 | `RUSH_LISTEN_ADDR` | `127.0.0.1` (`::` in the container image) | one IP address without a port, or `localhost`; host names and lists stop startup. See [Listen address](#listen-address) |
 | `RUSH_PORT` | `8080` | API port; an invalid value stops startup |
 | `RUSH_WORKER_METRICS_ADDR` | `127.0.0.1:9090` | `address:port` of the unauthenticated `/metrics` listener in drain workers and the anomaly engine, such as `[::]:9090`; follows the same address rules, and an empty value disables it |
-| `CLICKHOUSE_URL` | `http://localhost:8123` | database endpoint |
+| `CLICKHOUSE_URL` | `http://localhost:8123` | database endpoint. An HTTP proxy in front of ClickHouse must accept request lines of 8 KB, because each tenant query carries its tenant rule |
 | `CLICKHOUSE_DATABASE` | `observability` | created on first run |
+| `RUSH_CLICKHOUSE_REPLICATION` | `false` | create all tables as replicated tables, for a ClickHouse cluster with more than one replica. Decide before the first start. See [Replicated ClickHouse](#replicated-clickhouse) |
 | `CLICKHOUSE_USER` / `CLICKHOUSE_PASSWORD` | `default` / empty | migration, configuration, and write identity |
 | `CLICKHOUSE_READ_USER` / `CLICKHOUSE_READ_PASSWORD` | _(required)_ | distinct identity protected by tenant row policies; grant it SELECT on the telemetry tables only, startup fails if it can read `audit_events` |
 | `RUSH_ALLOW_INSECURE_TENANT_READS` | `false` | explicit single-tenant development override; never enable in production |
@@ -266,6 +267,138 @@ and `s3:GetObject`, `s3:PutObject`, and `s3:DeleteObject` on the prefix.
   addresses in `AWS_PROXY_EXCLUDES`.
 - Export jobs also read the `RUSH_BUFFER_S3_*` variables, but they do not ignore
   empty keys. To use a role for exports, remove the key variables.
+
+## Replicated ClickHouse
+
+By default, Rush creates its tables on one ClickHouse server. If `CLICKHOUSE_URL`
+points to a load balancer in front of several replicas, set
+`RUSH_CLICKHOUSE_REPLICATION=true` for the API, the drain workers and the
+anomaly engine. Rush then creates `Replicated` databases and
+`Replicated*MergeTree` tables, and keeps its `config_*` tables in the database
+`rush_config` instead of `default`.
+
+Rush does not convert existing tables. Set the option before the first start,
+on an empty cluster. Startup stops with an error that names the problem if it
+finds plain Rush tables on any replica, or if the option is off and
+`rush_config` exists.
+
+### Requirements
+
+- ClickHouse 26.8 or later. The startup check of `CLICKHOUSE_READ_USER` needs
+  `system.grants.is_wildcard`, which 26.3 and 26.6 do not have.
+- One shard, ClickHouse Keeper, and the macros `{cluster}`, `{shard}` and
+  `{replica}` on every replica. `{cluster}` names a cluster in `remote_servers`
+  that lists all replicas.
+- `distributed_ddl` and `keeper_map_path_prefix` are configured.
+- If several ClickHouse clusters share one Keeper, each one has its own `<root>`
+  in the `<zookeeper>` section. Otherwise they can share databases, users and
+  leases. A different `{cluster}` value separates only the databases.
+- `CLICKHOUSE_DATABASE` is `observability`.
+- If the user `default` has a password, the cluster in `remote_servers` has a
+  `<secret>`, or a `<user>` and `<password>` for each replica. Without them, no
+  replica can read the state of the others, and startup stops.
+- `CLICKHOUSE_USER` and `CLICKHOUSE_READ_USER` exist on every replica with the
+  same grants.
+
+Store users and row policies in Keeper, so that a new replica has them at once:
+
+```xml
+<user_directories replace="replace">
+    <users_xml><path>users.xml</path></users_xml>
+    <replicated><zookeeper_path>/clickhouse/access</zookeeper_path></replicated>
+</user_directories>
+```
+
+### When a replica is down
+
+Rush starts and keeps working. Config and audit writes normally wait until every
+replica has the row, so a login or a revoked key counts on the next request to
+any replica. While a replica is down, writes do not wait:
+
+- After a crash, ClickHouse needs about 30 seconds to notice. In that time one
+  config write in 10 seconds takes 3 seconds longer, and a Rush start takes up
+  to 30 seconds longer.
+- A replica that returns can answer with old config data until it has the
+  missed rows. A session or key that was revoked in the meantime can work on
+  that replica for this short time.
+- With three or more replicas, the same applies between the replicas that are
+  still up.
+
+Telemetry writes never wait for other replicas.
+
+At startup, Rush writes missing defaults, such as the initial administrator, and
+updates old SSO and secret formats. It does so only if every replica that
+answers has all config rows, because the config can exist on another replica.
+Otherwise it waits up to 15 seconds, logs a warning and starts without these
+writes. On a new installation, restart Rush when all replicas are ready. The
+retention settings also wait until every replica has the config.
+
+With `RUSH_SSO_ONLY`, startup still stops if the server that Rush reaches does
+not have the break-glass user yet.
+
+### Checks and metrics
+
+Rush limits tenant reads in two ways. Each query carries the tenant rule as the
+ClickHouse setting `additional_table_filters`, so the rule holds on every
+replica. Row policies on the server enforce the same rule for every other use of
+`CLICKHOUSE_READ_USER`, such as a direct login.
+
+A replica without row policies therefore does not stop Rush, at startup or
+later. It returns only the rows of the tenant to Rush, but a direct login as the
+read user sees all tenants there. A replica without the read user does not stop
+Rush either, but tenant reads that reach it fail. At startup, the API still stops
+if the read user has an unsafe grant on a replica that answers. Rush does not
+check the grants again later, so use the same ones on a new replica.
+
+Every minute Rush checks all replicas that answer, and creates missing databases
+and row policies again. If it cannot repair a replica, it logs an error.
+`/api/v1/system/diagnostics` then lists the problem in `clickhouse_replication`,
+and shows `"secure": false` while row policies are missing or not strict, or if
+the check fails for three minutes. It does not see a policy that the read user
+has through a role. Alert on these metrics:
+
+| Metric | Healthy value |
+|---|---|
+| `rush_clickhouse_replicas_without_row_policies` | `0` |
+| `rush_clickhouse_replicas_without_databases` | `0` |
+| `rush_clickhouse_plain_tables` | `0` |
+| `rush_clickhouse_replicas_active` | equal to `rush_clickhouse_replicas_registered` |
+| `rush_clickhouse_replica_check_failures_total` | does not increase |
+| `rush_clickhouse_quorum_fallbacks_total` | does not increase |
+
+### Replace or remove a replica
+
+A replica that is gone stays registered, and Rush waits for it in vain. After
+the server is stopped for good, or before you start it again with an empty
+disk, run these statements on another replica. Use the values of its
+`{replica}` and `{shard}` macros:
+
+```sql
+SYSTEM DROP DATABASE REPLICA 'replica-2' FROM SHARD '1' FROM DATABASE observability;
+SYSTEM DROP DATABASE REPLICA 'replica-2' FROM SHARD '1' FROM DATABASE rush_config;
+SYSTEM DROP REPLICA 'replica-2';
+```
+
+Then start the empty server and create `CLICKHOUSE_READ_USER` on it, unless
+users are in Keeper. Rush creates its databases and row policies there within a
+minute, and ClickHouse copies the data. If the server is killed during this
+copy, start again with an empty disk.
+
+Keep a new or rebuilt server out of the load balancer until it has the data.
+Until then it answers with missing data, and a config edit that reaches it can
+write old values back. Compare it with the other replicas:
+
+```sql
+SELECT database, hostName() AS host, count() AS tables, sum(is_readonly) AS read_only,
+       sum(queue_size) AS queue
+FROM clusterAllReplicas('{cluster}', system.replicas)
+WHERE database IN ('rush_config', 'observability')
+GROUP BY database, host ORDER BY database, host;
+```
+
+The server is ready when it has the same number of `tables` as the others,
+`read_only` is `0`, and its `queue` is `0` for `rush_config` and as short as on
+the others for `observability`.
 
 ## Part of Rush
 

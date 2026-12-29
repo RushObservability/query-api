@@ -1,0 +1,23 @@
+<clickhouse>
+    <!-- Two disposable replicas of one shard. replica-1 also runs Keeper (clickhouse-keeper.xml). -->
+    <listen_host>0.0.0.0</listen_host>
+    <interserver_http_host from_env="RUSH_TEST_REPLICA"/>
+    <macros>
+        <cluster>rush_test</cluster>
+        <shard>1</shard>
+        <replica from_env="RUSH_TEST_REPLICA"/>
+    </macros>
+    <remote_servers>
+        <rush_test>
+            <secret>disposable-test-secret</secret>
+            <shard>
+                <internal_replication>true</internal_replication>
+                <replica><host>replica-1</host><port>9000</port></replica>
+                <replica><host>replica-2</host><port>9000</port></replica>
+            </shard>
+        </rush_test>
+    </remote_servers>
+    <distributed_ddl><path>/clickhouse/task_queue/ddl</path></distributed_ddl>
+    <zookeeper replace="replace"><node><host>replica-1</host><port>9181</port></node></zookeeper>
+    <keeper_map_path_prefix>/rush-security-tests</keeper_map_path_prefix>
+</clickhouse>

@@ -33,6 +33,8 @@ pub fn managed_integrations_available() -> bool {
 }
 
 /// Apply schema owned by this build edition after the community migrations.
+/// Send each statement through `crate::clickhouse_ddl::execute`, so that it also
+/// works on replicated tables.
 pub async fn run_migrations(_client: &Client) -> Result<()> {
     Ok(())
 }

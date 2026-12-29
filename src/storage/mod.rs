@@ -22,11 +22,12 @@ pub enum Backend {
 // this facade so shared callers never select their own storage implementation.
 pub use ch_writer::ChWriter as Writer;
 pub use clickhouse::{
-    Admin, Reader, Store, ch_writer, clickhouse_client, clickhouse_config, detection_query,
-    ingest_rate, leader, mark_insecure_tenant_read_override, mark_row_policy_enforced, migrations,
-    monitor_engine, monitor_forecast, probe_row_policy_support, quality_engine, queries,
-    query_builder, retention_enforcer, row_policy_supported, rum_rollup, slo_engine, stats_engine,
-    tenant_isolation_ready, tenant_isolation_status, tenant_query, usage_accumulator,
+    Admin, Reader, Store, ch_writer, clickhouse_client, clickhouse_config, clickhouse_ddl,
+    detection_query, ingest_rate, leader, mark_insecure_tenant_read_override,
+    mark_row_policy_enforced, migrations, monitor_engine, monitor_forecast,
+    probe_row_policy_support, quality_engine, queries, query_builder, replica_guard,
+    replicated_write, retention_enforcer, row_policy_supported, rum_rollup, slo_engine,
+    stats_engine, tenant_isolation_ready, tenant_isolation_status, tenant_query, usage_accumulator,
     usage_tracker, verify_read_grants,
 };
 pub use clickhouse_config::ConfigDb as Control;

@@ -3000,6 +3000,7 @@ async fn main() -> anyhow::Result<()> {
     let self_metrics: std::sync::Arc<rush_api::self_metrics::SelfMetrics> =
         std::sync::Arc::new(rush_api::self_metrics::SelfMetrics::new());
     config_db.attach_metrics(self_metrics.clone());
+    storage.watch_replicas(&self_metrics);
     let query_governor_config = QueryGovernorConfig::at_startup(
         config_db
             .get_setting(QUERY_LIMITS_SETTING_KEY)
@@ -3305,7 +3306,7 @@ async fn main() -> anyhow::Result<()> {
     // An older development install may have persisted the bootstrap override.
     // Check both settings even for a disabled default tenant, without changing
     // an administrator's explicit choices on upgrade.
-    if production && !default_tenant_created {
+    if production && !default_tenant_created && config_db.may_write_defaults().await {
         let (_, _, _, query_auth, _) = config_db
             .get_tenant("default")
             .await?
@@ -3415,7 +3416,7 @@ async fn main() -> anyhow::Result<()> {
     } else {
         Some(
             rush_api::leader::LeaderElection::from_env(
-                config_db.client.clone(),
+                config_db.client.raw().clone(),
                 &instance_id,
                 self_metrics.clone(),
                 Some(shutdown_controller.clone()),

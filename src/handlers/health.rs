@@ -141,35 +141,38 @@ pub async fn diagnostics(
     ))?;
     let auth = &snapshot.auth;
     let audit = state.audit.health();
-    let secure = crate::row_policy_supported() && auth.secure() && audit.ready;
-    Ok((
-        [(header::CACHE_CONTROL, "no-store")],
-        Json(json!({
-            "shutdown": state.shutdown.is_requested(),
-            "tenant_isolation": crate::tenant_isolation_status(),
-            "authentication": {
-                "age_seconds": snapshot.sampled.elapsed().as_secs(),
-                "truncated": snapshot.truncated,
-                "environment": if auth.production { "production" } else { "development" },
-                "anonymous_default_compatibility": auth.compatibility_override,
-                "anonymous_query_tenants": auth.anonymous_query_tenants,
-                "anonymous_ingest_tenants": auth.anonymous_ingest_tenants,
-            },
-            "audit": {
-                "status": if audit.ready { "ok" } else { "degraded" },
-                "pending_events": audit.pending_events,
-                "pending_bytes": audit.pending_bytes,
-                "max_bytes": audit.max_bytes,
-                "write_failures": audit.write_failures,
-                "unconfirmed_events": audit.unconfirmed_events,
-                "disk_available_bytes": audit.disk_available_bytes,
-                "disk_reserve_bytes": audit.disk_reserve_bytes,
-            },
-            "secure": secure,
-            "engines": crate::leader::status(),
-        })),
-    )
-        .into_response())
+    let secure = crate::row_policy_supported()
+        && crate::replica_guard::row_policies_are_complete()
+        && auth.secure()
+        && audit.ready;
+    let mut body = json!({
+        "shutdown": state.shutdown.is_requested(),
+        "tenant_isolation": crate::tenant_isolation_status(),
+        "authentication": {
+            "age_seconds": snapshot.sampled.elapsed().as_secs(),
+            "truncated": snapshot.truncated,
+            "environment": if auth.production { "production" } else { "development" },
+            "anonymous_default_compatibility": auth.compatibility_override,
+            "anonymous_query_tenants": auth.anonymous_query_tenants,
+            "anonymous_ingest_tenants": auth.anonymous_ingest_tenants,
+        },
+        "audit": {
+            "status": if audit.ready { "ok" } else { "degraded" },
+            "pending_events": audit.pending_events,
+            "pending_bytes": audit.pending_bytes,
+            "max_bytes": audit.max_bytes,
+            "write_failures": audit.write_failures,
+            "unconfirmed_events": audit.unconfirmed_events,
+            "disk_available_bytes": audit.disk_available_bytes,
+            "disk_reserve_bytes": audit.disk_reserve_bytes,
+        },
+        "secure": secure,
+        "engines": crate::leader::status(),
+    });
+    if let Some(replication) = crate::replica_guard::status() {
+        body["clickhouse_replication"] = replication;
+    }
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response())
 }
 
 pub async fn readyz(State(state): State<AppState>) -> Response {
