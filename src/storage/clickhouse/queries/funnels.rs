@@ -63,17 +63,23 @@ impl FunnelRequest {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-pub struct DropOffQuery {
+#[derive(Clone, Copy)]
+pub enum TraceGroup {
+    Reached,
+    Dropped,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FunnelTraceQuery {
     #[serde(flatten)]
     range: TimeRange,
     scope: String,
 }
 
 #[derive(Debug, Deserialize)]
-pub struct DropOffRequest {
-    query: DropOffQuery,
-    // One-based number of the first step the trace did not reach.
+pub struct FunnelTraceRequest {
+    query: FunnelTraceQuery,
+    // One-based step the trace reached or first missed.
     step: usize,
     cursor: Option<String>,
     limit: Option<usize>,
@@ -100,7 +106,8 @@ pub struct FunnelResultStep {
 pub struct FunnelResult {
     pub funnel_id: String,
     pub ordered: bool,
-    pub drop_off_query: DropOffQuery,
+    pub step_query: FunnelTraceQuery,
+    pub drop_off_query: FunnelTraceQuery,
     pub steps: Vec<FunnelResultStep>,
 }
 
@@ -162,8 +169,23 @@ fn progress_sql(
         .map(|i| format!("step_{i}"))
         .collect::<Vec<_>>()
         .join(" OR ");
-    let first = &candidates[0];
-    let rest = candidates[1..].join(", ");
+    // With only step 1, the WHERE clause already selects exactly the entrants.
+    let reached = if steps.len() == 1 {
+        "1".to_owned()
+    } else {
+        let first = &candidates[0];
+        let rest = candidates[1..].join(", ");
+        format!(
+            "arrayFold(
+               (prev, candidates) -> if(empty(prev.3), prev,
+                   advance(prev.1, arrayFilter(e ->
+                       e.1 > prev.2 OR
+                       (e.1 = prev.2 AND notEmpty(e.3) AND e.2 != e.3 AND has(prev.3, (e.1, e.3))),
+                       candidates))),
+               [{rest}], advance(toUInt64(0), {first})
+           ).1"
+        )
+    };
     let predicates = predicates.join(",\n             ");
     // Only the trace list needs the earliest matching entry span and its metadata.
     let entry = if include_entry {
@@ -183,14 +205,7 @@ fn progress_sql(
                  arrayMin(e -> e.1, valid),
                  arrayMap(e -> (e.1, e.2), valid)
              ) AS advance
-           SELECT trace_id, arrayFold(
-               (prev, candidates) -> if(empty(prev.3), prev,
-                   advance(prev.1, arrayFilter(e ->
-                       e.1 > prev.2 OR
-                       (e.1 = prev.2 AND notEmpty(e.3) AND e.2 != e.3 AND has(prev.3, (e.1, e.3))),
-                       candidates))),
-               [{rest}], advance(toUInt64(0), {first})
-           ).1 AS reached{entry}
+           SELECT trace_id, {reached} AS reached{entry}
            FROM spans
            PREWHERE tenant_id = '{tenant}'
              AND timestamp >= fromUnixTimestamp64Nano({from}, 'UTC')
@@ -406,23 +421,26 @@ pub async fn run_funnel(
         .fetch_one::<FunnelCounts>()
         .await
         .map_err(|e| crate::api_error::internal_legacy("funnels", e))?;
+    let query = FunnelTraceQuery {
+        range: req,
+        scope: run.scope,
+    };
     Ok(Json(FunnelResult {
         funnel_id: id,
         ordered: true,
-        drop_off_query: DropOffQuery {
-            range: req,
-            scope: run.scope,
-        },
+        step_query: query.clone(),
+        drop_off_query: query,
         steps: result_steps(&run.steps, &row.counts),
     }))
 }
 
-pub async fn funnel_drop_offs(
+pub async fn funnel_traces(
+    Extension(group): Extension<TraceGroup>,
     State(state): State<AppState>,
     headers: HeaderMap,
     Extension(tenant): Extension<TenantContext>,
     Path(id): Path<String>,
-    Json(req): Json<DropOffRequest>,
+    Json(req): Json<FunnelTraceRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
     let tenant_id = &tenant.tenant_id;
     let run = load_run(&state, &headers, tenant_id, &id, &req.query.range).await?;
@@ -432,17 +450,23 @@ pub async fn funnel_drop_offs(
             "Funnel changed. Refresh the report and try again.".into(),
         ));
     }
-    if !(2..=run.steps.len()).contains(&req.step) {
-        return Err((StatusCode::BAD_REQUEST, "invalid drop-off step".into()));
+    if !(1..=run.steps.len()).contains(&req.step) {
+        return Err((StatusCode::BAD_REQUEST, "invalid funnel step".into()));
     }
+    // Only fold through the selected step. Traces that continued past it still count.
+    let (depth, scope) = match group {
+        TraceGroup::Reached => (req.step, format!("{}:reached:{}", run.scope, req.step)),
+        TraceGroup::Dropped if req.step > 1 => {
+            (req.step - 1, format!("{}:{}", run.scope, req.step))
+        }
+        TraceGroup::Dropped => {
+            return Err((StatusCode::BAD_REQUEST, "invalid drop-off step".into()));
+        }
+    };
     let limit = req.limit.unwrap_or(50).clamp(1, 100);
-    let scope = format!("{}:{}", run.scope, req.step);
     let mut before = String::new();
     if let Some(token) = req.cursor {
-        let invalid = (
-            StatusCode::BAD_REQUEST,
-            "invalid drop-off cursor".to_string(),
-        );
+        let invalid = (StatusCode::BAD_REQUEST, "invalid funnel cursor".to_string());
         let pos = pagination::decode(&state.config_db, &token, "funnel", &scope)
             .map_err(|_| invalid.clone())?;
         let [trace_id] = pos.tie.as_slice() else {
@@ -462,9 +486,8 @@ pub async fn funnel_drop_offs(
                 entry.5 AS http_method, entry.6 AS http_path, entry.7 AS http_status_code,
                 entry.8 AS duration_ns, entry.9 AS status, trace_id, entry.2 AS span_id
          FROM ({progress})
-         WHERE reached = {} {before}
+         WHERE reached = {depth} {before}
          ORDER BY entry.1 DESC, trace_id DESC LIMIT {}",
-        req.step - 1,
         limit + 1
     );
     let mut rows = crate::tenant_query(&state.ch, &sql, tenant_id)

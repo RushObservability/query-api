@@ -954,7 +954,9 @@ fn query_workload_for_request(req: &Request) -> Option<WorkloadClass> {
         || path == "/api/v1/monitors/autocomplete"
         || path.starts_with("/api/v1/detection/rules/") && path.ends_with("/test")
         || path.starts_with("/api/v1/funnels/")
-            && (path.ends_with("/run") || path.ends_with("/drop-offs"))
+            && (path.ends_with("/run")
+                || path.ends_with("/drop-offs")
+                || path.ends_with("/traces"))
         || path == "/api/v1/insights"
         || path == "/api/v1/usage"
         || path.starts_with("/api/v1/usage/cardinality/")
@@ -3872,7 +3874,13 @@ async fn main() -> anyhow::Result<()> {
         )
         .route(
             "/api/v1/funnels/{id}/drop-offs",
-            post(handlers::funnels::funnel_drop_offs),
+            post(handlers::funnels::funnel_traces)
+                .layer(axum::Extension(handlers::funnels::TraceGroup::Dropped)),
+        )
+        .route(
+            "/api/v1/funnels/{id}/traces",
+            post(handlers::funnels::funnel_traces)
+                .layer(axum::Extension(handlers::funnels::TraceGroup::Reached)),
         )
         // Maintenance Windows
         .route(
@@ -5283,6 +5291,7 @@ mod tenant_auth_tests {
         for (method, path) in [
             (Method::POST, "/api/v1/funnels/f-1/run"),
             (Method::POST, "/api/v1/funnels/f-1/drop-offs"),
+            (Method::POST, "/api/v1/funnels/f-1/traces"),
             (Method::POST, "/api/v1/detection/rules/r-1/test"),
             (Method::GET, "/api/v1/insights"),
             (Method::GET, "/api/v1/usage"),
