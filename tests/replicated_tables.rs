@@ -1,0 +1,425 @@
+//! Rush on two ClickHouse replicas, with the second one stopped and killed.
+//!
+//! Run through `tests/run-release-security.sh`, which starts both servers. The
+//! test creates users, drops policies, and kills a container, so never point it
+//! at a server that has data.
+
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use clickhouse::Client;
+use rush_api::ch_writer::{SpoolBatch, try_insert};
+use rush_api::clickhouse_config::ConfigDb;
+use rush_api::models::profile::ProfileRow;
+use rush_api::replicated_write::{telemetry_ingest, unconfirmed_writes};
+use rush_api::{migrations, replica_guard};
+
+const READER: &str = "rush_replica_reader";
+const PASSWORD: &str = "a-long-test-only-passphrase";
+
+struct Cluster {
+    urls: [String; 2],
+    second_container: String,
+}
+
+impl Cluster {
+    fn from_env() -> anyhow::Result<Self> {
+        anyhow::ensure!(std::env::var("RUSH_CLICKHOUSE_REPLICATION")? == "true");
+        Ok(Self {
+            urls: [
+                std::env::var("RUSH_TEST_CLICKHOUSE_URL")?,
+                std::env::var("RUSH_TEST_CLICKHOUSE_URL_2")?,
+            ],
+            second_container: std::env::var("RUSH_TEST_CLICKHOUSE_CONTAINER_2")?,
+        })
+    }
+
+    fn server(&self, number: usize) -> Client {
+        Client::default()
+            .with_validation(false)
+            .with_url(&self.urls[number - 1])
+            .with_user("default")
+    }
+
+    async fn run(&self, number: usize, sql: &str) -> anyhow::Result<()> {
+        Ok(self.server(number).query(sql).execute().await?)
+    }
+
+    async fn count(&self, number: usize, sql: &str) -> anyhow::Result<u64> {
+        Ok(self.server(number).query(sql).fetch_one::<u64>().await?)
+    }
+
+    async fn migrate(&self) -> anyhow::Result<()> {
+        migrations::run(&self.urls[0], "default", "", &Default::default()).await
+    }
+
+    async fn open(&self, number: usize) -> anyhow::Result<ConfigDb> {
+        ConfigDb::open(&self.urls[number - 1], "default", "").await
+    }
+
+    fn docker(&self, action: &str) -> anyhow::Result<()> {
+        let output = Command::new("docker")
+            .args([action, &self.second_container])
+            .output()?;
+        anyhow::ensure!(
+            output.status.success(),
+            "docker {action}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(())
+    }
+
+    async fn wait_for_active(&self, replicas: u64) -> anyhow::Result<()> {
+        let sql =
+            "SELECT countIf(is_active = 1) FROM system.clusters WHERE cluster = 'rush_config'";
+        eventually(&format!("{replicas} active replicas"), || async {
+            Ok(self.count(1, sql).await? == replicas)
+        })
+        .await
+    }
+}
+
+async fn eventually<F, Fut>(what: &str, check: F) -> anyhow::Result<()>
+where
+    F: Fn() -> Fut,
+    Fut: Future<Output = anyhow::Result<bool>>,
+{
+    let started = Instant::now();
+    loop {
+        if matches!(check().await, Ok(true)) {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            started.elapsed() < Duration::from_secs(90),
+            "timed out waiting for {what}"
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires two disposable ClickHouse replicas and docker"]
+async fn rush_works_on_two_replicas_and_survives_the_loss_of_one() -> anyhow::Result<()> {
+    let cluster = Cluster::from_env()?;
+    startup_rejects_data_that_is_not_replicated(&cluster).await?;
+    schema_is_equal_on_both_replicas(&cluster).await?;
+    startup_without_the_option_is_rejected(&cluster)?;
+    let first = cluster.open(1).await?;
+    let second = cluster.open(2).await?;
+    config_writes_are_visible_on_the_other_replica(&first, &second).await?;
+    equal_rows_are_kept_except_repeated_telemetry(&cluster, &first).await?;
+    missing_policies_are_created_again(&cluster, &first).await?;
+    a_replica_without_databases_gets_them_back(&cluster).await?;
+    writes_continue_while_a_replica_is_down(&cluster, &first).await
+}
+
+async fn startup_rejects_data_that_is_not_replicated(cluster: &Cluster) -> anyhow::Result<()> {
+    // Only the replica that Rush does not connect to has the plain table.
+    cluster
+        .run(
+            2,
+            "CREATE TABLE default.config_tenants (id String) ENGINE = MergeTree ORDER BY id",
+        )
+        .await?;
+    let error = format!("{:#}", cluster.migrate().await.unwrap_err());
+    assert!(
+        error.contains("replica-2: default.config_tenants"),
+        "{error}"
+    );
+    cluster
+        .run(2, "DROP TABLE default.config_tenants SYNC")
+        .await?;
+
+    cluster
+        .run(1, "CREATE DATABASE observability ENGINE = Atomic")
+        .await?;
+    let error = format!("{:#}", cluster.migrate().await.unwrap_err());
+    assert!(
+        error.contains("replica-1: observability (Atomic)"),
+        "{error}"
+    );
+    cluster.run(1, "DROP DATABASE observability SYNC").await
+}
+
+async fn schema_is_equal_on_both_replicas(cluster: &Cluster) -> anyhow::Result<()> {
+    const SCHEMA: &str = "SELECT concat(database, '.', name, ' ', engine, ' ', create_table_query) \
+        FROM system.tables WHERE database IN ('observability', 'rush_config') ORDER BY 1";
+    cluster.migrate().await?;
+    drop(cluster.open(1).await?);
+    let schema = cluster
+        .server(1)
+        .query(SCHEMA)
+        .fetch_all::<String>()
+        .await?;
+    assert!(schema.len() > 80, "only {} tables", schema.len());
+    assert_eq!(
+        schema,
+        cluster
+            .server(2)
+            .query(SCHEMA)
+            .fetch_all::<String>()
+            .await?
+    );
+    let plain = "SELECT count() FROM system.tables WHERE endsWith(engine, 'MergeTree') \
+        AND NOT startsWith(engine, 'Replicated') AND database IN ('observability', 'rush_config', 'default')";
+    assert_eq!(cluster.count(1, plain).await?, 0);
+
+    cluster.migrate().await?;
+    drop(cluster.open(1).await?);
+    assert_eq!(
+        schema,
+        cluster
+            .server(1)
+            .query(SCHEMA)
+            .fetch_all::<String>()
+            .await?,
+        "a second start must not change the schema"
+    );
+    Ok(())
+}
+
+fn startup_without_the_option_is_rejected(cluster: &Cluster) -> anyhow::Result<()> {
+    let output = Command::new(env!("CARGO_BIN_EXE_rush-api"))
+        .env_remove("RUSH_CLICKHOUSE_REPLICATION")
+        .env("CLICKHOUSE_URL", &cluster.urls[0])
+        .output()?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(
+        stderr.contains("RUSH_CLICKHOUSE_REPLICATION is off, but the database rush_config exists"),
+        "{stderr}"
+    );
+    Ok(())
+}
+
+async fn create_key(db: &ConfigDb, hash: &str) -> anyhow::Result<()> {
+    db.create_api_key(
+        hash,
+        "test",
+        hash,
+        "rush_",
+        "default",
+        "ingest",
+        "",
+        false,
+        &["logs".into()],
+        100,
+        &[],
+        &[],
+    )
+    .await?;
+    Ok(())
+}
+
+async fn config_writes_are_visible_on_the_other_replica(
+    first: &ConfigDb,
+    second: &ConfigDb,
+) -> anyhow::Result<()> {
+    let user = first.create_user("replica-user", PASSWORD, "Test").await?;
+    for round in 0..10 {
+        let (_, _, _, _, _, version) = second
+            .authenticate("replica-user", PASSWORD)
+            .await?
+            .expect("the new user can sign in on the other replica");
+        let session = first.create_session_at_version(&user, version).await?;
+        assert!(second.get_session_user(&session.token).await.is_some());
+        first.delete_session(&session.token).await?;
+        assert!(second.get_session_user(&session.token).await.is_none());
+
+        let key = format!("visible-{round}");
+        create_key(first, &key).await?;
+        assert!(second.resolve_api_key(&key).await?.is_some());
+        assert!(first.delete_api_key(&key).await?);
+        assert!(second.resolve_api_key(&key).await?.is_none());
+    }
+    Ok(())
+}
+
+async fn equal_rows_are_kept_except_repeated_telemetry(
+    cluster: &Cluster,
+    first: &ConfigDb,
+) -> anyhow::Result<()> {
+    for _ in 0..4 {
+        first.record_login_ip_attempt("same-address").await?;
+    }
+    let attempts =
+        "SELECT count() FROM rush_config.config_login_attempts WHERE ip_hash = 'same-address'";
+    assert_eq!(cluster.count(2, attempts).await?, 4);
+
+    let ingest = telemetry_ingest(unconfirmed_writes(
+        cluster.server(1).with_database("observability"),
+    ));
+    let batch = SpoolBatch::Profiles(vec![ProfileRow {
+        tenant_id: "default".into(),
+        timestamp: 1_900_000_000_000_000_000,
+        service_name: "repeated".into(),
+        service_version: String::new(),
+        pod: String::new(),
+        profile_type: "cpu".into(),
+        profile_id: "repeated".into(),
+        sample_index: 0,
+        value_index: 0,
+        duration_nano: 1,
+        cpu_nanoseconds: 1,
+        frames: vec!["main".into()],
+        trace_id: String::new(),
+        span_id: String::new(),
+    }]);
+    try_insert(&ingest, &batch).await?;
+    try_insert(&ingest, &batch).await?;
+    let profiles =
+        "SELECT count() FROM observability.profile_samples WHERE service_name = 'repeated'";
+    assert_eq!(cluster.count(1, profiles).await?, 1);
+
+    let usage = unconfirmed_writes(cluster.server(1));
+    for _ in 0..3 {
+        usage
+            .query(
+                "INSERT INTO observability.tenant_usage \
+                 (bucket, tenant_id, signal, events_count, bytes_count) \
+                 VALUES (toDateTime('2030-01-01 00:00:00'), 'default', 'equal-usage', 5, 7)",
+            )
+            .execute()
+            .await?;
+    }
+    let events = "SELECT toUInt64(sum(events_count)) FROM observability.tenant_usage \
+        WHERE signal = 'equal-usage'";
+    assert_eq!(cluster.count(1, events).await?, 15);
+    Ok(())
+}
+
+async fn missing_policies_are_created_again(
+    cluster: &Cluster,
+    first: &ConfigDb,
+) -> anyhow::Result<()> {
+    let admin = cluster.server(1);
+    cluster
+        .run(
+            1,
+            &format!("CREATE USER {READER} ON CLUSTER '{{cluster}}' IDENTIFIED WITH no_password"),
+        )
+        .await?;
+    migrations::apply_row_policies(&admin, READER).await?;
+    let policies = "SELECT uniqExact(table) FROM system.row_policies \
+        WHERE short_name = 'tenant_isolation' AND position(select_filter, 'notEmpty') > 0";
+    let expected = cluster.count(1, policies).await?;
+    assert!(expected > 18);
+    assert_eq!(cluster.count(2, policies).await?, expected);
+
+    cluster
+        .run(2, "DROP ROW POLICY tenant_isolation ON observability.logs")
+        .await?;
+    cluster
+        .run(
+            2,
+            &format!(
+                "ALTER ROW POLICY tenant_isolation ON observability.spans USING 1 TO {READER}"
+            ),
+        )
+        .await?;
+    let replicas = replica_guard::check_and_repair(&admin, Some(READER)).await?;
+    assert_eq!(replicas.len(), 2);
+    assert!(
+        replicas
+            .iter()
+            .all(|replica| replica.tables_without_policy.is_empty()),
+        "{replicas:?}"
+    );
+    assert_eq!(cluster.count(2, policies).await?, expected);
+
+    // A problem that Rush cannot repair is reported, and requests continue.
+    cluster
+        .run(
+            2,
+            "CREATE TABLE default.config_stray (id String) ENGINE = MergeTree ORDER BY id",
+        )
+        .await?;
+    let replicas = replica_guard::check_and_repair(&admin, Some(READER)).await?;
+    let stray = replicas
+        .iter()
+        .find(|replica| replica.host == "replica-2")
+        .unwrap();
+    assert_eq!(stray.plain_tables, ["default.config_stray"]);
+    create_key(first, "during-problem").await?;
+    cluster.run(2, "DROP TABLE default.config_stray SYNC").await
+}
+
+/// The state of a replica that was rebuilt with an empty disk.
+async fn a_replica_without_databases_gets_them_back(cluster: &Cluster) -> anyhow::Result<()> {
+    let users = "SELECT count() FROM rush_config.config_users";
+    let expected = cluster.count(1, users).await?;
+    assert!(expected > 0);
+    cluster.run(2, "DROP DATABASE rush_config SYNC").await?;
+    assert!(cluster.count(2, users).await.is_err());
+    assert_eq!(cluster.count(1, users).await?, expected);
+
+    let replicas = replica_guard::check_and_repair(&cluster.server(1), Some(READER)).await?;
+    assert!(
+        replicas
+            .iter()
+            .all(|replica| replica.missing_databases.is_empty()),
+        "{replicas:?}"
+    );
+    // ClickHouse creates the tables one by one. A server that is killed during
+    // that work cannot finish it, and the next step kills this one.
+    let tables = "SELECT count() FROM system.tables WHERE database = 'rush_config'";
+    let all_tables = cluster.count(1, tables).await?;
+    eventually("the config tables and data to return", || async {
+        Ok(cluster.count(2, tables).await? == all_tables
+            && cluster.count(2, users).await? == expected)
+    })
+    .await
+}
+
+async fn writes_continue_while_a_replica_is_down(
+    cluster: &Cluster,
+    first: &ConfigDb,
+) -> anyhow::Result<()> {
+    create_key(first, "revoked-after-crash").await?;
+
+    // ClickHouse still counts the killed replica as active. The first write
+    // fails its quorum after it stored the row, so the lookup table that key
+    // checks read depends on the second attempt.
+    cluster.docker("kill")?;
+    let started = Instant::now();
+    assert!(first.delete_api_key("revoked-after-crash").await?);
+    assert!(
+        started.elapsed() < Duration::from_secs(15),
+        "a crash held a write for {:?}",
+        started.elapsed()
+    );
+    assert!(
+        first
+            .resolve_api_key("revoked-after-crash")
+            .await?
+            .is_none()
+    );
+    let revocations = "SELECT countIf(is_deleted = 1) FROM rush_config.config_api_keys_by_hash \
+        WHERE key_hash = 'revoked-after-crash'";
+    assert_eq!(cluster.count(1, revocations).await?, 1);
+
+    cluster.wait_for_active(1).await?;
+    cluster.migrate().await?;
+    let restarted = cluster.open(1).await?;
+    create_key(&restarted, "made-while-down").await?;
+    assert!(
+        restarted
+            .resolve_api_key("made-while-down")
+            .await?
+            .is_some()
+    );
+    let replicas = replica_guard::check_and_repair(&cluster.server(1), Some(READER)).await?;
+    assert_eq!(replicas.len(), 1);
+
+    cluster.docker("start")?;
+    cluster.wait_for_active(2).await?;
+    eventually("the returned replica to catch up", || async {
+        let second = cluster.open(2).await?;
+        Ok(second.resolve_api_key("made-while-down").await?.is_some()
+            && second
+                .resolve_api_key("revoked-after-crash")
+                .await?
+                .is_none())
+    })
+    .await
+}
