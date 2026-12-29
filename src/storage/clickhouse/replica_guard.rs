@@ -413,7 +413,7 @@ async fn check(client: &Client, read_user: Option<&str>) -> anyhow::Result<Vec<R
     let mut expected = Vec::new();
     if let Some(read_user) = read_user {
         expected = migrations::tenant_policy_tables(client).await?;
-        crate::add_tenant_tables(&expected);
+        super::add_tenant_tables(&expected);
         let policies = on_all_replicas(
             client,
             "SELECT hostName() AS host, table, short_name = 'tenant_isolation' AS managed, \

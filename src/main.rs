@@ -27,11 +27,9 @@ use rush_api::alert_engine;
 use rush_api::anomaly_engine;
 use rush_api::buffer_topology;
 use rush_api::ch_writer::ChWriter;
-use rush_api::clickhouse_config::ConfigDb;
 use rush_api::config::RushConfig;
 use rush_api::cors::{CorsPolicy, parse_web_origin, same_web_origin};
 use rush_api::handlers;
-use rush_api::migrations;
 use rush_api::monitor_engine;
 use rush_api::query_governor::{
     AdmissionError, QUERY_LIMITS_SETTING_KEY, QueryGovernor, QueryGovernorConfig, TimeRangeError,
@@ -955,7 +953,10 @@ fn query_workload_for_request(req: &Request) -> Option<WorkloadClass> {
         || path == "/api/v1/monitors/forecast/series"
         || path == "/api/v1/monitors/autocomplete"
         || path.starts_with("/api/v1/detection/rules/") && path.ends_with("/test")
-        || path.starts_with("/api/v1/funnels/") && path.ends_with("/run")
+        || path.starts_with("/api/v1/funnels/")
+            && (path.ends_with("/run")
+                || path.ends_with("/drop-offs")
+                || path.ends_with("/traces"))
         || path == "/api/v1/insights"
         || path == "/api/v1/usage"
         || path.starts_with("/api/v1/usage/cardinality/")
@@ -2754,34 +2755,30 @@ use axum::extract::State;
 
 /// Build the object-store ingest buffer from `RUSH_BUFFER_S3_*` env (reuses the
 /// standard S3/MinIO settings). Returns an error if required vars are missing so
-/// the caller can fall back to disk.
-async fn build_object_store_buffer(max_bytes: u64) -> anyhow::Result<IngestBuffer> {
+/// the caller can fall back to disk. The caller parses the credentials at
+/// startup, because the fallback must not hide an incomplete key pair.
+async fn build_object_store_buffer(
+    max_bytes: u64,
+    credentials: &rush_api::object_store_spool::BufferCredentials,
+) -> anyhow::Result<IngestBuffer> {
     let endpoint = std::env::var("RUSH_BUFFER_S3_ENDPOINT").unwrap_or_default();
     let bucket = std::env::var("RUSH_BUFFER_S3_BUCKET").map_err(|_| {
         anyhow::anyhow!("RUSH_BUFFER_S3_BUCKET is required for object_store backend")
     })?;
     let prefix = std::env::var("RUSH_BUFFER_S3_PREFIX").unwrap_or_else(|_| "ingest/".to_string());
-    let region = std::env::var("RUSH_BUFFER_S3_REGION").unwrap_or_else(|_| "us-east-1".to_string());
-    let access = std::env::var("RUSH_BUFFER_S3_ACCESS_KEY")
-        .or_else(|_| std::env::var("AWS_ACCESS_KEY_ID"))
-        .unwrap_or_default();
-    let secret = std::env::var("RUSH_BUFFER_S3_SECRET_KEY")
-        .or_else(|_| std::env::var("AWS_SECRET_ACCESS_KEY"))
-        .unwrap_or_default();
+    let region = std::env::var("RUSH_BUFFER_S3_REGION")
+        .ok()
+        .filter(|region| !region.trim().is_empty());
     let s = rush_api::object_store_spool::ObjectStoreSpool::open_s3(
-        &endpoint, &bucket, &prefix, &region, &access, &secret, max_bytes,
+        &endpoint,
+        &bucket,
+        &prefix,
+        region.as_deref(),
+        credentials,
+        max_bytes,
     )
     .await?;
     Ok(IngestBuffer::ObjectStore(s))
-}
-
-fn clickhouse_boolean_option(name: &str, default: &str) -> anyhow::Result<String> {
-    let value = std::env::var(name).unwrap_or_else(|_| default.to_string());
-    match value.trim().to_ascii_lowercase().as_str() {
-        "1" | "true" | "yes" | "on" => Ok("1".to_string()),
-        "0" | "false" | "no" | "off" => Ok("0".to_string()),
-        _ => anyhow::bail!("{name} must be a boolean (0/1, true/false, yes/no, on/off)"),
-    }
 }
 
 #[tokio::main]
@@ -2813,9 +2810,6 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
-    // Licensed builds replace the community edition hook and fail here before
-    // migrations, background work, or the HTTP listener can start.
-    rush_api::edition::validate_startup()?;
     let production = rush_api::api_key_auth::production_mode();
     rush_api::api_key_auth::validate_anonymous_default(
         rush_api::api_key_auth::anonymous_default_requested(),
@@ -2838,12 +2832,6 @@ async fn main() -> anyhow::Result<()> {
             "RUSH_API_KEY_SECRET is missing or shorter than 32 bytes; this is allowed only in the explicitly configured development environment"
         );
     }
-    let insecure_tenant_reads = rush_api::api_key_auth::allow_insecure_tenant_reads();
-    rush_api::api_key_auth::validate_insecure_tenant_read_override(
-        insecure_tenant_reads,
-        production,
-    )
-    .map_err(|error| anyhow::anyhow!("invalid tenant-isolation configuration: {error}"))?;
     tracing::info!(
         edition = rush_api::edition::BUILD_EDITION,
         "starting Rush API"
@@ -2860,151 +2848,37 @@ async fn main() -> anyhow::Result<()> {
     }
     let listen_address = rush_api::listen::api_address_from_env()
         .map_err(|error| anyhow::anyhow!("invalid listen configuration: {error}"))?;
-
-    let clickhouse_url = std::env::var("CLICKHOUSE_URL")
-        .unwrap_or_else(|_| rush_api::clickhouse_client::DEFAULT_URL.to_string());
-    let clickhouse_db =
-        std::env::var("CLICKHOUSE_DATABASE").unwrap_or_else(|_| "observability".to_string());
-
-    let clickhouse_user =
-        std::env::var("CLICKHOUSE_USER").unwrap_or_else(|_| "default".to_string());
-    let clickhouse_password = std::env::var("CLICKHOUSE_PASSWORD").unwrap_or_default();
+    let backend = std::env::var("RUSH_BUFFER_BACKEND").unwrap_or_else(|_| "disk".to_string());
+    // Check the keys here: the export store reads the same variables, and the
+    // disk fallback below would hide an incomplete pair.
+    let buffer_credentials = (backend == "object_store")
+        .then(rush_api::object_store_spool::BufferCredentials::from_env)
+        .transpose()
+        .map_err(|error| anyhow::anyhow!("invalid object-store buffer configuration: {error}"))?;
+    for (set, missing) in buffer_credentials
+        .iter()
+        .flat_map(|credentials| credentials.incomplete_identities())
+    {
+        tracing::warn!(
+            "{set} is set but {missing} is missing or empty; the object-store buffer ignores this AWS identity and uses the next credential source, which can be the EC2 node role"
+        );
+    }
 
     // Load rush.toml config (defaults if file missing)
     let wide_config_path =
         std::env::var("RUSH_CONFIG").unwrap_or_else(|_| "./rush.toml".to_string());
     let wide_config = RushConfig::load(&wide_config_path)?;
 
-    // Run schema migrations (CREATE TABLE etc.) — blocks until tables exist.
-    migrations::run(
-        &clickhouse_url,
-        &clickhouse_user,
-        &clickhouse_password,
-        &wide_config,
-    )
-    .await?;
-
-    // Spawn TTL + storage policy maintenance in the background so the API
-    // starts serving immediately instead of blocking on ALTER TABLE mutations.
-    migrations::spawn_maintenance(
-        &clickhouse_url,
-        &clickhouse_user,
-        &clickhouse_password,
-        wide_config.clone(),
-    )?;
-
-    let async_insert = clickhouse_boolean_option("RUSH_CLICKHOUSE_ASYNC_INSERT", "1")?;
-    let wait_for_async_insert =
-        clickhouse_boolean_option("RUSH_CLICKHOUSE_WAIT_FOR_ASYNC_INSERT", "0")?;
-    // Larger server-side buffers for telemetry inserts only (see
-    // async_insert_buffer_settings); config, audit and usage writes keep
-    // ClickHouse's adaptive timeout.
-    let ingest_async_settings = if async_insert == "1" {
-        rush_api::clickhouse_client::async_insert_buffer_settings(
-            std::env::var("RUSH_CLICKHOUSE_ASYNC_INSERT_BUSY_TIMEOUT_MS")
-                .ok()
-                .as_deref(),
-            std::env::var("RUSH_CLICKHOUSE_ASYNC_INSERT_MAX_DATA_SIZE")
-                .ok()
-                .as_deref(),
-        )?
-    } else {
-        Vec::new()
-    };
-    // clickhouse 0.14+ validates fetched rows against column types by default;
-    // every client keeps the plain RowBinary reads this service was written for.
-    let admin_ch = rush_api::clickhouse_client::connect(&clickhouse_url)?
-        .with_validation(false)
-        .with_database(&clickhouse_db)
-        .with_user(&clickhouse_user)
-        .with_password(&clickhouse_password)
-        .with_setting("max_execution_time", "30")
-        // Server-side INSERT buffering: ClickHouse batches writes internally,
-        // reducing part creation rate at high ingest volume.
-        // These options are silently ignored for SELECT queries.
-        //
-        // DURABILITY TRADEOFF (deliberate): wait_for_async_insert=0 means an
-        // insert is acked once buffered, BEFORE the server-side flush — a
-        // flush-time error (e.g. disk full) silently drops those rows and the
-        // disk spool never sees them, because the insert "succeeded". We accept
-        // that window for ingest throughput; the spool covers the common case
-        // (CH down/unreachable → insert errors → rows spooled). Operators can
-        // select the durability/latency point without rebuilding the service.
-        .with_setting("async_insert", &async_insert)
-        .with_setting("wait_for_async_insert", &wait_for_async_insert)
-        .with_compression(clickhouse::Compression::Lz4);
-    let admin_ch = rush_api::replicated_write::unconfirmed_writes(admin_ch);
-
-    // Tenant reads use a distinct SELECT-only principal. Startup is fail-closed:
-    // custom-setting support, the tenant filter of each query, and
-    // read-principal behavior must verify before HTTP traffic is accepted. So
-    // must every strict policy, except on replicated ClickHouse, where one bad
-    // replica must not stop Rush. Local development may opt in
-    // to the visibly insecure compatibility mode explicitly.
-    let read_user = std::env::var("CLICKHOUSE_READ_USER")
-        .ok()
-        .filter(|value| !value.trim().is_empty());
-    let read_password = std::env::var("CLICKHOUSE_READ_PASSWORD")
-        .ok()
-        .filter(|value| !value.is_empty());
-
-    let mut ch = match (&read_user, &read_password) {
-        (Some(user), Some(password)) => rush_api::clickhouse_client::connect(&clickhouse_url)?
-            .with_validation(false)
-            .with_database(&clickhouse_db)
-            .with_user(user)
-            .with_password(password)
-            .with_setting("max_execution_time", "30")
-            .with_compression(clickhouse::Compression::Lz4),
-        _ if insecure_tenant_reads => admin_ch.clone(),
-        _ => anyhow::bail!(
-            "CLICKHOUSE_READ_USER and CLICKHOUSE_READ_PASSWORD are required; \
-             local development may explicitly set RUSH_ALLOW_INSECURE_TENANT_READS=true"
-        ),
-    };
-
-    let isolation_result = async {
-        let user = read_user
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("tenant read principal is not configured"))?;
-        if user == clickhouse_user {
-            anyhow::bail!("CLICKHOUSE_READ_USER must differ from CLICKHOUSE_USER");
-        }
-        rush_api::probe_row_policy_support(&admin_ch).await?;
-        let policies_verified = migrations::enforce_row_policies(&admin_ch, &ch, user).await?;
-        rush_api::verify_read_grants(&admin_ch, &ch, user).await?;
-        anyhow::Ok(policies_verified)
-    }
-    .await;
-
-    match isolation_result {
-        Ok(policies_verified) => {
-            rush_api::mark_row_policy_enforced();
-            tracing::info!(
-                read_user = read_user.as_deref().unwrap_or(""),
-                policies_verified,
-                "ClickHouse tenant isolation verified and enforcing"
-            );
-        }
-        Err(error) if insecure_tenant_reads => {
-            ch = admin_ch.clone();
-            rush_api::mark_insecure_tenant_read_override();
-            tracing::error!(
-                error = %error,
-                "INSECURE DEVELOPMENT OVERRIDE: tenant row policies are not enforced"
-            );
-        }
-        Err(error) => return Err(error.context("ClickHouse tenant-isolation verification failed")),
-    }
-
-    let config_db =
-        Arc::new(ConfigDb::open(&clickhouse_url, &clickhouse_user, &clickhouse_password).await?);
+    let storage = rush_api::storage::open_api(&wide_config).await?;
+    let config_db = storage.control.clone();
+    let ch = storage.reader.clone();
+    let admin_ch = storage.admin.clone();
     // Shared system-health registry is created before the audit writer so
     // outbox degradation is visible even if no one has scraped `/metrics` yet.
     let self_metrics: std::sync::Arc<rush_api::self_metrics::SelfMetrics> =
         std::sync::Arc::new(rush_api::self_metrics::SelfMetrics::new());
     config_db.attach_metrics(self_metrics.clone());
-    rush_api::replica_guard::spawn(admin_ch.clone(), read_user.clone(), self_metrics.clone());
+    storage.watch_replicas(&self_metrics);
     let query_governor_config = QueryGovernorConfig::at_startup(
         config_db
             .get_setting(QUERY_LIMITS_SETTING_KEY)
@@ -3035,40 +2909,7 @@ async fn main() -> anyhow::Result<()> {
             .context("audit logger initialization failed")?,
     );
     audit.spawn_replayer();
-    // Finish the profile upgrade before buffered inserts or profile queries run.
-    // The audit logger must be ready before this persistent schema change.
-    if migrations::upgrade_profile_sample_type(&admin_ch, &clickhouse_db)
-        .await
-        .context("profile sample-type migration failed")?
-    {
-        audit
-            .log(
-                rush_api::audit::AuditEvent::new("schema.migrate", "system")
-                    .resource("table", format!("{clickhouse_db}.profile_samples"))
-                    .outcome("success")
-                    .changes(
-                        serde_json::json!({
-                            "migration": "profile_sample_type",
-                            "added_column": "profile_type",
-                            "legacy_default": "cpu"
-                        })
-                        .to_string(),
-                    ),
-            )
-            .await;
-    }
-    migrations::spawn_span_service_projection_maintenance(
-        admin_ch.clone(),
-        clickhouse_db.clone(),
-        audit.clone(),
-    );
-    let rum_rollups = Arc::new(rush_api::rum_rollup::RumRollups::default());
-    rush_api::rum_rollup::spawn_maintenance(
-        admin_ch.clone(),
-        clickhouse_db.clone(),
-        audit.clone(),
-        rum_rollups.clone(),
-    );
+    let rum_rollups = storage.start_maintenance(&audit).await?;
     let export_jobs = Arc::new(handlers::export::ExportJobs::from_env()?);
     export_jobs.spawn_janitor(audit.clone());
     let invalidated_sessions = config_db.invalidate_legacy_session_tokens().await?;
@@ -3413,7 +3254,6 @@ async fn main() -> anyhow::Result<()> {
     let require_object_store = std::env::var("RUSH_BUFFER_REQUIRE_OBJECT_STORE")
         .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes"))
         .unwrap_or(false);
-    let backend = std::env::var("RUSH_BUFFER_BACKEND").unwrap_or_else(|_| "disk".to_string());
     let shutdown_controller = rush_api::shutdown::ShutdownController::new();
 
     // Validate the deployment contract before starting engines. For an HA
@@ -3556,10 +3396,13 @@ async fn main() -> anyhow::Result<()> {
     // Backend selection. Disk is the default and needs no object store. The
     // object-store backend is opt-in via RUSH_BUFFER_BACKEND=object_store; a
     // single-replica deployment may fall back to disk, while HA must fail closed.
-    let (buffer, effective_backend) = if backend == "object_store" {
-        match build_object_store_buffer(spool_max_bytes).await {
+    let (buffer, effective_backend) = if let Some(credentials) = &buffer_credentials {
+        match build_object_store_buffer(spool_max_bytes, credentials).await {
             Ok(b) => {
-                tracing::info!("ingest buffer backend: object_store");
+                tracing::info!(
+                    credentials = credentials.mode(),
+                    "ingest buffer backend: object_store"
+                );
                 (std::sync::Arc::new(b), "object_store")
             }
             Err(e) => {
@@ -3587,16 +3430,7 @@ async fn main() -> anyhow::Result<()> {
         run_replayer,
         require_object_store,
     )?;
-    let ingest_ch = ingest_async_settings
-        .into_iter()
-        .fold(admin_ch.clone(), |ch, (name, value)| {
-            ch.with_setting(name, value)
-        });
-    let writer = ChWriter::new(
-        rush_api::replicated_write::telemetry_ingest(ingest_ch),
-        buffer,
-    )
-    .with_metrics(self_metrics.clone());
+    let writer = storage.writer(buffer, self_metrics.clone());
     let replayer_handle = if drain_only || run_replayer {
         Some(writer.clone().spawn_replayer(shutdown_controller.clone()))
     } else {
@@ -4033,11 +3867,21 @@ async fn main() -> anyhow::Result<()> {
         )
         .route(
             "/api/v1/funnels/{id}",
-            delete(handlers::funnels::delete_funnel),
+            put(handlers::funnels::update_funnel).delete(handlers::funnels::delete_funnel),
         )
         .route(
             "/api/v1/funnels/{id}/run",
             post(handlers::funnels::run_funnel),
+        )
+        .route(
+            "/api/v1/funnels/{id}/drop-offs",
+            post(handlers::funnels::funnel_traces)
+                .layer(axum::Extension(handlers::funnels::TraceGroup::Dropped)),
+        )
+        .route(
+            "/api/v1/funnels/{id}/traces",
+            post(handlers::funnels::funnel_traces)
+                .layer(axum::Extension(handlers::funnels::TraceGroup::Reached)),
         )
         // Maintenance Windows
         .route(
@@ -4210,7 +4054,8 @@ async fn main() -> anyhow::Result<()> {
         // Feature flags (public — no auth)
         .route("/api/v1/features", get(handlers::settings::get_features))
         .route("/api/v1/license", get(handlers::license::get_license))
-        // Export row cap (admin-only setter; value also exposed via /features)
+        // Global Explore defaults (admin-only setters, read through /features).
+        .route("/api/v1/settings/explore-default", put(handlers::settings::set_explore_default))
         .route("/api/v1/settings/export-max-rows", put(handlers::settings::set_export_max_rows))
         .route(
             "/api/v1/settings/query-limits",
@@ -4685,7 +4530,7 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
         address = %listener.local_addr()?,
-        clickhouse_url = %clickhouse_url,
+        backend = ?state.config.storage.backend,
         row_policies = rush_api::row_policy_supported(),
         "rush-api started"
     );
@@ -5115,28 +4960,8 @@ mod tenant_auth_tests {
             .find("validate_api_key_secret")
             .expect("API-key secret validation");
         let migrations = main_body
-            .find("migrations::run")
-            .expect("schema migrations");
-
-        assert!(validation < migrations);
-    }
-
-    #[test]
-    fn startup_rejects_insecure_tenant_reads_before_running_migrations() {
-        let source = include_str!("main.rs");
-        let main_body = source
-            .split_once("async fn main() -> anyhow::Result<()> {")
-            .expect("main function")
-            .1
-            .split("#[cfg(test)]\nmod tenant_auth_tests")
-            .next()
-            .expect("main function body");
-        let validation = main_body
-            .find("validate_insecure_tenant_read_override")
-            .expect("tenant-isolation override validation");
-        let migrations = main_body
-            .find("migrations::run")
-            .expect("schema migrations");
+            .find("storage::open_api")
+            .expect("storage startup, including migrations");
 
         assert!(validation < migrations);
     }
@@ -5466,6 +5291,8 @@ mod tenant_auth_tests {
     fn telemetry_reads_outside_the_query_prefixes_are_admitted() {
         for (method, path) in [
             (Method::POST, "/api/v1/funnels/f-1/run"),
+            (Method::POST, "/api/v1/funnels/f-1/drop-offs"),
+            (Method::POST, "/api/v1/funnels/f-1/traces"),
             (Method::POST, "/api/v1/detection/rules/r-1/test"),
             (Method::GET, "/api/v1/insights"),
             (Method::GET, "/api/v1/usage"),

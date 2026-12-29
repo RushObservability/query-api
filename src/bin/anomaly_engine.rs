@@ -9,10 +9,7 @@ use tracing_subscriber::EnvFilter;
 
 use rush_api::alert_engine::SmtpConfig;
 use rush_api::anomaly_engine;
-use rush_api::clickhouse_client;
-use rush_api::clickhouse_config::ConfigDb;
 use rush_api::config::RushConfig;
-use rush_api::migrations;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -23,50 +20,11 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
 
-    let clickhouse_url = std::env::var("CLICKHOUSE_URL")
-        .unwrap_or_else(|_| clickhouse_client::DEFAULT_URL.to_string());
-    let clickhouse_db =
-        std::env::var("CLICKHOUSE_DATABASE").unwrap_or_else(|_| "observability".to_string());
-    let clickhouse_user =
-        std::env::var("CLICKHOUSE_USER").unwrap_or_else(|_| "default".to_string());
-    let clickhouse_password = std::env::var("CLICKHOUSE_PASSWORD").unwrap_or_default();
-
     let wide_config_path =
         std::env::var("RUSH_CONFIG").unwrap_or_else(|_| "./rush.toml".to_string());
-    let wide_config = RushConfig::load(&wide_config_path)?;
-
-    migrations::run(
-        &clickhouse_url,
-        &clickhouse_user,
-        &clickhouse_password,
-        &wide_config,
-    )
-    .await?;
-
-    let write_ch = clickhouse_client::connect(&clickhouse_url)?
-        .with_validation(false)
-        .with_database(&clickhouse_db)
-        .with_user(&clickhouse_user)
-        .with_password(&clickhouse_password);
-    let write_ch = rush_api::replicated_write::unconfirmed_writes(write_ch);
-
-    let read_user = std::env::var("CLICKHOUSE_READ_USER")?;
-    let read_password = std::env::var("CLICKHOUSE_READ_PASSWORD")?;
-    if read_user == clickhouse_user {
-        anyhow::bail!("CLICKHOUSE_READ_USER must differ from CLICKHOUSE_USER");
-    }
-    let read_ch = clickhouse_client::connect(&clickhouse_url)?
-        .with_validation(false)
-        .with_database(&clickhouse_db)
-        .with_user(&read_user)
-        .with_password(&read_password);
-
-    rush_api::probe_row_policy_support(&write_ch).await?;
-    migrations::enforce_row_policies(&write_ch, &read_ch, &read_user).await?;
-    rush_api::mark_row_policy_enforced();
-
-    let config_db =
-        Arc::new(ConfigDb::open(&clickhouse_url, &clickhouse_user, &clickhouse_password).await?);
+    let config = RushConfig::load(&wide_config_path)?;
+    let storage = rush_api::storage::open_worker(&config).await?;
+    let config_db = storage.control.clone();
     tracing::info!("config db opened");
 
     let smtp_config = SmtpConfig::from_env();
@@ -75,11 +33,7 @@ async fn main() -> anyhow::Result<()> {
     // The standalone worker exports the same bounded metrics as the API process.
     let self_metrics = Arc::new(rush_api::self_metrics::SelfMetrics::new());
     config_db.attach_metrics(self_metrics.clone());
-    rush_api::replica_guard::spawn(
-        write_ch.clone(),
-        Some(read_user.clone()),
-        self_metrics.clone(),
-    );
+    storage.watch_replicas(&self_metrics);
     rush_api::process_metrics::spawn(self_metrics.clone());
     let query_limits = rush_api::query_governor::QueryGovernorConfig::at_startup(
         config_db
@@ -108,8 +62,8 @@ async fn main() -> anyhow::Result<()> {
     .await?;
     let engine = anomaly_engine::run_anomaly_engine(
         config_db,
-        read_ch,
-        write_ch,
+        storage.reader,
+        storage.admin,
         smtp_config,
         self_metrics,
         election.lease(rush_api::leader::ANOMALIES),

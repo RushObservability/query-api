@@ -37,13 +37,6 @@ const REFRESH: Duration = Duration::from_secs(10);
 const MAX_AGE: Duration = Duration::from_secs(30);
 const MAX_NAMES: usize = 100;
 
-#[derive(clickhouse::Row, serde::Deserialize)]
-struct OpenTenant {
-    name: String,
-    open_query: u8,
-    open_ingest: u8,
-}
-
 #[derive(Debug)]
 struct Snapshot {
     auth: AuthenticationPosture,
@@ -60,22 +53,7 @@ pub struct Diagnostics {
 async fn sample(db: &crate::clickhouse_config::ConfigDb) -> anyhow::Result<Snapshot> {
     // One read per refresh, including the inherited ingest policy. Bound both
     // the number and size of names retained in the diagnostics response.
-    let rows = db
-        .client
-        .query(
-            "SELECT leftUTF8(t.name, 256) AS name, toUInt8(t.auth_required = 0) AS open_query,
-                toUInt8(ifNull(a.required, t.auth_required) = 0) AS open_ingest
-         FROM config_tenants AS t FINAL
-         LEFT JOIN (SELECT tenant_id, toNullable(ingest_auth_required) AS required
-                    FROM config_tenant_ingest_auth FINAL WHERE is_deleted = 0) AS a
-           ON a.tenant_id = t.id
-         WHERE t.is_deleted = 0 AND t.enabled != 0 AND (open_query OR open_ingest)
-         ORDER BY t.id LIMIT ?
-         SETTINGS join_use_nulls = 0, use_query_cache = 0, max_execution_time = 4",
-        )
-        .bind(MAX_NAMES + 1)
-        .fetch_all::<OpenTenant>()
-        .await?;
+    let rows = db.open_tenants(MAX_NAMES + 1).await?;
     let mut auth = AuthenticationPosture {
         production: crate::api_key_auth::production_mode(),
         compatibility_override: crate::api_key_auth::anonymous_default_requested(),

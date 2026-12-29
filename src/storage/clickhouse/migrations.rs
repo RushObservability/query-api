@@ -1195,7 +1195,7 @@ async fn verify_tenant_filter(
     read_user: &str,
 ) -> anyhow::Result<()> {
     let tables = tenant_policy_tables(admin).await?;
-    crate::add_tenant_tables(&tables);
+    super::add_tenant_tables(&tables);
 
     // No policy limits `system.one`, so only the filter can hide its row.
     let unfiltered = |client: &Client| {

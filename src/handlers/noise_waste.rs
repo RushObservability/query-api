@@ -1,13 +1,13 @@
 //! Read-only review candidates from bounded telemetry samples. Never return log
 //! bodies, URLs, trace IDs, metric attribute values, or fingerprints to clients.
+use crate::storage::queries::noise_waste::{LIMIT, SOURCES, sample_sql};
 use crate::timestamps::{TimestampExt, from_unix_millis};
 use crate::{
     AppState, TenantContext,
     handlers::{
-        telemetry_quality::{QualityParams, QualitySource, read_bounded, validated_minutes},
+        telemetry_quality::{QualityParams, QualitySource, read_sample, validated_minutes},
         users::require_principal,
     },
-    query_builder::escape_string_literal,
 };
 use axum::{
     Extension, Json,
@@ -17,22 +17,11 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::Duration;
 use time::OffsetDateTime;
 
-const LIMIT: usize = 1_000;
 const MAX_FINDINGS: usize = 200;
 // Leave a 10% margin above a normal 15-second reporting interval.
 const HIGH_CADENCE_PER_MINUTE: f64 = 4.4;
-const SOURCES: [&str; 7] = [
-    "logs",
-    "spans",
-    "metrics_gauge",
-    "metrics_sum",
-    "metrics_histogram",
-    "metrics_exp_histogram",
-    "metrics_summary",
-];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WasteRule {
@@ -134,33 +123,6 @@ fn signal(table: &str) -> &'static str {
     }
 }
 
-fn sample_sql(table: &str, tenant: &str, from: OffsetDateTime, to: OffsetDateTime) -> String {
-    assert!(SOURCES.contains(&table));
-    let (fields, time, order) = match table {
-        "logs" => ("ServiceName AS service, '' AS metric, toUnixTimestamp64Milli(Timestamp) AS observed_at, toUInt8(if(SeverityNumber BETWEEN 1 AND 24, SeverityNumber, transform(upperUTF8(trimBoth(SeverityText)), ['TRACE','DEBUG','INFO','INFORMATION','NOTICE','WARN','WARNING','ERROR','ERR','FATAL','CRITICAL'], [1,5,9,9,9,13,13,17,17,21,21], 0))) AS severity, cityHash64(Body) AS body_hash, toUInt64(length(Body)) AS body_bytes, toUInt8(0) AS health, toUInt8(0) AS static_asset, toUInt8(0) AS short_internal, toUInt8(0) AS span_identity, toUInt64(0) AS record_hash, toUInt64(0) AS series_hash, CAST([], 'Array(String)') AS label_keys, CAST([], 'Array(UInt64)') AS label_hashes, toUInt8(0) AS labels_capped".to_string(), "Timestamp", ""),
-        "spans" => {
-            let method = "coalesce(nullIf(http_method, ''), JSONExtractString(attributes, 'http.request.method'))";
-            let success = format!("http_status_code BETWEEN 200 AND 299 AND status NOT IN ('ERROR', 'STATUS_CODE_ERROR') AND {method} IN ('GET','HEAD')");
-            let path = "lowerUTF8(splitByChar(char(63), http_path)[1])";
-            let health = format!("{success} AND trimRight({path}, '/') IN ('/health','/healthz','/ready','/readyz','/live','/livez','/liveness','/readiness','/ping','/metrics')");
-            let assets = format!("{success} AND match({path}, '[.](js|css|map|woff|woff2|ttf|ico|png|jpg|jpeg|gif|svg|webp|avif)$')");
-            (format!("service_name AS service, '' AS metric, toUnixTimestamp64Milli(timestamp) AS observed_at, toUInt8(0) AS severity, toUInt64(0) AS body_hash, toUInt64(0) AS body_bytes, toUInt8({health}) AS health, toUInt8({assets}) AS static_asset, toUInt8(kind IN ('INTERNAL','SPAN_KIND_INTERNAL') AND notEmpty(parent_span_id) AND duration_ns > 0 AND duration_ns < 1000000 AND status NOT IN ('ERROR','STATUS_CODE_ERROR')) AS short_internal, toUInt8(notEmpty(trace_id) AND notEmpty(span_id)) AS span_identity, cityHash64(tuple(tenant_id,timestamp,trace_id,span_id,parent_span_id,service_name,span_name,kind,status,duration_ns,http_method,http_path,http_status_code,attributes,event_names,event_timestamps,event_attributes,link_trace_ids,link_span_ids,resource_attributes)) AS record_hash, toUInt64(0) AS series_hash, CAST([], 'Array(String)') AS label_keys, CAST([], 'Array(UInt64)') AS label_hashes, toUInt8(0) AS labels_capped"), "timestamp", " ORDER BY timestamp DESC")
-        },
-        _ => {
-            let monotonic = if table == "metrics_sum" { "IsMonotonic" } else { "0" };
-            let temporality = if matches!(table,"metrics_sum"|"metrics_histogram"|"metrics_exp_histogram") { "AggregationTemporality" } else { "0" };
-            (format!("ServiceName AS service, MetricName AS metric, toUnixTimestamp64Milli(TimeUnix) AS observed_at, toUInt8(0) AS severity, toUInt64(0) AS body_hash, toUInt64(0) AS body_bytes, toUInt8(0) AS health, toUInt8(0) AS static_asset, toUInt8(0) AS short_internal, toUInt8(0) AS span_identity, toUInt64(0) AS record_hash, cityHash64(tuple(MetricName,MetricUnit,ScopeName,ScopeVersion,ScopeSchemaUrl,ResourceSchemaUrl,arraySort(mapKeys(ResourceAttributes)),arrayMap(k -> ResourceAttributes[k], arraySort(mapKeys(ResourceAttributes))),arraySort(mapKeys(ScopeAttributes)),arrayMap(k -> ScopeAttributes[k], arraySort(mapKeys(ScopeAttributes))),arraySort(mapKeys(Attributes)),arrayMap(k -> Attributes[k], arraySort(mapKeys(Attributes))),{temporality},{monotonic})) AS series_hash, arraySlice(mapKeys(Attributes),1,64) AS label_keys, arrayMap(v -> cityHash64(v), arraySlice(mapValues(Attributes),1,64)) AS label_hashes, toUInt8(length(Attributes) > 64) AS labels_capped"), "TimeUnix", " ORDER BY MetricName, ServiceName, TimeUnix")
-        }
-    };
-    let tenant = escape_string_literal(tenant);
-    let from = from.clickhouse_nanos();
-    let to = to.clickhouse_nanos();
-    format!(
-        "SELECT {fields} FROM {table} PREWHERE tenant_id = '{tenant}' AND {time} >= toDateTime64('{from}',9,'UTC') AND {time} <= toDateTime64('{to}',9,'UTC'){order} LIMIT {}",
-        LIMIT + 1
-    )
-}
-
 pub async fn get_advisor(
     State(state): State<AppState>,
     Extension(tenant): Extension<TenantContext>,
@@ -194,13 +156,8 @@ async fn analyze(ch: &clickhouse::Client, tenant: &str, minutes: u32) -> WasteRe
     let mut records = Vec::new();
     let mut sources = Vec::new();
     for table in SOURCES {
-        let result = tokio::time::timeout(
-            Duration::from_secs(3),
-            read_bounded::<Sample>(ch, &sample_sql(table, tenant, from, to), tenant),
-        )
-        .await;
-        match result {
-            Ok(Ok(mut rows)) => {
+        match read_sample::<Sample>(ch, table, tenant, from, to, sample_sql).await {
+            Ok(mut rows) => {
                 let capped = rows.len() > LIMIT;
                 rows.truncate(LIMIT);
                 sources.push(QualitySource {
@@ -617,7 +574,7 @@ fn evaluate(
         partial:sources.iter().any(|s|s.status!="available") || omitted_findings>0 || omitted_services>0,
         sources,rules,checks:checks.into_values().collect(),findings,finding_count,omitted_findings,services,omitted_services,
         sampled_records:records.len(),sampled_log_body_bytes:records.iter().filter(|(s,_)|*s=="logs").map(|(_,r)|r.body_bytes).sum(),
-        methodology:"Bounded storage-order samples, not random or exhaustive. Counts and log body bytes describe only sampled records. Rules can overlap: candidate counts and bytes must not be added as savings. No storage, billing or population-wide savings are estimated. Missing sources and insufficient observations remain not evaluated. Recognized severity text is used when numeric severity is missing or invalid; other unknown severities are excluded. No collection settings are changed. Message/series fingerprints, raw messages, URLs, trace/span IDs and attribute values are not returned.".into(),
+        methodology:"Samples follow storage order within each time window. Large sources are sampled in smaller windows, newest first. Samples are neither random nor exhaustive. Counts and log body bytes describe only sampled records. Rules can overlap: candidate counts and bytes must not be added as savings. No storage, billing or population-wide savings are estimated. Missing sources and insufficient observations remain not evaluated. Recognized severity text is used when numeric severity is missing or invalid; other unknown severities are excluded. No collection settings are changed. Message/series fingerprints, raw messages, URLs, trace/span IDs and attribute values are not returned.".into(),
     }
 }
 
@@ -958,10 +915,13 @@ mod tests {
         let tenant = std::env::var("RUSH_TEST_TENANT").unwrap_or("default".into());
         let to = OffsetDateTime::now_utc();
         for table in SOURCES {
-            let rows = read_bounded::<Sample>(
+            let rows = read_sample::<Sample>(
                 &client,
-                &sample_sql(table, &tenant, to - time::Duration::hours(24), to),
+                table,
                 &tenant,
+                to - time::Duration::hours(24),
+                to,
+                sample_sql,
             )
             .await
             .unwrap_or_else(|e| panic!("{table}: {e}"));

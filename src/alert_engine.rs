@@ -1,8 +1,7 @@
 use crate::clickhouse_config::ConfigDb;
 use crate::models::query::Filter;
-use crate::query_builder::{
-    build_logs_where_clause, build_metrics_where_clause, build_where_clause,
-};
+use crate::storage::queries::alerts::build_alert_count_sql;
+
 use crate::timestamps::TimestampExt;
 use clickhouse::Client;
 use lettre::message::header::ContentType;
@@ -732,43 +731,6 @@ async fn send_channel_notification_with_fields(
     }
 }
 
-/// Build the count SQL for one alert rule. The metrics variant pushes `count()`
-/// into each UNION ALL leg (and sums the per-leg counts) instead of streaming
-/// every TimeUnix value out of 5 tables just to count rows in the outer query.
-fn build_alert_count_sql(
-    signal_type: &str,
-    query_config: &AlertQueryConfig,
-    from: &str,
-    to: &str,
-) -> String {
-    match signal_type {
-        "metrics" => {
-            let mc = build_metrics_where_clause(&query_config.filters, from, to);
-            let s = mc.to_sql();
-            format!(
-                "SELECT sum(c) as count FROM (\
-                 SELECT count() AS c FROM observability.metrics_gauge {s} \
-                 UNION ALL SELECT count() AS c FROM observability.metrics_sum {s} \
-                 UNION ALL SELECT count() AS c FROM observability.metrics_histogram {s} \
-                 UNION ALL SELECT count() AS c FROM observability.metrics_exp_histogram {s} \
-                 UNION ALL SELECT count() AS c FROM observability.metrics_summary {s})"
-            )
-        }
-        "logs" => {
-            let lc = build_logs_where_clause(&query_config.filters, from, to);
-            format!(
-                "SELECT count() as count FROM observability.logs {}",
-                lc.to_sql()
-            )
-        }
-        _ => {
-            // "apm" (default) — query spans
-            let wc = build_where_clause(&query_config.filters, from, to);
-            format!("SELECT count() as count FROM spans {}", wc.to_sql())
-        }
-    }
-}
-
 async fn eval_alerts(
     config_db: &ConfigDb,
     ch: &Client,
@@ -853,7 +815,7 @@ async fn eval_alert_rule(
 
     let from = (now - time::Duration::minutes(query_config.time_range_minutes)).utc_seconds();
 
-    let sql = build_alert_count_sql(&rule.signal_type, &query_config, &from, now_str);
+    let sql = build_alert_count_sql(&rule.signal_type, &query_config.filters, &from, now_str);
 
     let value = match ch
         .query(&sql)
@@ -1039,7 +1001,7 @@ mod count_sql_tests {
     fn metrics_count_uses_per_leg_pushdown() {
         let sql = build_alert_count_sql(
             "metrics",
-            &cfg(),
+            &cfg().filters,
             "2026-01-01T00:00:00Z",
             "2026-01-01T00:05:00Z",
         );
@@ -1062,7 +1024,7 @@ mod count_sql_tests {
     fn logs_and_apm_counts_unchanged() {
         let logs = build_alert_count_sql(
             "logs",
-            &cfg(),
+            &cfg().filters,
             "2026-01-01T00:00:00Z",
             "2026-01-01T00:05:00Z",
         );
@@ -1072,7 +1034,7 @@ mod count_sql_tests {
         );
         let apm = build_alert_count_sql(
             "apm",
-            &cfg(),
+            &cfg().filters,
             "2026-01-01T00:00:00Z",
             "2026-01-01T00:05:00Z",
         );

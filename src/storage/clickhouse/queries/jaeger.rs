@@ -16,6 +16,7 @@
 //!   operationName←span_name, startTime←timestamp(ns)/1000, duration←duration_ns/1000,
 //!   process.serviceName←service_name, tags←attributes(JSON) + kind/status.
 
+use crate::storage::TelemetryRead;
 use axum::{
     Extension, Json,
     extract::{Path, Query, State},
@@ -273,7 +274,9 @@ pub async fn get_trace(
             "trace_id must be a 32-character hex string".to_string(),
         ));
     }
-    let rows = crate::handlers::traces::fetch_trace_rows(&state, &tenant.tenant_id, &trace_id)
+    let rows = state
+        .ch
+        .trace_rows(&tenant.tenant_id, &trace_id)
         .await
         .map_err(ch_err)?;
 

@@ -12426,7 +12426,7 @@ impl ConfigDb {
             created_at: String,
         }
         let rows = self.client
-            .query("SELECT id, name, steps_json, created_at FROM config_trace_funnels WHERE tenant_id = ? ORDER BY created_at DESC")
+            .query("SELECT id, name, steps_json, created_at FROM config_trace_funnels FINAL WHERE tenant_id = ? AND is_deleted = 0 ORDER BY created_at DESC")
             .bind(tenant_id)
             .fetch_all::<Row>()
             .await?;
@@ -12449,7 +12449,7 @@ impl ConfigDb {
             created_at: String,
         }
         let rows = self.client
-            .query("SELECT id, name, steps_json, created_at FROM config_trace_funnels WHERE id = ? AND tenant_id = ?")
+            .query("SELECT id, name, steps_json, created_at FROM config_trace_funnels FINAL WHERE id = ? AND tenant_id = ? AND is_deleted = 0")
             .bind(id).bind(tenant_id)
             .fetch_all::<Row>()
             .await?;
@@ -12457,6 +12457,41 @@ impl ConfigDb {
             .into_iter()
             .next()
             .map(|r| (r.id, r.name, r.steps_json, r.created_at)))
+    }
+
+    pub async fn update_funnel(
+        &self,
+        id: &str,
+        tenant_id: &str,
+        name: &str,
+        steps_json: &str,
+    ) -> anyhow::Result<Option<String>> {
+        let version = Self::next_version();
+        self.client
+            .query(
+                "INSERT INTO config_trace_funnels
+                 SELECT * REPLACE (? AS name, ? AS steps_json, toUInt64(?) AS version)
+                 FROM config_trace_funnels FINAL
+                 WHERE id = ? AND tenant_id = ? AND is_deleted = 0",
+            )
+            .bind(name)
+            .bind(steps_json)
+            .bind(version)
+            .bind(id)
+            .bind(tenant_id)
+            .execute()
+            .await?;
+        Ok(self
+            .client
+            .query(
+                "SELECT created_at FROM config_trace_funnels FINAL
+                 WHERE id = ? AND tenant_id = ? AND version = ? AND is_deleted = 0",
+            )
+            .bind(id)
+            .bind(tenant_id)
+            .bind(version)
+            .fetch_optional::<String>()
+            .await?)
     }
 
     pub async fn delete_funnel(&self, id: &str, tenant_id: &str) -> anyhow::Result<bool> {

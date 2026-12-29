@@ -13,6 +13,8 @@ pub struct RushConfig {
 
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct StorageConfig {
+    #[serde(default)]
+    pub backend: crate::storage::Backend,
     pub s3: Option<S3Config>,
     #[serde(default)]
     pub tiering: TieringConfig,
@@ -218,6 +220,28 @@ impl RushConfig {
 #[cfg(test)]
 mod tests {
     use super::RushConfig;
+
+    #[test]
+    fn storage_backend_defaults_to_clickhouse_and_preserves_tiering() {
+        use crate::storage::Backend;
+        assert_eq!(RushConfig::default().storage.backend, Backend::ClickHouse);
+        for source in ["", "[storage]", "[storage]\nbackend = 'clickhouse'"] {
+            let config = RushConfig::parse(&format!(
+                "{source}\n[storage.tiering]\nlogs_move_after_days=9"
+            ))
+            .unwrap();
+            assert_eq!(config.storage.backend, Backend::ClickHouse);
+            assert_eq!(config.storage.tiering.logs_move_after_days, 9);
+        }
+    }
+
+    #[test]
+    fn unknown_backends_fail_closed() {
+        for name in ["", "stridedb", "postgres", "clickhous"] {
+            let err = RushConfig::parse(&format!("[storage]\nbackend='{name}'")).unwrap_err();
+            assert!(err.to_string().contains("clickhouse"));
+        }
+    }
 
     #[test]
     fn invalid_retention_regex_is_rejected_at_load() {

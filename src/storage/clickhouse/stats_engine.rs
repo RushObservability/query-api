@@ -109,6 +109,7 @@ async fn collect_and_write(
         tracing::warn!(error = %e, "stats engine: failed to refresh ingest buffer counters");
     }
     let now = time::OffsetDateTime::now_utc();
+    // VALUES interprets bare integer timestamps as seconds on newer ClickHouse versions.
     let now_nanos = now.unix_nanos().unwrap_or(0);
     let one_hour_ago = (now - time::Duration::hours(1)).utc_seconds();
     let now_str = now.utc_seconds();
@@ -283,7 +284,7 @@ async fn collect_and_write(
         .map(|(name, val)| {
             format!(
                 "({{}}, '', '', '', {{}}, 0, '', 'wide-stats-engine', '{name}', '', '', {instance_attrs}, \
-             {now_nanos}, {now_nanos}, {val}, 0, [], [], [], [], [])"
+             fromUnixTimestamp64Nano({now_nanos}), fromUnixTimestamp64Nano({now_nanos}), {val}, 0, [], [], [], [], [])"
             )
         })
         .collect();
@@ -641,7 +642,7 @@ async fn self_ingest_snapshot(
         // Column order matches the rush_stats_* insert (Attributes filled with the map).
         let row = format!(
             "({{}}, '', '', '', {{}}, 0, '', 'wide-self-metrics', '{name}', '', '', {attrs}, \
-             {now_nanos}, {now_nanos}, {val}, 0, [], [], [], [], [])",
+             fromUnixTimestamp64Nano({now_nanos}), fromUnixTimestamp64Nano({now_nanos}), {val}, 0, [], [], [], [], [])",
             val = p.value,
         );
         match p.kind {
@@ -650,7 +651,7 @@ async fn self_ingest_snapshot(
             // Append them to the gauge-shaped row for the sum table.
             MetricKind::Sum => sum_rows.push(format!(
                 "({{}}, '', '', '', {{}}, 0, '', 'wide-self-metrics', '{name}', '', '', {attrs}, \
-                 {now_nanos}, {now_nanos}, {val}, 0, [], [], [], [], [], 2, 1)",
+                 fromUnixTimestamp64Nano({now_nanos}), fromUnixTimestamp64Nano({now_nanos}), {val}, 0, [], [], [], [], [], 2, 1)",
                 val = p.value,
             )),
         }
@@ -850,8 +851,13 @@ mod tests {
             axum::http::StatusCode::SERVICE_UNAVAILABLE,
         ));
         let sum_write = mock.add(handlers::record_ddl());
-        assert!(!self_ingest_snapshot(&ch, &metrics, 1, "test-replica").await);
-        assert!(sum_write.query().await.contains("INSERT INTO metrics_sum"));
+        let timestamp = 1_798_490_243_000_123_456;
+        assert!(!self_ingest_snapshot(&ch, &metrics, timestamp, "test-replica").await);
+        let sql = sum_write.query().await;
+        assert!(sql.contains("INSERT INTO metrics_sum"));
+        assert!(sql.contains(&format!(
+            "fromUnixTimestamp64Nano({timestamp}), fromUnixTimestamp64Nano({timestamp})"
+        )));
         let text = metrics.render_prometheus();
         assert!(text.contains("rush_self_metrics_writes_total{outcome=\"error\",stage=\"snapshot\",table=\"metrics_gauge\"} 1"));
         assert!(text.contains("rush_self_metrics_writes_total{outcome=\"ok\",stage=\"snapshot\",table=\"metrics_sum\"} 1"));

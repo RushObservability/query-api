@@ -3,7 +3,7 @@ pub mod binary;
 pub mod compute;
 pub mod eval;
 pub mod scalar;
-pub mod sql;
+pub use crate::storage::queries::promql::sql;
 pub mod translate;
 pub mod types;
 

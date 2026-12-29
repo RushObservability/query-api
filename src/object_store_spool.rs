@@ -19,7 +19,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use futures_util::StreamExt;
-use object_store::aws::AmazonS3Builder;
+use object_store::aws::{AmazonS3Builder, AmazonS3ConfigKey, AwsCredentialProvider};
 use object_store::path::Path as OsPath;
 use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
 use tokio::sync::{Mutex, RwLock};
@@ -29,6 +29,8 @@ use crate::spool::SpoolFull;
 
 const INDEX_BATCH_SIZE: usize = 4096;
 const INDEX_REFRESH_INTERVAL: Duration = Duration::from_secs(15);
+/// Limit for the first ambient credential request at startup.
+const CREDENTIAL_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
 struct BacklogIndex {
@@ -68,6 +70,184 @@ impl Drop for AppendReservation<'_> {
     }
 }
 
+/// Credentials for the S3/MinIO buffer. `from_env` refuses a key without its
+/// partner, so a value of this type is always a complete configuration.
+///
+/// No `Debug`: both variants can hold secret keys.
+pub enum BufferCredentials {
+    /// Both `RUSH_BUFFER_S3_*` keys are set. Ambient `AWS_*` settings are ignored.
+    Static {
+        access_key: String,
+        secret_key: String,
+    },
+    /// The `AWS_*` settings of the process. `object_store` selects the provider:
+    /// static keys, IRSA, ECS, EKS Pod Identity, then instance metadata.
+    Ambient(Vec<(AmazonS3ConfigKey, String)>),
+}
+
+impl BufferCredentials {
+    pub fn from_env() -> anyhow::Result<Self> {
+        Self::from_vars(std::env::vars_os().filter_map(|(name, value)| {
+            Some((name.into_string().ok()?, value.into_string().ok()?))
+        }))
+    }
+
+    /// Blank values count as absent. `AmazonS3Builder::from_env()` keeps them, so
+    /// `AWS_ACCESS_KEY_ID=""` would select empty static keys instead of a role.
+    fn from_vars(vars: impl IntoIterator<Item = (String, String)>) -> anyhow::Result<Self> {
+        let mut vars: BTreeMap<String, String> = vars
+            .into_iter()
+            .filter(|(_, value)| !value.trim().is_empty())
+            .collect();
+        if let Some((access_key, secret_key)) = key_pair(
+            &mut vars,
+            "RUSH_BUFFER_S3_ACCESS_KEY",
+            "RUSH_BUFFER_S3_SECRET_KEY",
+        )? {
+            return Ok(Self::Static {
+                access_key,
+                secret_key,
+            });
+        }
+        let mut settings = Vec::new();
+        if let Some((access_key, secret_key)) =
+            key_pair(&mut vars, "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY")?
+        {
+            settings.push((AmazonS3ConfigKey::AccessKeyId, access_key));
+            settings.push((AmazonS3ConfigKey::SecretAccessKey, secret_key));
+        }
+        settings.extend(
+            vars.into_iter()
+                .filter(|(name, _)| name.starts_with("AWS_"))
+                .filter_map(|(name, value)| Some((name.to_ascii_lowercase().parse().ok()?, value))),
+        );
+        Ok(Self::Ambient(settings))
+    }
+
+    /// Name of the mode for logs.
+    pub fn mode(&self) -> &'static str {
+        match self {
+            Self::Static { .. } => "static",
+            Self::Ambient(_) => "ambient",
+        }
+    }
+
+    /// Workload identities with only one of their two variables, as the names
+    /// `(set, missing)`. `object_store` skips such an identity without an error and
+    /// can then use the role of the EC2 node.
+    pub fn incomplete_identities(&self) -> Vec<(String, String)> {
+        use AmazonS3ConfigKey as Key;
+        let Self::Ambient(settings) = self else {
+            return Vec::new();
+        };
+        let has = |key: Key| settings.iter().any(|(set, _)| *set == key);
+        let env_name = |key: Key| key.as_ref().to_ascii_uppercase();
+        let mut incomplete = Vec::new();
+        // The order of `AmazonS3Builder::build()`. A complete source is the one in
+        // use, so the sources after it do not matter.
+        for (first, second) in [
+            (Key::AccessKeyId, Key::SecretAccessKey),
+            (Key::WebIdentityTokenFile, Key::RoleArn),
+            // The ECS task role has one variable only.
+            (
+                Key::ContainerCredentialsRelativeUri,
+                Key::ContainerCredentialsRelativeUri,
+            ),
+            (
+                Key::ContainerCredentialsFullUri,
+                Key::ContainerAuthorizationTokenFile,
+            ),
+        ] {
+            match (has(first), has(second)) {
+                (true, true) => break,
+                (false, false) => {}
+                (true, false) => incomplete.push((env_name(first), env_name(second))),
+                (false, true) => incomplete.push((env_name(second), env_name(first))),
+            }
+        }
+        incomplete
+    }
+}
+
+/// Remove a key pair from `vars`. One key without the other is an error that
+/// names the variables but not their values.
+fn key_pair(
+    vars: &mut BTreeMap<String, String>,
+    access_name: &str,
+    secret_name: &str,
+) -> anyhow::Result<Option<(String, String)>> {
+    let (set, missing) = match (vars.remove(access_name), vars.remove(secret_name)) {
+        (Some(access_key), Some(secret_key)) => return Ok(Some((access_key, secret_key))),
+        (None, None) => return Ok(None),
+        (Some(_), None) => (access_name, secret_name),
+        (None, Some(_)) => (secret_name, access_name),
+    };
+    anyhow::bail!(
+        "{set} is set but {missing} is missing or empty. Set both, or remove both to use the next AWS credential source"
+    )
+}
+
+fn s3_builder(
+    endpoint: &str,
+    bucket: &str,
+    region: Option<&str>,
+    credentials: &BufferCredentials,
+    production: bool,
+) -> anyhow::Result<AmazonS3Builder> {
+    let mut builder = AmazonS3Builder::new();
+    let mut ambient_region = None;
+    match credentials {
+        BufferCredentials::Static {
+            access_key,
+            secret_key,
+        } => {
+            builder = builder
+                .with_access_key_id(access_key)
+                .with_secret_access_key(secret_key);
+        }
+        BufferCredentials::Ambient(settings) => {
+            for (key, value) in settings {
+                if *key == AmazonS3ConfigKey::Region {
+                    ambient_region = Some(value.as_str());
+                }
+                builder = builder.with_config(*key, value);
+            }
+        }
+    }
+    builder = builder
+        .with_bucket_name(bucket)
+        .with_region(region.or(ambient_region).unwrap_or("us-east-1"))
+        // Path-style addressing for MinIO/S3-compatibles.
+        .with_virtual_hosted_style_request(false);
+    if !endpoint.is_empty() {
+        builder = builder
+            .with_endpoint(endpoint)
+            // AWS_ENDPOINT_URL_S3 would replace the endpoint supplied by Rush.
+            .with_config(AmazonS3ConfigKey::S3Endpoint, endpoint)
+            .with_allow_http(endpoint.starts_with("http://"));
+    }
+    crate::service_transport::secure_store(builder, production)
+}
+
+/// Get the first ambient credential, which the provider then caches. Without a
+/// limit, an instance metadata service that accepts the connection but does not
+/// answer (EKS pods with a hop limit of 1) blocks startup for three minutes.
+async fn check_credentials(
+    provider: &AwsCredentialProvider,
+    limit: Duration,
+) -> anyhow::Result<()> {
+    match tokio::time::timeout(limit, provider.get_credential()).await {
+        Ok(Ok(_)) => Ok(()),
+        // `main` logs only the outermost message, so include the cause.
+        Ok(Err(error)) => {
+            anyhow::bail!("no AWS credentials for the object-store buffer: {error}")
+        }
+        Err(_) => anyhow::bail!(
+            "no AWS credentials for the object-store buffer after {limit:?}. Give the workload an IAM role, or set RUSH_BUFFER_S3_ACCESS_KEY and RUSH_BUFFER_S3_SECRET_KEY"
+        ),
+    }
+}
+
 pub struct ObjectStoreSpool {
     metrics: OnceLock<Arc<SelfMetrics>>,
     store: Arc<dyn ObjectStore>,
@@ -100,25 +280,22 @@ impl ObjectStoreSpool {
         endpoint: &str,
         bucket: &str,
         prefix: &str,
-        region: &str,
-        access_key: &str,
-        secret_key: &str,
+        region: Option<&str>,
+        credentials: &BufferCredentials,
         max_bytes: u64,
     ) -> anyhow::Result<Self> {
-        let mut b = AmazonS3Builder::new()
-            .with_bucket_name(bucket)
-            .with_region(region)
-            .with_access_key_id(access_key)
-            .with_secret_access_key(secret_key);
-        if !endpoint.is_empty() {
-            b = b
-                .with_endpoint(endpoint)
-                .with_allow_http(endpoint.starts_with("http://"));
+        let builder = s3_builder(
+            endpoint,
+            bucket,
+            region,
+            credentials,
+            crate::api_key_auth::production_mode(),
+        )?;
+        let store = builder.build()?;
+        if matches!(credentials, BufferCredentials::Ambient(_)) {
+            check_credentials(store.credentials(), CREDENTIAL_TIMEOUT).await?;
         }
-        // Path-style addressing for MinIO/S3-compatibles.
-        b = b.with_virtual_hosted_style_request(false);
-        let b = crate::service_transport::secure_store(b, crate::api_key_auth::production_mode())?;
-        let store: Arc<dyn ObjectStore> = Arc::new(b.build()?);
+        let store: Arc<dyn ObjectStore> = Arc::new(store);
         Self::open(store, prefix, max_bytes).await
     }
 
@@ -412,7 +589,351 @@ fn split_record(data: &[u8]) -> Option<(String, Vec<u8>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::http::{HeaderMap, StatusCode, header::AUTHORIZATION};
+    use object_store::ClientConfigKey;
     use object_store::memory::InMemory;
+    use tokio::io::AsyncReadExt;
+
+    const RUSH_KEYS: [(&str, &str); 2] = [
+        ("RUSH_BUFFER_S3_ACCESS_KEY", "rush-access"),
+        ("RUSH_BUFFER_S3_SECRET_KEY", "rush-private"),
+    ];
+    const AWS_KEYS: [(&str, &str); 2] = [
+        ("AWS_ACCESS_KEY_ID", "aws-access"),
+        ("AWS_SECRET_ACCESS_KEY", "aws-private"),
+    ];
+
+    /// An explicit proxy turns off `HTTP_PROXY` and `HTTPS_PROXY` of the host, and
+    /// the exclusion sends requests to the local test servers directly.
+    const DIRECT: [(&str, &str); 2] = [
+        ("AWS_PROXY_URL", "http://127.0.0.1:9"),
+        ("AWS_PROXY_EXCLUDES", "127.0.0.1"),
+    ];
+
+    fn credentials(vars: &[(&str, &str)]) -> anyhow::Result<BufferCredentials> {
+        BufferCredentials::from_vars(
+            vars.iter()
+                .map(|(name, value)| (name.to_string(), value.to_string())),
+        )
+    }
+
+    fn setting(builder: &AmazonS3Builder, key: AmazonS3ConfigKey) -> Option<String> {
+        builder.get_config_value(&key)
+    }
+
+    /// A file with a workload token, removed on drop.
+    struct TokenFile(std::path::PathBuf);
+
+    impl TokenFile {
+        fn new(token: &str) -> Self {
+            let path = std::env::temp_dir().join(format!("rush-token-{}", Uuid::new_v4()));
+            std::fs::write(&path, token).unwrap();
+            Self(path)
+        }
+        fn path(&self) -> &str {
+            self.0.to_str().unwrap()
+        }
+    }
+
+    impl Drop for TokenFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_key_without_its_partner_is_refused_without_its_value() {
+        let [rush_access, rush_secret] = RUSH_KEYS;
+        let [aws_access, aws_secret] = AWS_KEYS;
+        for (vars, set, missing) in [
+            (vec![rush_access], rush_access.0, rush_secret.0),
+            (vec![rush_secret], rush_secret.0, rush_access.0),
+            (vec![aws_access], aws_access.0, aws_secret.0),
+            (vec![aws_secret], aws_secret.0, aws_access.0),
+            // One key from each pair does not make a pair.
+            (vec![rush_access, aws_secret], rush_access.0, rush_secret.0),
+            (vec![rush_secret, aws_access], rush_secret.0, rush_access.0),
+            // A complete AWS_* pair does not complete a RUSH_* pair.
+            (
+                vec![rush_access, aws_access, aws_secret],
+                rush_access.0,
+                rush_secret.0,
+            ),
+            // A blank value is the same as an absent value.
+            (
+                vec![rush_access, (rush_secret.0, " ")],
+                rush_access.0,
+                rush_secret.0,
+            ),
+        ] {
+            let error = credentials(&vars).err().expect("must fail").to_string();
+            assert!(
+                error.starts_with(&format!("{set} is set but {missing} is missing or empty")),
+                "{error}"
+            );
+            for (_, value) in RUSH_KEYS.iter().chain(&AWS_KEYS) {
+                assert!(!error.contains(value), "{error}");
+            }
+        }
+    }
+
+    #[test]
+    fn incomplete_identities_are_reported_until_a_complete_source() {
+        const TOKEN: (&str, &str) = ("AWS_WEB_IDENTITY_TOKEN_FILE", "/token");
+        const ROLE: (&str, &str) = ("AWS_ROLE_ARN", "arn:aws:iam::123456789012:role/rush");
+        const ECS: (&str, &str) = ("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "/v2/id");
+        const POD_URI: (&str, &str) = ("AWS_CONTAINER_CREDENTIALS_FULL_URI", "http://agent/");
+        const POD_TOKEN: (&str, &str) = ("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE", "/pod");
+        let no_token = (ROLE.0, TOKEN.0);
+        let no_role = (TOKEN.0, ROLE.0);
+        let no_pod_token = (POD_URI.0, POD_TOKEN.0);
+        let no_pod_uri = (POD_TOKEN.0, POD_URI.0);
+        for (vars, expected) in [
+            (vec![], vec![]),
+            (vec![TOKEN], vec![no_role]),
+            (vec![ROLE], vec![no_token]),
+            (vec![ROLE, (TOKEN.0, " ")], vec![no_token]),
+            (vec![POD_URI], vec![no_pod_token]),
+            (vec![POD_TOKEN], vec![no_pod_uri]),
+            (vec![ROLE, POD_URI], vec![no_token, no_pod_token]),
+            // Pod Identity is in use, but the operator possibly wanted IRSA.
+            (vec![ROLE, POD_URI, POD_TOKEN], vec![no_token]),
+            // A complete source comes first, so the incomplete one has no effect.
+            (vec![TOKEN, ROLE, POD_URI], vec![]),
+            (vec![ECS, POD_URI], vec![]),
+            (vec![AWS_KEYS[0], AWS_KEYS[1], ROLE], vec![]),
+            (vec![RUSH_KEYS[0], RUSH_KEYS[1], ROLE], vec![]),
+        ] {
+            let incomplete = credentials(&vars).unwrap().incomplete_identities();
+            let names: Vec<_> = incomplete
+                .iter()
+                .map(|(set, missing)| (set.as_str(), missing.as_str()))
+                .collect();
+            assert_eq!(names, expected, "{vars:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn static_keys_ignore_ambient_aws_settings() {
+        let mut vars = RUSH_KEYS.to_vec();
+        // An incomplete AWS_* pair is not used, so it is not an error here.
+        vars.extend([
+            AWS_KEYS[0],
+            ("AWS_SESSION_TOKEN", "ambient-token"),
+            ("AWS_REGION", "eu-west-1"),
+            ("AWS_ENDPOINT_URL_S3", "https://ambient.example"),
+            ("AWS_CONTAINER_CREDENTIALS_FULL_URI", "http://127.0.0.1:9/"),
+            ("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE", "/nonexistent"),
+        ]);
+        let credentials = credentials(&vars).unwrap();
+        assert_eq!(credentials.mode(), "static");
+        let builder = s3_builder("http://minio:9000", "b", None, &credentials, false).unwrap();
+        assert_eq!(
+            setting(&builder, AmazonS3ConfigKey::Region).as_deref(),
+            Some("us-east-1")
+        );
+        assert_eq!(
+            setting(&builder, AmazonS3ConfigKey::S3Endpoint).as_deref(),
+            Some("http://minio:9000")
+        );
+        let store = builder.build().unwrap();
+        let credential = store.credentials().get_credential().await.unwrap();
+        assert_eq!(credential.key_id, "rush-access");
+        assert_eq!(credential.secret_key, "rush-private");
+        assert_eq!(credential.token, None);
+    }
+
+    #[tokio::test]
+    async fn ambient_aws_keys_keep_their_session_token() {
+        let mut vars = AWS_KEYS.to_vec();
+        vars.push(("AWS_SESSION_TOKEN", "ambient-token"));
+        let credentials = credentials(&vars).unwrap();
+        assert_eq!(credentials.mode(), "ambient");
+        let store = s3_builder("", "b", None, &credentials, true)
+            .unwrap()
+            .build()
+            .unwrap();
+        let credential = store.credentials().get_credential().await.unwrap();
+        assert_eq!(credential.key_id, "aws-access");
+        assert_eq!(credential.secret_key, "aws-private");
+        assert_eq!(credential.token.as_deref(), Some("ambient-token"));
+    }
+
+    #[test]
+    fn ambient_region_and_endpoint_yield_to_rush_settings() {
+        let ambient = credentials(&[
+            ("AWS_REGION", "eu-west-1"),
+            ("AWS_ENDPOINT_URL_S3", "https://ambient.example"),
+        ])
+        .unwrap();
+        for (region, expected) in [(None, "eu-west-1"), (Some("ap-south-1"), "ap-south-1")] {
+            let builder = s3_builder("https://rush.example", "b", region, &ambient, true).unwrap();
+            assert_eq!(
+                setting(&builder, AmazonS3ConfigKey::Region).as_deref(),
+                Some(expected)
+            );
+            assert_eq!(
+                setting(&builder, AmazonS3ConfigKey::S3Endpoint).as_deref(),
+                Some("https://rush.example")
+            );
+        }
+        let empty = credentials(&[("AWS_REGION", "")]).unwrap();
+        let builder = s3_builder("", "b", None, &empty, true).unwrap();
+        assert_eq!(
+            setting(&builder, AmazonS3ConfigKey::Region).as_deref(),
+            Some("us-east-1")
+        );
+        assert!(s3_builder("http://minio:9000", "b", None, &empty, true).is_err());
+    }
+
+    #[test]
+    fn ambient_settings_cannot_downgrade_tls_in_production() {
+        let ambient = credentials(&[
+            ("AWS_ALLOW_HTTP", "true"),
+            ("AWS_ALLOW_INVALID_CERTIFICATES", "true"),
+        ])
+        .unwrap();
+        for (production, expected) in [(true, "false"), (false, "true")] {
+            let builder = s3_builder("", "b", None, &ambient, production).unwrap();
+            let settings = [
+                ClientConfigKey::AllowHttp,
+                ClientConfigKey::AllowInvalidCertificates,
+            ]
+            .map(|key| setting(&builder, AmazonS3ConfigKey::Client(key)));
+            assert_eq!(settings, [Some(expected.into()), Some(expected.into())]);
+        }
+        for name in [
+            "AWS_ENDPOINT_URL",
+            "AWS_ENDPOINT_URL_S3",
+            "AWS_ENDPOINT_URL_STS",
+        ] {
+            let ambient = credentials(&[(name, "http://plain.example")]).unwrap();
+            assert!(
+                s3_builder("", "b", None, &ambient, true).is_err(),
+                "{name} must require HTTPS"
+            );
+        }
+    }
+
+    /// The EKS Pod Identity agent serves plain HTTP on a link-local address. The
+    /// HTTPS-only rule for S3 in production must not block it.
+    #[tokio::test]
+    async fn pod_identity_works_over_http_while_s3_stays_https_only() {
+        let app = axum::Router::new().route(
+            "/v1/credentials",
+            axum::routing::get(|headers: HeaderMap| async move {
+                if headers.get(AUTHORIZATION).is_none_or(|v| v != "pod-token") {
+                    return (StatusCode::UNAUTHORIZED, String::new());
+                }
+                let body = serde_json::json!({
+                    "AccessKeyId": "pod-access",
+                    "SecretAccessKey": "pod-private",
+                    "Token": "pod-session",
+                    "Expiration": "2100-01-01T00:00:00Z",
+                });
+                (StatusCode::OK, body.to_string())
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let uri = format!("http://{}/v1/credentials", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let token = TokenFile::new("pod-token");
+        let credentials = credentials(&[
+            // Blank keys, as a chart can set them, must not select static keys.
+            ("RUSH_BUFFER_S3_ACCESS_KEY", ""),
+            ("RUSH_BUFFER_S3_SECRET_KEY", ""),
+            ("AWS_ACCESS_KEY_ID", ""),
+            ("AWS_SECRET_ACCESS_KEY", ""),
+            ("AWS_CONTAINER_CREDENTIALS_FULL_URI", &uri),
+            ("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE", token.path()),
+            DIRECT[0],
+            DIRECT[1],
+        ])
+        .unwrap();
+        let builder = s3_builder("", "b", None, &credentials, true).unwrap();
+        assert_eq!(
+            setting(
+                &builder,
+                AmazonS3ConfigKey::Client(ClientConfigKey::AllowHttp)
+            )
+            .as_deref(),
+            Some("false")
+        );
+        let store = builder.build().unwrap();
+        let credential = store.credentials().get_credential().await.unwrap();
+        assert_eq!(credential.key_id, "pod-access");
+        assert_eq!(credential.secret_key, "pod-private");
+        assert_eq!(credential.token.as_deref(), Some("pod-session"));
+    }
+
+    #[tokio::test]
+    async fn a_silent_metadata_service_does_not_block_startup() {
+        // The kernel accepts the connection, but nothing answers the request.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let metadata = format!("http://{}", listener.local_addr().unwrap());
+        let credentials =
+            credentials(&[("AWS_METADATA_ENDPOINT", &metadata), DIRECT[0], DIRECT[1]]).unwrap();
+        let store = s3_builder("", "b", None, &credentials, true)
+            .unwrap()
+            .build()
+            .unwrap();
+        let error = check_credentials(store.credentials(), Duration::from_millis(50))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("after 50ms"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn open_s3_checks_credentials_first_and_names_the_cause() {
+        let credentials = credentials(&[
+            ("AWS_WEB_IDENTITY_TOKEN_FILE", "/nonexistent/token"),
+            ("AWS_ROLE_ARN", "arn:aws:iam::123456789012:role/rush"),
+        ])
+        .unwrap();
+        let error = ObjectStoreSpool::open_s3("", "b", "", None, &credentials, 1)
+            .await
+            .err()
+            .expect("must fail")
+            .to_string();
+        assert!(
+            error.starts_with("no AWS credentials for the object-store buffer: "),
+            "{error}"
+        );
+        assert!(error.contains("/nonexistent/token"), "{error}");
+    }
+
+    /// `object_store` accepts only HTTPS for STS, so the test checks that the
+    /// provider starts a TLS handshake with the STS endpoint.
+    #[tokio::test]
+    async fn web_identity_requests_credentials_from_sts_over_tls() {
+        const TLS_HANDSHAKE: u8 = 0x16;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sts = format!("https://{}", listener.local_addr().unwrap());
+        let token = TokenFile::new("web-identity-token");
+        let credentials = credentials(&[
+            ("AWS_WEB_IDENTITY_TOKEN_FILE", token.path()),
+            ("AWS_ROLE_ARN", "arn:aws:iam::123456789012:role/rush"),
+            ("AWS_ENDPOINT_URL_STS", &sts),
+            DIRECT[0],
+            DIRECT[1],
+        ])
+        .unwrap();
+        let store = s3_builder("", "b", None, &credentials, true)
+            .unwrap()
+            .build()
+            .unwrap();
+        let provider = store.credentials().clone();
+        let request = tokio::spawn(async move { provider.get_credential().await.map(drop) });
+        let first_byte = tokio::time::timeout(Duration::from_secs(10), async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            stream.read_u8().await.unwrap()
+        })
+        .await
+        .expect("the provider must connect to STS");
+        request.abort();
+        assert_eq!(first_byte, TLS_HANDSHAKE);
+    }
 
     fn store() -> Arc<dyn ObjectStore> {
         Arc::new(InMemory::new())

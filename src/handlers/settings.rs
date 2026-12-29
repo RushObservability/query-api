@@ -376,6 +376,7 @@ pub async fn get_features(State(state): State<AppState>, headers: HeaderMap) -> 
             "sre_agent_enabled",
             "sre_agent_tenant_access",
             "export_max_rows",
+            EXPLORE_DEFAULT,
             "deploy_markers_enabled",
             "rum_enabled",
         ])
@@ -427,6 +428,7 @@ pub async fn get_features(State(state): State<AppState>, headers: HeaderMap) -> 
         "cloudwatch": cloudwatch_enabled,
         "sre_agent": sre_agent_enabled,
         "export_max_rows": export_max_rows,
+        "explore_default": explore_view(setting(EXPLORE_DEFAULT)).unwrap_or("apm"),
         "deploy_markers": deploy_markers_enabled,
         "rum": rum_enabled,
     }))
@@ -933,6 +935,83 @@ pub async fn set_deploy_markers_setting(
         .await;
 
     Ok(Json(serde_json::json!({ "enabled": enabled })))
+}
+
+const EXPLORE_DEFAULT: &str = "explore_default";
+
+// Only a known signal may appear in the public features response or audit log.
+fn explore_view(value: Option<&str>) -> Option<&str> {
+    value.filter(|view| matches!(*view, "apm" | "logs" | "rum"))
+}
+
+/// PUT /api/v1/settings/explore-default — installation-wide, independent of the admin's tenant.
+pub async fn set_explore_default(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<serde_json::Value>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let caller = require_admin(&state, &headers).await?;
+    let event = crate::audit::AuditEvent::new("settings.update", "user")
+        .actor(caller.0, caller.1)
+        .tenant(caller.3)
+        .resource("setting", EXPLORE_DEFAULT)
+        .context(crate::audit::actor_context_from_headers(&headers));
+    let Some(view) = explore_view(body.get("value").and_then(|value| value.as_str())) else {
+        state
+            .audit
+            .log(
+                event
+                    .outcome("failure")
+                    .description("invalid Explore default"),
+            )
+            .await;
+        return Err((StatusCode::BAD_REQUEST, "Expected apm, logs or rum".into()));
+    };
+    let settings = state
+        .config_db
+        .get_settings(&[EXPLORE_DEFAULT, "rum_enabled"])
+        .await
+        .map_err(|error| crate::api_error::internal_legacy("explore_default.read", error))?;
+    if view == "rum" && settings.get("rum_enabled").is_some_and(|s| s == "false") {
+        state
+            .audit
+            .log(event.outcome("failure").description("RUM is disabled"))
+            .await;
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Enable RUM before making it the default".into(),
+        ));
+    }
+    let before = explore_view(settings.get(EXPLORE_DEFAULT).map(String::as_str)).unwrap_or("apm");
+    let event = event.changes(
+        serde_json::json!({
+            "key": EXPLORE_DEFAULT, "before": before, "after": view,
+        })
+        .to_string(),
+    );
+    if let Err(error) = state.config_db.set_setting(EXPLORE_DEFAULT, view).await {
+        state
+            .audit
+            .log(
+                event
+                    .outcome("failure")
+                    .description("failed to save Explore default"),
+            )
+            .await;
+        return Err(crate::api_error::internal_legacy(
+            "explore_default.write",
+            error,
+        ));
+    }
+    state
+        .audit
+        .log(
+            event
+                .outcome("success")
+                .description("global Explore default updated"),
+        )
+        .await;
+    Ok(Json(serde_json::json!({ "explore_default": view })))
 }
 
 /// PUT /api/v1/settings/export-max-rows — admin only.

@@ -38,7 +38,7 @@ fn default_limit() -> u64 {
     100
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct TimeRange {
     pub from: String,
     pub to: String,

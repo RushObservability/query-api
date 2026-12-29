@@ -2,24 +2,14 @@ use crate::alert_engine::SmtpConfig;
 use crate::clickhouse_config::ConfigDb;
 use crate::engine_metrics::{EvaluationObservation, EvaluationOutcome};
 use crate::models::anomaly::AnomalyRule;
-use crate::query_builder::ERROR_SPAN;
+use crate::storage::queries::anomalies::{eval_log_insert, fetch_apm_data};
+
 use crate::timestamps::TimestampExt;
 use clickhouse::Client;
 use futures_util::StreamExt;
 use lettre::transport::smtp::authentication::Credentials;
 use lettre::{AsyncSmtpTransport, Tokio1Executor};
 use std::sync::Arc;
-
-#[derive(clickhouse::Row, serde::Deserialize)]
-#[allow(dead_code)]
-struct ApmBucket {
-    bucket: u32,
-    count: u64,
-    error_count: u64,
-    p50: f64,
-    p95: f64,
-    p99: f64,
-}
 
 struct EwmaResult {
     mean: f64,
@@ -261,10 +251,7 @@ async fn eval_anomaly_rules(
 
     // Flush all per-series eval logs in one INSERT (previously one per series).
     if !eval_log_values.is_empty() && crate::leader::ensure_leader().is_ok() {
-        let sql = format!(
-            "INSERT INTO logs (tenant_id, Timestamp, SeverityText, SeverityNumber, ServiceName, Body, LogAttributes) VALUES {}",
-            eval_log_values.join(", ")
-        );
+        let sql = eval_log_insert(&eval_log_values);
         if let Err(e) = write_ch.query(&sql).execute().await {
             failures += 1;
             if let Some(metrics) = config_db.self_metrics() {
@@ -525,68 +512,6 @@ where
         .flatten_unordered(tenants.max(1))
         .collect()
         .await
-}
-
-/// Spans reach ClickHouse a few seconds after they end (collector and ingest
-/// batching), so a minute is only scored once it has been closed this long.
-const LATE_SPAN_GRACE_SECS: i64 = 30;
-
-async fn fetch_apm_data(
-    ch: &Client,
-    rule: &AnomalyRule,
-    now: &time::OffsetDateTime,
-) -> anyhow::Result<Vec<(Vec<f64>, String)>> {
-    // Only whole minutes that ended at least LATE_SPAN_GRACE_SECS ago. Scoring the
-    // minute still filling up read as a sudden drop (and fed that low value
-    // into the EWMA baseline), so steady traffic raised false anomalies.
-    let cutoff = now.unix_timestamp() - LATE_SPAN_GRACE_SECS;
-    let complete_before = time::OffsetDateTime::from_unix_timestamp(cutoff.div_euclid(60) * 60)?;
-    // A stored out-of-range window would panic and stop the engine for every tenant.
-    let from = complete_before
-        .checked_sub(time::Duration::seconds(rule.window_secs))
-        .ok_or_else(|| anyhow::anyhow!("window_secs {} is out of range", rule.window_secs))?
-        .utc_seconds();
-    let until = complete_before.utc_seconds();
-
-    let escaped_tenant = crate::query_builder::escape_string_literal(&rule.tenant_id);
-    let sql = format!(
-        "SELECT toUnixTimestamp(toStartOfInterval(timestamp, INTERVAL '1' MINUTE)) as bucket, \
-         count() as count, \
-         countIf({ERROR_SPAN}) as error_count, \
-         quantile(0.50)(duration_ns) as p50, \
-         quantile(0.95)(duration_ns) as p95, \
-         quantile(0.99)(duration_ns) as p99 \
-         FROM spans \
-         WHERE tenant_id = '{}' AND service_name = '{}' AND timestamp >= parseDateTimeBestEffort('{}') AND timestamp < parseDateTimeBestEffort('{}') \
-         GROUP BY bucket ORDER BY bucket",
-        escaped_tenant,
-        crate::query_builder::escape_string_literal(&rule.service_name),
-        from,
-        until,
-    );
-
-    let rows = crate::tenant_query(ch, &sql, &rule.tenant_id)
-        .fetch_all::<ApmBucket>()
-        .await?;
-    if rows.is_empty() {
-        return Ok(vec![]);
-    }
-
-    let metric_label = format!("{}:{}", rule.service_name, rule.apm_metric);
-    let values: Vec<f64> = rows
-        .iter()
-        .map(|r| {
-            match rule.apm_metric.as_str() {
-                "error_rate" => r.error_count as f64,
-                "p50" => r.p50,
-                "p95" => r.p95,
-                "p99" => r.p99,
-                _ => r.count as f64, // request_rate
-            }
-        })
-        .collect();
-
-    Ok(vec![(values, metric_label)])
 }
 
 async fn fetch_prom_data(

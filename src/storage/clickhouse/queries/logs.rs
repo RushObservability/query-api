@@ -295,7 +295,7 @@ pub(crate) const LOG_LIST_BASE_COLS: &str = "Timestamp, TraceId, SpanId, Severit
     toString(cityHash64(Body)) AS BodyHash, hex(SHA256(Body)) AS CursorHash";
 
 pub(crate) fn log_list_select(fields: &[String]) -> Result<String, (StatusCode, String)> {
-    super::log_views::validate_fields(fields)?;
+    crate::handlers::log_views::validate_fields(fields)?;
     let values = fields
         .iter()
         .map(|field| {

@@ -78,15 +78,49 @@ pub(crate) fn blocked_address(ip: IpAddr) -> bool {
     }
 }
 
+/// Private networks: RFC 1918, shared (RFC 6598) and unique-local addresses.
+/// Loopback, unspecified, multicast and reserved addresses are not included.
+pub(crate) fn private_network_address(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => {
+            ip.is_private() || (ip.octets()[0] == 100 && (64..=127).contains(&ip.octets()[1]))
+        }
+        IpAddr::V6(ip) => match embedded_ipv4(ip) {
+            Some(embedded) => private_network_address(IpAddr::V4(embedded)),
+            None => ip.is_unique_local(),
+        },
+    }
+}
+
+/// Unique-local addresses that cloud vendors use for metadata and credentials.
+const METADATA_V6: [Ipv6Addr; 6] = [
+    // AWS instance metadata, then EKS Pod Identity.
+    Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254),
+    Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x23),
+    // Google Cloud.
+    Ipv6Addr::new(0xfd20, 0xce, 0, 0, 0, 0, 0, 0x254),
+    // Oracle Cloud.
+    Ipv6Addr::new(0xfd00, 0xc1, 0, 0, 0, 0, 0xa9fe, 0xa9fe),
+    // Akamai (Linode).
+    Ipv6Addr::new(0xfd00, 0xa9fe, 0xa9fe, 0, 0, 0, 0, 1),
+    // Scaleway.
+    Ipv6Addr::new(0xfd00, 0x42, 0, 0, 0, 0, 0, 0x42),
+];
+
 /// Link-local and cloud metadata endpoints. These stay refused even when
-/// private notification targets are allowed.
-fn metadata_address(ip: IpAddr) -> bool {
+/// private notification or LLM targets are allowed.
+pub(crate) fn metadata_address(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => ip.is_link_local() || ip == Ipv4Addr::new(100, 100, 100, 200),
         IpAddr::V6(ip) => {
-            embedded_ipv4(ip).is_some_and(|v4| metadata_address(IpAddr::V4(v4)))
+            let o = ip.octets();
+            // Local-use NAT64 (RFC 8215) in its usual /96 form.
+            let local_nat64 = ip.segments()[..3] == [0x64, 0xff9b, 1]
+                && metadata_address(IpAddr::V4(Ipv4Addr::new(o[12], o[13], o[14], o[15])));
+            local_nat64
+                || embedded_ipv4(ip).is_some_and(|v4| metadata_address(IpAddr::V4(v4)))
                 || ip.is_unicast_link_local()
-                || ip == Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254)
+                || METADATA_V6.contains(&ip)
         }
     }
 }
@@ -412,7 +446,17 @@ mod tests {
                 .unwrap_err();
             assert_eq!(error, super::DESTINATION_REFUSED, "{raw}");
         }
-        for v6 in ["fd00:ec2::254", "::ffff:169.254.169.254", "fe80::1"] {
+        for v6 in [
+            "fd00:ec2::254",
+            "fd00:ec2::23",
+            "fd20:ce::254",
+            "fd00:c1::a9fe:a9fe",
+            "fd00:a9fe:a9fe::1",
+            "fd00:42::42",
+            "64:ff9b:1::a9fe:a9fe",
+            "::ffff:169.254.169.254",
+            "fe80::1",
+        ] {
             assert!(super::metadata_address(v6.parse().unwrap()), "{v6}");
         }
         assert!(

@@ -72,7 +72,7 @@ def insert(table, rows, offset=0):
 
 
 def run(args):
-    source = (Path(__file__).resolve().parents[1] / "src/migrations.rs").read_text()
+    source = (Path(__file__).resolve().parents[1] / "src/storage/clickhouse/migrations.rs").read_text()
     ddl = re.search(r'r"(CREATE TABLE IF NOT EXISTS observability\.spans\n.*?)",\n', source, re.S)
     if not ddl:
         raise RuntimeError("Could not find the production spans CREATE TABLE")

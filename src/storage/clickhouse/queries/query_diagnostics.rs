@@ -84,7 +84,7 @@ fn validate(req: &DiagnoseRequest) -> Result<(), (StatusCode, String)> {
         ));
     }
     for filter in &req.filters {
-        super::log_views::validate_field(&filter.field)?;
+        crate::handlers::log_views::validate_field(&filter.field)?;
         if serde_json::to_vec(&filter.value).map_or(true, |value| value.len() > 1024) {
             return Err((
                 StatusCode::BAD_REQUEST,

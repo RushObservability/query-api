@@ -20,7 +20,12 @@ use serde::Deserialize;
 use crate::AppState;
 use crate::audit::{AuditRow, CHAIN_START_ACTION, chain_start_tails, compute_hash};
 use crate::handlers::users::require_admin;
-use crate::query_builder::escape_string_literal;
+pub(crate) use crate::storage::queries::audit::verify_table;
+#[cfg(test)]
+use crate::{
+    query_builder::escape_string_literal,
+    storage::queries::audit::{USER_ACTIVITY_FILTER, audit_where_clause},
+};
 
 #[derive(Debug, Deserialize, Default)]
 pub struct AuditQuery {
@@ -41,13 +46,6 @@ pub struct AuditQuery {
     pub offset: Option<u64>,
 }
 
-// Filter before pagination, not in the UI. Historical ingestion failures and
-// system activity remain in the append-only chain but are not user activity.
-const USER_ACTIVITY_FILTER: &str = "actor_type != 'system' \
-    AND NOT startsWith(action, 'ingest.') \
-    AND NOT (action IN ('apikey.scope_denied', 'sre_agent.scope_denied') \
-        AND JSONExtractString(metadata, 'signal') NOT IN ('', 'collector'))";
-
 /// GET /api/v1/audit — list audit events (admin only), newest first.
 pub async fn list_audit(
     State(state): State<AppState>,
@@ -56,26 +54,10 @@ pub async fn list_audit(
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
     require_admin(&state, &headers).await?;
 
-    let where_clause = audit_where_clause(&params);
     let limit = params.limit.unwrap_or(100).clamp(1, 1000);
     let offset = params.offset.unwrap_or(0);
 
-    // Convert the DateTime64 `timestamp` to Int64 nanos for the driver, via a
-    // subquery so the alias never collides with the source column of the same
-    // name (ClickHouse 26.1 rejects `toUnixTimestamp64Nano(timestamp) AS timestamp`
-    // with an AMBIGUOUS_COLUMN_NAME / block-structure-mismatch error).
-    let sql = format!(
-        "SELECT id, seq, chain_id, ts AS timestamp, tenant_id, \
-         actor_id, actor_name, actor_type, action, resource_type, resource_id, outcome, \
-         ip_address, user_agent, request_id, changes, description, metadata, key_id, segment_id, prev_hash, hash \
-         FROM (SELECT *, toUnixTimestamp64Nano(timestamp) AS ts FROM audit_events {where_clause}) \
-         ORDER BY ts DESC, id DESC LIMIT {limit} OFFSET {offset}"
-    );
-
-    let rows = state
-        .admin_ch
-        .query(&sql)
-        .fetch_all::<AuditRow>()
+    let rows = crate::storage::queries::audit::list(&state.admin_ch, &params, limit, offset)
         .await
         .map_err(|e| {
             tracing::error!(error = %e, "audit list query failed");
@@ -92,63 +74,6 @@ pub async fn list_audit(
         "limit": limit,
         "offset": offset,
     })))
-}
-
-fn audit_where_clause(params: &AuditQuery) -> String {
-    let mut conds: Vec<String> = vec![USER_ACTIVITY_FILTER.to_string()];
-
-    if let Some(from) = params.from.as_deref().filter(|s| !s.is_empty()) {
-        conds.push(format!(
-            "timestamp >= parseDateTime64BestEffort('{}')",
-            escape_string_literal(from)
-        ));
-    }
-    if let Some(to) = params.to.as_deref().filter(|s| !s.is_empty()) {
-        conds.push(format!(
-            "timestamp <= parseDateTime64BestEffort('{}')",
-            escape_string_literal(to)
-        ));
-    }
-    if let Some(actor) = params.actor.as_deref().filter(|s| !s.is_empty()) {
-        let e = escape_string_literal(actor);
-        conds.push(format!("(actor_id = '{e}' OR actor_name = '{e}')"));
-    }
-    if let Some(action) = params.action.as_deref().filter(|s| !s.is_empty()) {
-        // Treat a trailing '.' or '*' as a prefix match; otherwise exact.
-        if let Some(prefix) = action.strip_suffix('*').or_else(|| {
-            if action.ends_with('.') {
-                Some(action)
-            } else {
-                None
-            }
-        }) {
-            conds.push(format!(
-                "startsWith(action, '{}')",
-                escape_string_literal(prefix)
-            ));
-        } else {
-            conds.push(format!("action = '{}'", escape_string_literal(action)));
-        }
-    }
-    if let Some(rt) = params.resource_type.as_deref().filter(|s| !s.is_empty()) {
-        conds.push(format!("resource_type = '{}'", escape_string_literal(rt)));
-    }
-    if let Some(outcome) = params.outcome.as_deref().filter(|s| !s.is_empty()) {
-        conds.push(format!("outcome = '{}'", escape_string_literal(outcome)));
-    }
-    if let Some(tid) = params.tenant_id.as_deref().filter(|s| !s.is_empty()) {
-        conds.push(format!("tenant_id = '{}'", escape_string_literal(tid)));
-    }
-    if let Some(q) = params.q.as_deref().filter(|s| !s.is_empty()) {
-        let e = escape_string_literal(&q.to_lowercase());
-        conds.push(format!(
-            "(positionCaseInsensitive(action, '{e}') > 0 \
-              OR positionCaseInsensitive(description, '{e}') > 0 \
-              OR positionCaseInsensitive(actor_name, '{e}') > 0)"
-        ));
-    }
-
-    format!("WHERE {}", conds.join(" AND "))
 }
 
 /// GET /api/v1/audit/verify — recompute the full hash chain (admin only).
@@ -181,31 +106,10 @@ pub async fn verify_audit(
     Ok(Json(result))
 }
 
-/// Stream every row through [`ChainVerifier`] so memory stays bounded by the
-/// number of chains, not the size of the audit table.
-pub(crate) async fn verify_table<'a>(
-    ch: &clickhouse::Client,
-    live: (String, u64),
-    secret_for_key: impl Fn(&str) -> Option<&'a [u8]>,
-) -> clickhouse::error::Result<serde_json::Value> {
-    let sql = "SELECT id, seq, chain_id, ts AS timestamp, tenant_id, \
-         actor_id, actor_name, actor_type, action, resource_type, resource_id, outcome, \
-         ip_address, user_agent, request_id, changes, description, metadata, key_id, segment_id, prev_hash, hash \
-         FROM (SELECT *, toUnixTimestamp64Nano(timestamp) AS ts FROM audit_events) ORDER BY chain_id ASC, seq ASC";
-    let mut cursor = ch.query(sql).fetch::<AuditRow>()?;
-    let mut verifier = ChainVerifier::new(ttl_horizon_nanos());
-    // This writer's own chain has no later start row; its live tail anchors it.
-    verifier.anchor(live.0, live.1, i64::MAX);
-    while let Some(row) = cursor.next().await? {
-        verifier.push(&row, &secret_for_key);
-    }
-    Ok(verifier.result())
-}
-
 /// A chain whose oldest surviving row is older than this may have lost its
 /// head to the `audit_events` TTL. The slack covers the gap between that row
 /// and the expired one before it, and TTL merges running late.
-fn ttl_horizon_nanos() -> i64 {
+pub(crate) fn ttl_horizon_nanos() -> i64 {
     const SLACK_DAYS: i64 = 7;
     // Same setting and default as `migrations::create_audit_table`.
     let retention_days: i64 = std::env::var("RUSH_AUDIT_RETENTION_DAYS")

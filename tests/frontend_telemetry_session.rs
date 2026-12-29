@@ -268,6 +268,326 @@ async fn check_service_detail(
     Ok(())
 }
 
+async fn check_trace_funnels(
+    client: &Client,
+    base: &str,
+    clickhouse: &str,
+    admin: &str,
+    viewer: &str,
+) -> Result<()> {
+    let start = time::OffsetDateTime::now_utc().unix_timestamp() - 60;
+    let db = clickhouse::Client::default().with_url(clickhouse);
+    // Offsets are in nanoseconds. Insert out of order and reuse trace IDs across tenants.
+    db.query(
+        "INSERT INTO observability.spans
+         (tenant_id, trace_id, timestamp, span_id, parent_span_id, service_name, http_path, http_status_code, duration_ns)
+         SELECT tenant, trace, fromUnixTimestamp64Nano(? + ns), span, parent,
+                if(path = '/charge', 'payments', 'risk'), path, code, duration
+         FROM values(
+            'tenant String, trace String, ns UInt64, span String, parent String, path String, code UInt16, duration UInt64',
+            ('default','retry',5,'c','','/check',0,0),
+            ('default','retry',1,'a','','/check',0,0),
+            ('default','retry',3,'b','','/charge',201,6),
+            ('default','retry',6,'d','','/check',0,0),
+            ('default','child',2,'a','','/charge',201,5),
+            ('default','child',2,'b','a','/check',0,0),
+            ('default','bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',2,'a','','/charge',402,6),
+            ('default','bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',3,'b','','/check',0,0),
+            ('default','late-response',2,'a','','/charge',201,8),
+            ('default','late-response',3,'b','','/check',0,0),
+            ('default','reversed',4,'a','','/charge',201,5),
+            ('default','reversed',2,'b','','/check',0,0),
+            ('default','collision',1,'a','','/charge',201,8),
+            ('frontend-other','collision',3,'b','','/check',0,0),
+            ('default','unrelated',3,'a','','/charge',201,6),
+            ('default','unrelated',3,'b','','/check',0,0),
+            ('default','skipped',2,'a','','/charge',201,4),
+            ('default','orphan',3,'b','','/check',0,0),
+            ('default','outside',0,'a','','/charge',201,6),
+            ('default','outside',3,'b','','/check',0,0),
+            ('default','',2,'a','','/charge',201,4),
+            ('default','',3,'b','','/check',0,0)
+         )",
+    )
+    .bind(start * 1_000_000_000)
+    .execute()
+    .await?;
+
+    let post = |path: &str| {
+        client
+            .post(format!("{base}/api/v1/funnels{path}"))
+            .header(header::ORIGIN, base)
+            .header(header::COOKIE, admin)
+    };
+    let create = async |steps: Value| -> Result<String> {
+        let created = post("")
+            .json(&json!({"name":"Charge","steps":steps}))
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<Value>()
+            .await?;
+        Ok(created["id"].as_str().context("funnel ID")?.to_owned())
+    };
+    let run = async |id: &str| -> Result<Value> {
+        let time = |ns| {
+            time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(start) * 1_000_000_000 + ns)
+                .unwrap()
+                .format(&time::format_description::well_known::Rfc3339)
+                .unwrap()
+        };
+        let result = post(&format!("/{id}/run"))
+            .json(&json!({"from":time(1), "to":time(9)}))
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<Value>()
+            .await?;
+        assert_eq!(result["ordered"], true);
+        assert_eq!(result["funnel_id"], id);
+        Ok(result)
+    };
+    let check = json!({"label":"Check","service_name":"risk","http_path_prefix":"/check"});
+    let id = create(json!([
+        {"label":"Start","service_name":"payments","http_path_prefix":"/charge"},
+        check,
+        {"label":"Approved","http_path_prefix":"/charge","min_status_code":200,"max_status_code":299}
+    ])).await?;
+    let result = run(&id).await?;
+    assert_eq!(
+        result["steps"],
+        json!([
+            {"label":"Start","count":8,"pct_of_first":100.0,"pct_of_prev":100.0,"drop_off":0},
+            {"label":"Check","count":4,"pct_of_first":50.0,"pct_of_prev":50.0,"drop_off":4},
+            {"label":"Approved","count":2,"pct_of_first":25.0,"pct_of_prev":50.0,"drop_off":2}
+        ])
+    );
+    let query = &result["drop_off_query"];
+    let drop_path = format!("/{id}/drop-offs");
+    let lost = async |step: usize, cursor: &Value, limit: usize| -> Result<Value> {
+        Ok(post(&drop_path)
+            .json(&json!({"query":query,"step":step,"cursor":cursor,"limit":limit}))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?)
+    };
+    let missed_check = lost(2, &Value::Null, 50).await?;
+    let rows = missed_check["rows"].as_array().unwrap();
+    assert_eq!(rows.len() as u64, result["steps"][1]["drop_off"]);
+    assert_eq!(
+        rows.iter()
+            .map(|row| row["trace_id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["reversed", "unrelated", "skipped", "collision"]
+    );
+    assert!(missed_check["next_cursor"].is_null());
+
+    // Both entries start at the same nanosecond. One response ends outside the window.
+    let first = lost(3, &Value::Null, 1).await?;
+    assert_eq!(first["rows"][0]["trace_id"], "late-response");
+    let cursor = &first["next_cursor"];
+    assert!(cursor.is_string());
+    let second = lost(3, cursor, 1).await?;
+    assert!(second["next_cursor"].is_null());
+    let declined = &second["rows"][0];
+    assert_eq!(declined["trace_id"], "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+    assert_eq!(declined["service_name"], "payments");
+    assert_eq!(declined["http_status_code"], 402);
+    assert_eq!(declined["http_path"], "/charge");
+    let trace = client
+        .get(format!(
+            "{base}/api/v1/traces/{}",
+            declined["trace_id"].as_str().unwrap()
+        ))
+        .header(header::COOKIE, admin)
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<Value>()
+        .await?;
+    assert_eq!(trace["trace_id"], declined["trace_id"]);
+    assert_eq!(trace["span_count"], 2);
+    // The trace has two independent roots, which can arrive in either order.
+    let entry = trace["spans"]
+        .as_array()
+        .context("missing trace spans")?
+        .iter()
+        .find(|span| span["span_id"] == declined["span_id"])
+        .context("drop-off entry span missing from trace")?;
+    assert_eq!(entry["http_path"], "/charge");
+    assert_eq!(entry["http_status_code"], 402);
+    let trace_path = format!("/{id}/traces");
+    let step_query = &result["step_query"];
+    // The entry span orders each list, including tied timestamps across pages.
+    let declined_id = declined["trace_id"].as_str().unwrap();
+    for (step, expected) in [
+        (
+            1usize,
+            vec![
+                "reversed",
+                "unrelated",
+                "retry",
+                "skipped",
+                "late-response",
+                "child",
+                declined_id,
+                "collision",
+            ],
+        ),
+        (2, vec!["retry", "late-response", "child", declined_id]),
+        (3, vec!["retry", "child"]),
+    ] {
+        let mut ids = Vec::new();
+        let mut next = Value::Null;
+        loop {
+            let page = post(&trace_path)
+                .json(&json!({"query":step_query,"step":step,"limit":3,"cursor":next}))
+                .send()
+                .await?
+                .error_for_status()?
+                .json::<Value>()
+                .await?;
+            let rows = page["rows"].as_array().unwrap();
+            assert!(!rows.is_empty() && rows.len() <= 3);
+            ids.extend(
+                rows.iter()
+                    .map(|row| row["trace_id"].as_str().unwrap().to_owned()),
+            );
+            assert!(ids.len() <= expected.len());
+            next = page["next_cursor"].clone();
+            if next.is_null() {
+                break;
+            }
+        }
+        assert_eq!(ids.len() as u64, result["steps"][step - 1]["count"]);
+        assert_eq!(ids, expected);
+    }
+    for body in [
+        json!({"query":step_query,"step":0}),
+        json!({"query":step_query,"step":4}),
+        // A drop-off cursor is invalid even for the same step and time window.
+        json!({"query":step_query,"step":3,"cursor":cursor}),
+    ] {
+        assert_eq!(
+            post(&trace_path).json(&body).send().await?.status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    for body in [
+        json!({"query":query,"step":1}),
+        json!({"query":query,"step":4}),
+        json!({"query":query,"step":2,"cursor":cursor}),
+        json!({"query":query,"step":3,"cursor":"bad"}),
+    ] {
+        assert_eq!(
+            post(&drop_path).json(&body).send().await?.status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    let lists = [(&drop_path, query), (&trace_path, step_query)];
+    for (path, query) in lists {
+        let request = json!({"query":query,"step":2});
+        assert_eq!(
+            post(path)
+                .header("x-rush-tenant", "frontend-other")
+                .json(&request)
+                .send()
+                .await?
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            client
+                .post(format!("{base}/api/v1/funnels{path}"))
+                .header(header::ORIGIN, base)
+                .header(header::COOKIE, viewer)
+                .json(&request)
+                .send()
+                .await?
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    let list = async || -> Result<Value> {
+        Ok(client
+            .get(format!("{base}/api/v1/funnels"))
+            .header(header::COOKIE, admin)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?)
+    };
+    let original = list().await?;
+    let edit = |cookie: &str| {
+        client
+            .put(format!("{base}/api/v1/funnels/{id}"))
+            .header(header::ORIGIN, base)
+            .header(header::COOKIE, cookie)
+    };
+    let changes = json!({"name":"Retry", "steps":[check, check]});
+    assert_eq!(
+        edit(viewer).json(&changes).send().await?.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        edit(admin)
+            .header("x-rush-tenant", "frontend-other")
+            .json(&changes)
+            .send()
+            .await?
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    for invalid in [
+        json!({"name":"  ","steps":[check,check]}),
+        json!({"name":"Retry","steps":[check]}),
+        json!({"name":"Retry","steps":vec![check.clone();11]}),
+        json!({"name":"Retry","steps":[check,{"label":"Invalid","min_status_code":300,"max_status_code":200}]}),
+    ] {
+        assert_eq!(
+            edit(admin).json(&invalid).send().await?.status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert_eq!(list().await?, original);
+    let saved = edit(admin)
+        .json(&changes)
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<Value>()
+        .await?;
+    assert_eq!(saved["id"], id);
+    assert_eq!(saved["created_at"], original["funnels"][0]["created_at"]);
+    assert_eq!(saved["name"], "Retry");
+    assert_eq!(saved["steps"][1]["http_path_prefix"], "/check");
+    assert_eq!(list().await?["funnels"], json!([saved]));
+    // A report from before the edit cannot drill into a different definition.
+    for (path, query) in lists {
+        assert_eq!(
+            post(path)
+                .json(&json!({"query":query,"step":2}))
+                .send()
+                .await?
+                .status(),
+            StatusCode::CONFLICT
+        );
+    }
+    // Only the retry trace has two distinct check events.
+    let repeated = run(&id).await?;
+    assert_eq!(repeated["steps"][1]["count"], 1);
+    let empty_id = create(json!([{"label":"Missing","service_name":"absent"}, check])).await?;
+    let empty = run(&empty_id).await?;
+    assert_eq!(empty["steps"][0]["count"], 0);
+    assert_eq!(empty["steps"][1]["count"], 0);
+    assert_eq!(empty["steps"][1]["pct_of_first"], 0.0);
+    Ok(())
+}
+
 async fn check_anomaly_evidence(
     client: &Client,
     base: &str,
@@ -958,6 +1278,68 @@ async fn session_cookie_delivery_preserves_general_ingest_isolation() -> Result<
             .status(),
         StatusCode::FORBIDDEN
     );
+    let set_default = |session: &str, value: &str| {
+        client
+            .put(format!("{base}/api/v1/settings/explore-default"))
+            .header(header::ORIGIN, &base)
+            .header(header::COOKIE, session)
+            .json(&json!({"value":value}))
+    };
+    let feature_flags = |session: &str| {
+        client
+            .get(format!("{base}/api/v1/features"))
+            .header(header::COOKIE, session)
+    };
+    assert_eq!(
+        feature_flags(&viewer_cookie)
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<Value>()
+            .await?["explore_default"],
+        "apm"
+    );
+    assert_eq!(
+        set_default(&viewer_cookie, "logs").send().await?.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        set_default(&cookie, "invalid").send().await?.status(),
+        StatusCode::BAD_REQUEST
+    );
+    for view in ["rum", "apm", "logs"] {
+        let result = set_default(&cookie, view)
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<Value>()
+            .await?;
+        assert_eq!(result["explore_default"], view);
+        let flags = feature_flags(&cookie)
+            .header("x-rush-tenant", "frontend-other")
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<Value>()
+            .await?;
+        assert_eq!(flags["explore_default"], view);
+    }
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let count = probe.post(&clickhouse).body(
+            "SELECT count() FROM observability.audit_events WHERE action = 'settings.update'
+             AND resource_id = 'explore_default' AND outcome = 'success'
+             AND JSONExtractString(changes, 'before') = 'apm' AND JSONExtractString(changes, 'after') = 'logs'"
+        ).send().await?.error_for_status()?.text().await?;
+        if count.trim() == "1" {
+            break;
+        }
+        anyhow::ensure!(
+            Instant::now() < deadline,
+            "missing Explore default audit event"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
     let rum_setting = |enabled: bool| {
         client
             .put(format!("{base}/api/v1/settings/rum"))
@@ -973,6 +1355,10 @@ async fn session_cookie_delivery_preserves_general_ingest_isolation() -> Result<
         viewer_request().send().await?.status(),
         StatusCode::FORBIDDEN
     );
+    assert_eq!(
+        set_default(&cookie, "rum").send().await?.status(),
+        StatusCode::BAD_REQUEST
+    );
     let features = client
         .get(format!("{base}/api/v1/features"))
         .header(header::COOKIE, &viewer_cookie)
@@ -982,6 +1368,7 @@ async fn session_cookie_delivery_preserves_general_ingest_isolation() -> Result<
         .json::<Value>()
         .await?;
     assert_eq!(features["rum"], false);
+    assert_eq!(features["explore_default"], "logs");
     assert_eq!(features["export_max_rows"], 1000);
     anyhow::ensure!(
         rum_setting(true).send().await?.status().is_success(),
@@ -1022,6 +1409,7 @@ async fn session_cookie_delivery_preserves_general_ingest_isolation() -> Result<
         assert_eq!(attrs["count"], 1);
         assert_eq!(attrs["duration_ms_sum"], 42);
     }
+    check_trace_funnels(&client, &base, &clickhouse, &cookie, &viewer_cookie).await?;
     check_service_detail(&client, &base, &clickhouse, &viewer_cookie).await?;
     check_anomaly_evidence(&client, &base, &clickhouse, &viewer_cookie).await?;
     check_app_vitals(&client, &base, &clickhouse, &viewer_cookie).await?;

@@ -5,7 +5,7 @@
 //! response limits, and telemetry in one place.
 
 use crate::api_error;
-use crate::outbound::blocked_address;
+use crate::outbound::{blocked_address, metadata_address, private_network_address};
 use crate::self_metrics::SelfMetrics;
 use axum::{
     body::Body,
@@ -85,6 +85,7 @@ pub struct LlmGateway {
 
 struct GatewayInner {
     provider: Option<Provider>,
+    destinations: DestinationPolicy,
     limits: Limits,
     concurrency: Arc<Semaphore>,
     tenant_in_flight: Arc<DashMap<String, usize>>,
@@ -237,6 +238,7 @@ impl LlmGateway {
             300_000,
         )?;
 
+        let destinations = DestinationPolicy::from_env();
         let api_key = std::env::var("OPENAI_API_KEY")
             .ok()
             .filter(|value| !value.trim().is_empty());
@@ -246,14 +248,13 @@ impl LlmGateway {
                 let raw_base = std::env::var("OPENAI_BASE_URL")
                     .unwrap_or_else(|_| DEFAULT_BASE_URL.to_string());
                 let allowed = allowed_origins_from_env()?;
-                let allow_insecure_private =
-                    crate::api_key_auth::env_flag("RUSH_LLM_ALLOW_INSECURE_PRIVATE");
-                if allow_insecure_private && crate::api_key_auth::production_mode() {
+                if crate::api_key_auth::env_flag("RUSH_LLM_ALLOW_INSECURE_PRIVATE")
+                    && crate::api_key_auth::production_mode()
+                {
                     anyhow::bail!("RUSH_LLM_ALLOW_INSECURE_PRIVATE is forbidden in production");
                 }
                 let (base_url, host, addresses) =
-                    validate_and_resolve_base_url(&raw_base, &allowed, allow_insecure_private)
-                        .await?;
+                    validate_and_resolve_base_url(&raw_base, &allowed, &destinations).await?;
                 let client = Client::builder()
                     // Environment proxy settings could bypass the resolved and
                     // pinned destination below, so this security-sensitive
@@ -302,6 +303,7 @@ impl LlmGateway {
         Ok(Self {
             inner: Arc::new(GatewayInner {
                 provider,
+                destinations,
                 limits,
                 concurrency: Arc::new(Semaphore::new(concurrency)),
                 tenant_in_flight: Arc::default(),
@@ -571,13 +573,15 @@ impl LlmGateway {
         }
 
         let guard = self.admit(operation, caller)?;
-        let (base_url, client) = dynamic_client(&provider.base_url).await.map_err(|error| {
-            api_error::internal_legacy_with_status(
-                StatusCode::BAD_REQUEST,
-                "llm_gateway.provider_url",
-                error,
-            )
-        })?;
+        let (base_url, client) = dynamic_client(&provider.base_url, &self.inner.destinations)
+            .await
+            .map_err(|error| {
+                api_error::internal_legacy_with_status(
+                    StatusCode::BAD_REQUEST,
+                    "llm_gateway.provider_url",
+                    error,
+                )
+            })?;
         let endpoint = if use_responses_api {
             "responses"
         } else {
@@ -714,13 +718,15 @@ impl LlmGateway {
     ) -> Result<Vec<String>, (StatusCode, String)> {
         let operation = LlmOperation::ListModels;
         let guard = self.admit(operation, caller)?;
-        let (base_url, client) = dynamic_client(&provider.base_url).await.map_err(|error| {
-            api_error::internal_legacy_with_status(
-                StatusCode::BAD_REQUEST,
-                "llm_gateway.provider_url",
-                error,
-            )
-        })?;
+        let (base_url, client) = dynamic_client(&provider.base_url, &self.inner.destinations)
+            .await
+            .map_err(|error| {
+                api_error::internal_legacy_with_status(
+                    StatusCode::BAD_REQUEST,
+                    "llm_gateway.provider_url",
+                    error,
+                )
+            })?;
         let url = join_openai_endpoint(&base_url, "models").map_err(|error| {
             api_error::internal_legacy_with_status(
                 StatusCode::BAD_REQUEST,
@@ -997,6 +1003,119 @@ pub(crate) fn consume_quota(
     true
 }
 
+/// Address policy shared by the startup provider and the saved providers.
+#[derive(Default)]
+struct DestinationPolicy {
+    /// Development only: private targets, over HTTP too.
+    allow_insecure_private: bool,
+    /// Production only: hosts that may resolve to private networks over HTTPS.
+    private_hosts: Vec<String>,
+}
+
+impl DestinationPolicy {
+    fn from_env() -> Self {
+        Self::new(
+            crate::api_key_auth::env_flag("RUSH_LLM_ALLOW_INSECURE_PRIVATE"),
+            &std::env::var("RUSH_LLM_PRIVATE_ALLOWLIST").unwrap_or_default(),
+            crate::api_key_auth::production_mode(),
+        )
+    }
+
+    fn new(allow_insecure_private: bool, private_hosts: &str, production: bool) -> Self {
+        if production {
+            Self {
+                allow_insecure_private: false,
+                private_hosts: parse_private_hosts(private_hosts),
+            }
+        } else {
+            Self {
+                allow_insecure_private,
+                private_hosts: Vec::new(),
+            }
+        }
+    }
+
+    fn lists(&self, url: &Url) -> bool {
+        url.host_str().is_some_and(|host| {
+            let host = host.trim_end_matches('.');
+            self.private_hosts.iter().any(|listed| listed == host)
+        })
+    }
+
+    /// The messages name the host for the operator; clients get a generic error.
+    fn check(&self, url: &Url, addresses: &[SocketAddr]) -> anyhow::Result<()> {
+        let host = url.host_str().unwrap_or_default();
+        if addresses
+            .iter()
+            .any(|address| metadata_address(address.ip()))
+        {
+            anyhow::bail!(
+                "LLM provider {host} must not resolve to a link-local or metadata address"
+            );
+        }
+        let development_target = self.allow_insecure_private
+            && addresses
+                .iter()
+                .all(|address| private_development_address(address.ip()));
+        let listed = self.lists(url);
+        let refused = addresses.iter().map(SocketAddr::ip).any(|ip| {
+            // A listed host reaches private networks, not loopback or reserved ranges.
+            blocked_address(ip) && !(listed && private_network_address(ip))
+        });
+        if refused && !development_target {
+            if listed {
+                anyhow::bail!(
+                    "listed LLM provider {host} must resolve only to public or private network addresses"
+                );
+            }
+            anyhow::bail!(
+                "LLM provider {host} must resolve only to public addresses; in production, \
+                 RUSH_LLM_PRIVATE_ALLOWLIST can list a host on a private network"
+            );
+        }
+        if url.scheme() == "http" && !development_target {
+            anyhow::bail!("HTTP LLM providers are allowed only for private development targets");
+        }
+        Ok(())
+    }
+}
+
+/// Exact hostnames from `RUSH_LLM_PRIVATE_ALLOWLIST`, in the form that
+/// `Url::host_str` returns. IP addresses, networks, ports and URLs are ignored.
+fn parse_private_hosts(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .enumerate()
+        .filter(|(_, entry)| !entry.trim().is_empty())
+        .filter_map(|(index, entry)| {
+            let host = parse_hostname(entry.trim());
+            if host.is_none() {
+                // Not the entry itself: a pasted URL can contain a credential.
+                tracing::error!(
+                    position = index + 1,
+                    "ignoring entry in RUSH_LLM_PRIVATE_ALLOWLIST that is not a hostname"
+                );
+            }
+            host
+        })
+        .collect()
+}
+
+/// `Host::parse` also accepts wildcards, quotes and semicolons, so check each label.
+fn parse_hostname(entry: &str) -> Option<String> {
+    let Ok(url::Host::Domain(host)) = url::Host::parse(entry) else {
+        return None;
+    };
+    let host = host.trim_end_matches('.');
+    host.split('.')
+        .all(|label| {
+            !label.is_empty()
+                && label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        })
+        .then(|| host.to_string())
+}
+
 fn private_development_address(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => ip.is_private() || ip.is_loopback(),
@@ -1009,7 +1128,10 @@ fn private_development_address(ip: IpAddr) -> bool {
     }
 }
 
-async fn dynamic_client(raw_base: &str) -> anyhow::Result<(Url, Client)> {
+async fn dynamic_client(
+    raw_base: &str,
+    destinations: &DestinationPolicy,
+) -> anyhow::Result<(Url, Client)> {
     let mut url = Url::parse(raw_base).map_err(|_| anyhow::anyhow!("LLM base URL is invalid"))?;
     if !url.username().is_empty() || url.password().is_some() {
         anyhow::bail!("LLM base URL must not contain credentials");
@@ -1038,20 +1160,7 @@ async fn dynamic_client(raw_base: &str) -> anyhow::Result<(Url, Client)> {
     if addresses.is_empty() {
         anyhow::bail!("LLM provider host could not be resolved");
     }
-    let all_public = addresses
-        .iter()
-        .all(|address| !blocked_address(address.ip()));
-    let all_development_private = addresses
-        .iter()
-        .all(|address| private_development_address(address.ip()));
-    let allow_private = crate::api_key_auth::env_flag("RUSH_LLM_ALLOW_INSECURE_PRIVATE")
-        && !crate::api_key_auth::production_mode();
-    if !all_public && !(allow_private && all_development_private) {
-        anyhow::bail!("LLM provider must resolve only to public addresses");
-    }
-    if url.scheme() == "http" && !(allow_private && all_development_private) {
-        anyhow::bail!("HTTP LLM providers are allowed only for private development targets");
-    }
+    destinations.check(&url, &addresses)?;
     let client = Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
@@ -1367,7 +1476,7 @@ fn parse_origin(raw: &str) -> anyhow::Result<Url> {
 async fn validate_and_resolve_base_url(
     raw: &str,
     allowed_origins: &[String],
-    allow_insecure_private: bool,
+    destinations: &DestinationPolicy,
 ) -> anyhow::Result<(Url, String, Vec<SocketAddr>)> {
     let url = parse_origin(raw)?;
     let origin = url.origin().ascii_serialization();
@@ -1390,21 +1499,7 @@ async fn validate_and_resolve_base_url(
     if addresses.is_empty() {
         anyhow::bail!("configured LLM host could not be resolved");
     }
-    let all_public = addresses
-        .iter()
-        .all(|address| !blocked_address(address.ip()));
-    let all_development_private = addresses
-        .iter()
-        .all(|address| private_development_address(address.ip()));
-    if !all_public && !all_development_private {
-        anyhow::bail!("configured LLM origin resolved to a mixed or forbidden address class");
-    }
-    if all_development_private && !allow_insecure_private {
-        anyhow::bail!("configured LLM origin must resolve only to public addresses");
-    }
-    if url.scheme() == "http" && (!allow_insecure_private || !all_development_private) {
-        anyhow::bail!("HTTP LLM origins are allowed only for private development targets");
-    }
+    destinations.check(&url, &addresses)?;
     Ok((url, host, addresses))
 }
 
@@ -1480,6 +1575,7 @@ mod tests {
                     api_key: "test-key".to_string(),
                     client,
                 }),
+                destinations: DestinationPolicy::default(),
                 limits,
                 concurrency: Arc::new(Semaphore::new(concurrency)),
                 tenant_in_flight: Arc::default(),
@@ -1619,26 +1715,212 @@ mod tests {
         assert!(sse.ends_with("data: [DONE]\n\n"));
     }
 
+    fn addresses(ips: &[&str]) -> Vec<SocketAddr> {
+        ips.iter()
+            .map(|ip| SocketAddr::new(ip.parse().unwrap(), 443))
+            .collect()
+    }
+
     #[tokio::test]
     async fn rejects_private_destinations_without_development_override() {
+        let strict = DestinationPolicy::default();
+        let development = DestinationPolicy::new(true, "", false);
         let allowed = vec!["http://127.0.0.1:8080".to_string()];
         assert!(
-            validate_and_resolve_base_url("http://127.0.0.1:8080", &allowed, false)
+            validate_and_resolve_base_url("http://127.0.0.1:8080", &allowed, &strict)
                 .await
                 .is_err()
         );
         assert!(
-            validate_and_resolve_base_url("http://127.0.0.1:8080", &allowed, true)
+            validate_and_resolve_base_url("http://127.0.0.1:8080", &allowed, &development)
                 .await
                 .is_ok()
         );
 
         let metadata = vec!["http://169.254.169.254".to_string()];
         assert!(
-            validate_and_resolve_base_url("http://169.254.169.254", &metadata, true)
+            validate_and_resolve_base_url("http://169.254.169.254", &metadata, &development)
                 .await
                 .is_err(),
             "the development override must never authorize link-local metadata services"
+        );
+    }
+
+    #[test]
+    fn private_allowlist_accepts_hostnames_only() {
+        assert_eq!(
+            parse_private_hosts(" LLM.Corp.Internal., , vllm.models.svc ,gpu_1,bücher.corp"),
+            [
+                "llm.corp.internal",
+                "vllm.models.svc",
+                "gpu_1",
+                "xn--bcher-kva.corp"
+            ]
+        );
+        for entry in [
+            "10.0.0.5",
+            "10.0.0.0/8",
+            "fd00::1",
+            "[fd00::1]",
+            "llm.corp:8443",
+            "https://llm.corp",
+            "https://user:token@llm.corp",
+            "*.llm.corp",
+            ".llm.corp",
+            "llm..corp",
+            "llm.corp;db.corp",
+            "'llm.corp'",
+            "\"llm.corp\"",
+            ".",
+        ] {
+            assert!(parse_private_hosts(entry).is_empty(), "{entry}");
+        }
+    }
+
+    #[test]
+    fn private_allowlist_reaches_listed_https_hosts_only() {
+        let policy = DestinationPolicy::new(false, "llm.corp", true);
+        let check = |policy: &DestinationPolicy, url: &str, ips: &[&str]| {
+            policy
+                .check(&Url::parse(url).unwrap(), &addresses(ips))
+                .is_ok()
+        };
+        assert!(check(&policy, "https://llm.corp/v1/", &["10.0.0.5"]));
+        assert!(check(&policy, "https://LLM.corp.:8443/", &["fd12::5"]));
+        assert!(check(
+            &policy,
+            "https://llm.corp/",
+            &["10.0.0.5", "8.8.8.8"]
+        ));
+        for ip in ["100.64.0.5", "::ffff:10.0.0.5", "64:ff9b::a00:5"] {
+            assert!(check(&policy, "https://llm.corp/", &[ip]), "{ip}");
+        }
+        for ip in [
+            "127.0.0.1",
+            "::1",
+            "::ffff:127.0.0.1",
+            "0.0.0.0",
+            "::",
+            "0.1.2.3",
+            "224.0.0.1",
+            "ff02::1",
+            "240.0.0.1",
+            "255.255.255.255",
+            "64:ff9b:1::1",
+        ] {
+            assert!(!check(&policy, "https://llm.corp/", &[ip]), "{ip}");
+            assert!(
+                !check(&policy, "https://llm.corp/", &["10.0.0.5", ip]),
+                "10.0.0.5 and {ip}"
+            );
+        }
+        assert!(!check(&policy, "http://llm.corp/", &["10.0.0.5"]));
+        assert!(!check(&policy, "http://llm.corp/", &["8.8.8.8"]));
+        assert!(!check(&policy, "https://db.corp/", &["10.0.0.5"]));
+        assert!(!check(&policy, "https://api.llm.corp/", &["10.0.0.5"]));
+        assert!(!check(&policy, "https://10.0.0.5/", &["10.0.0.5"]));
+
+        // An empty list keeps the public-only policy.
+        let empty = DestinationPolicy::new(false, "", true);
+        assert!(check(&empty, "https://llm.corp/", &["8.8.8.8"]));
+        assert!(!check(&empty, "https://llm.corp/", &["10.0.0.5"]));
+        assert!(!check(
+            &empty,
+            "https://llm.corp/",
+            &["10.0.0.5", "8.8.8.8"]
+        ));
+    }
+
+    #[test]
+    fn private_overrides_apply_only_in_their_own_mode() {
+        let url = Url::parse("https://llm.corp/").unwrap();
+        let private = addresses(&["10.0.0.5"]);
+        let development = DestinationPolicy::new(false, "llm.corp", false);
+        assert!(development.check(&url, &private).is_err());
+        let production = DestinationPolicy::new(true, "", true);
+        assert!(production.check(&url, &private).is_err());
+    }
+
+    #[test]
+    fn development_override_requires_only_private_targets() {
+        let policy = DestinationPolicy::new(true, "", false);
+        let check = |url: &str, ips: &[&str]| {
+            policy
+                .check(&Url::parse(url).unwrap(), &addresses(ips))
+                .is_ok()
+        };
+        assert!(check("http://llm.corp/", &["10.0.0.5"]));
+        assert!(check("http://llm.corp/", &["127.0.0.1", "::1"]));
+        assert!(check("https://llm.corp/", &["8.8.8.8"]));
+        assert!(!check("http://llm.corp/", &["8.8.8.8"]));
+        assert!(!check("http://llm.corp/", &["10.0.0.5", "8.8.8.8"]));
+        assert!(!check("https://llm.corp/", &["10.0.0.5", "8.8.8.8"]));
+    }
+
+    #[test]
+    fn metadata_addresses_are_refused_with_every_override() {
+        let url = Url::parse("https://llm.corp/").unwrap();
+        for policy in [
+            DestinationPolicy::new(false, "llm.corp", true),
+            DestinationPolicy::new(true, "", false),
+        ] {
+            for ip in [
+                "169.254.169.254",
+                "100.100.100.200",
+                "::ffff:169.254.169.254",
+                "64:ff9b::a9fe:a9fe",
+                "64:ff9b:1::a9fe:a9fe",
+                "2002:a9fe:a9fe::",
+                "fe80::1",
+                "fd00:ec2::254",
+                "fd00:ec2::23",
+                "fd20:ce::254",
+                "fd00:c1::a9fe:a9fe",
+                "fd00:a9fe:a9fe::1",
+                "fd00:42::42",
+            ] {
+                assert!(policy.check(&url, &addresses(&[ip])).is_err(), "{ip}");
+                assert!(
+                    policy.check(&url, &addresses(&["10.0.0.5", ip])).is_err(),
+                    "10.0.0.5 and {ip}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn both_provider_paths_use_the_private_allowlist() {
+        let base = "https://localhost:8443";
+        let origins = vec![base.to_string()];
+        let listed = DestinationPolicy::new(false, "localhost", true);
+        let unlisted = DestinationPolicy::new(false, "llm.corp", true);
+
+        // `localhost` needs no DNS server. Loopback stays refused for a listed
+        // host, so the message shows which rule each path applied.
+        for (policy, message) in [
+            (
+                &listed,
+                "listed LLM provider localhost must resolve only to public or private",
+            ),
+            (
+                &unlisted,
+                "LLM provider localhost must resolve only to public addresses",
+            ),
+        ] {
+            let saved = dynamic_client(base, policy).await.unwrap_err();
+            assert!(saved.to_string().contains(message), "{saved}");
+            let startup = validate_and_resolve_base_url(base, &origins, policy)
+                .await
+                .unwrap_err();
+            assert!(startup.to_string().contains(message), "{startup}");
+        }
+        // The private allowlist does not replace the origin allowlist.
+        let origin = validate_and_resolve_base_url(base, &[], &listed)
+            .await
+            .unwrap_err();
+        assert!(
+            origin.to_string().contains("RUSH_LLM_ALLOWED_ORIGINS"),
+            "{origin}"
         );
     }
 
