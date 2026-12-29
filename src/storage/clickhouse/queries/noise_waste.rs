@@ -1,6 +1,6 @@
+pub(crate) use super::telemetry_quality::SAMPLE_LIMIT as LIMIT;
 use crate::{query_builder::escape_string_literal, timestamps::TimestampExt};
 use time::OffsetDateTime;
-pub(crate) const LIMIT: usize = 1_000;
 
 pub(crate) const SOURCES: [&str; 7] = [
     "logs",
