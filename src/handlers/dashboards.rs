@@ -115,8 +115,7 @@ pub async fn list_dashboards(
     Extension(tenant): Extension<TenantContext>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
-    require_principal(&state, &headers).await?;
-    let (user_id, _, _, _, _) = resolve_caller(&state, &headers, &tenant).await;
+    let (user_id, _, _, _, _) = require_principal(&state, &headers).await?;
     let dashboards = state
         .config_db
         .list_dashboards(&tenant.tenant_id, &user_id)
@@ -226,8 +225,7 @@ pub async fn get_dashboard(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
-    require_principal(&state, &headers).await?;
-    let (user_id, _, _, _, _) = resolve_caller(&state, &headers, &tenant).await;
+    let (user_id, _, _, _, _) = require_principal(&state, &headers).await?;
     let dashboard = state
         .config_db
         .get_dashboard(&id, &tenant.tenant_id, &user_id)

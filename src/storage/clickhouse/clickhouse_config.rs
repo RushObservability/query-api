@@ -682,13 +682,12 @@ pub enum PasswordChangeOutcome {
 /// `dashboard_readable`. Binds `id`, `tenant_id`, `user_id`, the same order
 /// as `NOTEBOOK_READABLE_WHERE`. A private dashboard follows its owner
 /// across tenants; its panels still query the request's tenant.
-const DASHBOARD_READABLE_WHERE: &str = "id = ? AND is_deleted = 0 AND ((visibility = 'tenant' AND tenant_id = ?) OR (visibility = 'private' AND owner_id = ?) OR (visibility = 'global'))";
+const DASHBOARD_READABLE_WHERE: &str = "id = ? AND is_deleted = 0 AND ((visibility = 'tenant' AND tenant_id = ?) OR (visibility = 'private' AND notEmpty(owner_id) AND owner_id = ?) OR (visibility = 'global'))";
 
 /// Who may open a notebook, shared by `get_notebook` and
 /// `notebook_readable`. Binds `id`, `tenant_id`, `user_id`, the same order
 /// as `DASHBOARD_READABLE_WHERE`.
-const NOTEBOOK_READABLE_WHERE: &str =
-    "id = ? AND tenant_id = ? AND is_deleted = 0 AND (visibility = 'tenant' OR owner_id = ?)";
+const NOTEBOOK_READABLE_WHERE: &str = "id = ? AND tenant_id = ? AND is_deleted = 0 AND (visibility = 'tenant' OR (notEmpty(owner_id) AND owner_id = ?))";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ApiKeyGrant {
@@ -8300,7 +8299,7 @@ impl ConfigDb {
             updated_at: String,
         }
         let rows = self.client
-            .query("SELECT id, name, description, tenant_id, owner_id, visibility, tags, variables, defaults, created_at, updated_at FROM config_dashboards FINAL WHERE is_deleted = 0 AND ((visibility = 'private' AND owner_id = ?) OR (visibility = 'tenant' AND tenant_id = ?) OR (visibility = 'global')) ORDER BY updated_at DESC")
+            .query("SELECT id, name, description, tenant_id, owner_id, visibility, tags, variables, defaults, created_at, updated_at FROM config_dashboards FINAL WHERE is_deleted = 0 AND ((visibility = 'private' AND notEmpty(owner_id) AND owner_id = ?) OR (visibility = 'tenant' AND tenant_id = ?) OR (visibility = 'global')) ORDER BY updated_at DESC")
             .bind(user_id).bind(tenant_id)
             .fetch_all::<Row>()
             .await?;
@@ -12087,7 +12086,7 @@ impl ConfigDb {
         user_id: &str,
     ) -> anyhow::Result<Vec<crate::models::notebook::Notebook>> {
         Ok(self.client
-            .query("SELECT id, tenant_id, name, description, owner_id, owner_name, visibility, status, incident_start, incident_end, tags, created_at, updated_at FROM config_notebooks FINAL WHERE tenant_id = ? AND is_deleted = 0 AND (visibility = 'tenant' OR owner_id = ?) ORDER BY updated_at DESC LIMIT 500")
+            .query("SELECT id, tenant_id, name, description, owner_id, owner_name, visibility, status, incident_start, incident_end, tags, created_at, updated_at FROM config_notebooks FINAL WHERE tenant_id = ? AND is_deleted = 0 AND (visibility = 'tenant' OR (notEmpty(owner_id) AND owner_id = ?)) ORDER BY updated_at DESC LIMIT 500")
             .bind(tenant_id)
             .bind(user_id)
             .fetch_all::<crate::models::notebook::Notebook>()

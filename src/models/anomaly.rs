@@ -66,8 +66,7 @@ impl From<AnomalyRule> for AnomalyRuleResponse {
             eval_interval_secs: r.eval_interval_secs,
             window_secs: r.window_secs,
             split_labels: serde_json::from_str(&r.split_labels).unwrap_or(serde_json::json!([])),
-            notification_channel_ids: serde_json::from_str(&r.notification_channel_ids)
-                .unwrap_or(serde_json::json!([])),
+            notification_channel_ids: super::notification_channels(&r.notification_channel_ids),
             state: r.state,
             last_eval_at: r.last_eval_at,
             last_triggered_at: r.last_triggered_at,

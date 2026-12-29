@@ -43,6 +43,499 @@ async fn login(client: &Client, base: &str, user: &str, password: &str) -> Resul
         .into())
 }
 
+async fn check_guest_respond(client: &Client, base: &str, admin: &str) -> Result<()> {
+    let url = |path: &str| format!("{base}/api/v1/{path}");
+    let create = |path: &str, body: Value| {
+        client
+            .post(url(path))
+            .header(header::ORIGIN, base)
+            .header(header::COOKIE, admin)
+            .json(&body)
+    };
+    let get = |path: &str| client.get(url(path));
+    for (path, key, body) in [
+        (
+            "monitors",
+            "monitor",
+            json!({"name":"Checkout errors","type":"log","query_config":{"search":"timeout"},"critical":1,"notification_channels":["internal-route"]}),
+        ),
+        (
+            "anomaly-rules",
+            "rule",
+            json!({"name":"Checkout anomalies","source":"prometheus","pattern":"^guest_metric$","notification_channel_ids":["internal-route"]}),
+        ),
+        (
+            "slos",
+            "slo",
+            json!({"name":"Checkout availability","service_name":"checkout","target_percentage":99.9,"notification_channel_ids":["internal-route"]}),
+        ),
+    ] {
+        let saved = create(path, body)
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<Value>()
+            .await?;
+        let id = saved["id"].as_str().context("missing rule id")?;
+        let detail = format!("{path}/{id}");
+        let list = get(path)
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<Value>()
+            .await?;
+        assert!(
+            list[format!("{key}s")]
+                .as_array()
+                .context("missing list")?
+                .iter()
+                .any(|item| item["id"] == id)
+        );
+        let data = get(&detail)
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<Value>()
+            .await?;
+        assert_eq!(data[key]["id"], id);
+        assert!(saved.to_string().contains("internal-route"));
+        assert!(!list.to_string().contains("internal-route"));
+        assert!(!data.to_string().contains("internal-route"));
+        if path != "anomaly-rules" {
+            get(&format!("{detail}/events"))
+                .send()
+                .await?
+                .error_for_status()?;
+        }
+        if path == "monitors" {
+            let chart = get(&format!("{detail}/preview?lookback_secs=3600"))
+                .send()
+                .await?
+                .error_for_status()?
+                .json::<Value>()
+                .await?;
+            assert!(chart["timeseries"].is_array());
+            assert_eq!(
+                get(&format!("{detail}/preview?lookback_secs=0"))
+                    .send()
+                    .await?
+                    .status(),
+                StatusCode::BAD_REQUEST
+            );
+        }
+        for method in [reqwest::Method::PUT, reqwest::Method::DELETE] {
+            assert_eq!(
+                client
+                    .request(method, url(&detail))
+                    .header(header::ORIGIN, base)
+                    .json(&saved)
+                    .send()
+                    .await?
+                    .status(),
+                StatusCode::FORBIDDEN
+            );
+        }
+    }
+    for visibility in ["private", "tenant"] {
+        let nb = create("notebooks",json!({"name":"Incident notes","visibility":visibility,"incident_start":"2026-01-01T00:00:00Z"})).send().await?.error_for_status()?.json::<Value>().await?;
+        let id = nb["id"].as_str().context("missing notebook id")?;
+        let path = format!("notebooks/{id}");
+        create(
+            &format!("{path}/cells"),
+            json!({"cell_type":"note","body":"incident update"}),
+        )
+        .send()
+        .await?
+        .error_for_status()?;
+        let list = get("notebooks")
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<Value>()
+            .await?;
+        let listed = list["notebooks"]
+            .as_array()
+            .context("missing notebooks")?
+            .iter()
+            .any(|n| n["id"] == id);
+        assert_eq!(listed, visibility == "tenant");
+        let detail = get(&path).send().await?;
+        if listed {
+            assert_eq!(
+                detail.error_for_status()?.json::<Value>().await?["cells"][0]["body"],
+                "incident update"
+            );
+        } else {
+            assert_eq!(detail.status(), StatusCode::NOT_FOUND);
+        }
+    }
+    get("anomaly-events").send().await?.error_for_status()?;
+    for path in ["channels", "notifications/log", "alert-routes"] {
+        assert_eq!(
+            get(path).send().await?.status(),
+            StatusCode::FORBIDDEN,
+            "{path}"
+        );
+    }
+    for path in [
+        "monitors",
+        "monitors/preview",
+        "monitors/example/mute",
+        "monitors/example/unmute",
+        "anomaly-rules",
+        "anomaly-events/example/analyze",
+        "slos",
+        "notebooks",
+        "notebooks/example/cells",
+        "deploys",
+    ] {
+        assert_eq!(
+            client
+                .post(url(path))
+                .header(header::ORIGIN, base)
+                .json(&json!({}))
+                .send()
+                .await?
+                .status(),
+            StatusCode::FORBIDDEN,
+            "{path}"
+        );
+    }
+    Ok(())
+}
+
+async fn check_guest_tenants(client: &Client, base: &str, admin: &str, viewer: &str) -> Result<()> {
+    let url = |path: &str| format!("{base}/api/v1/{path}");
+    let policy = "settings/guest-access";
+    let get = |path: &str| client.get(url(path));
+    let update = |mode: &str, names: &[&str]| {
+        client
+            .put(url(policy))
+            .header(header::ORIGIN, base)
+            .header(header::COOKIE, admin)
+            .json(&json!({"enabled": true, "tenant_mode": mode, "allowed_tenants": names}))
+    };
+    let other = "frontend-other";
+    let read_other = |path: &str| get(path).header("x-rush-tenant", other);
+    let directory = || async {
+        let me = get("auth/me")
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<Value>()
+            .await?;
+        let mut names = Vec::new();
+        for tenant in me["tenants"].as_array().context("guest tenants")? {
+            assert_eq!(tenant.as_object().unwrap().len(), 2);
+            assert!(tenant["signals"].is_object());
+            names.push(tenant["name"].as_str().unwrap().to_owned());
+        }
+        names.sort();
+        Ok::<_, anyhow::Error>(names)
+    };
+
+    assert_eq!(get(policy).send().await?.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        get(policy)
+            .header(header::COOKIE, viewer)
+            .send()
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(directory().await?, ["default"]);
+    for names in [&[][..], &["_audit"], &["missing"], &["default", "missing"]] {
+        assert_eq!(
+            update("selected", names).send().await?.status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert_eq!(
+        update("all", &[other]).send().await?.status(),
+        StatusCode::BAD_REQUEST
+    );
+    update("selected", &[other])
+        .send()
+        .await?
+        .error_for_status()?;
+    let saved = get(policy)
+        .header(header::COOKIE, admin)
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<Value>()
+        .await?;
+    assert_eq!(
+        saved,
+        json!({"guest_access":true, "tenant_mode":"selected", "allowed_tenants":[other]})
+    );
+    assert_eq!(directory().await?, [other]);
+    for path in ["features", "dashboards", "notebooks", "services", "deploys"] {
+        assert_eq!(
+            get(path).send().await?.status(),
+            StatusCode::UNAUTHORIZED,
+            "{path}"
+        );
+        read_other(path).send().await?.error_for_status()?;
+    }
+    let other_features = read_other("features").send().await?.json::<Value>().await?;
+    assert_eq!(other_features["rum"], true);
+    assert!(other_features.get("allowed_tenants").is_none());
+    let notebooks = read_other("notebooks")
+        .send()
+        .await?
+        .json::<Value>()
+        .await?;
+    assert_eq!(
+        notebooks["notebooks"],
+        json!([]),
+        "default tenant notebook leaked"
+    );
+    assert_eq!(
+        read_other("services")
+            .header(header::COOKIE, viewer)
+            .send()
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        client
+            .post(url("notebooks"))
+            .header("x-rush-tenant", other)
+            .header(header::ORIGIN, base)
+            .json(&json!({}))
+            .send()
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    update("selected", &["default", other, other])
+        .send()
+        .await?
+        .error_for_status()?;
+    assert_eq!(directory().await?, ["default", other]);
+    get("dashboards").send().await?.error_for_status()?;
+    read_other("dashboards").send().await?.error_for_status()?;
+    update("all", &[]).send().await?.error_for_status()?;
+    let new_tenant = client
+        .post(url("tenants"))
+        .header(header::ORIGIN, base)
+        .header(header::COOKIE, admin)
+        .json(&json!({"name":"guest-new"}))
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<Value>()
+        .await?;
+    assert_eq!(directory().await?, ["default", other, "guest-new"]);
+    get("services")
+        .header("x-rush-tenant", "guest-new")
+        .send()
+        .await?
+        .error_for_status()?;
+    let id = new_tenant["id"].as_str().context("new tenant id")?;
+    client
+        .put(url(&format!("tenants/{id}/toggle")))
+        .header(header::ORIGIN, base)
+        .header(header::COOKIE, admin)
+        .json(&json!({"enabled":false}))
+        .send()
+        .await?
+        .error_for_status()?;
+    assert_eq!(directory().await?, ["default", other]);
+    for name in ["guest-new", "_audit", "missing"] {
+        assert_eq!(
+            get("services")
+                .header("x-rush-tenant", name)
+                .send()
+                .await?
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+    assert_eq!(
+        update("selected", &["guest-new"]).send().await?.status(),
+        StatusCode::BAD_REQUEST
+    );
+    client
+        .delete(url(&format!("tenants/{id}")))
+        .header(header::ORIGIN, base)
+        .header(header::COOKIE, admin)
+        .send()
+        .await?
+        .error_for_status()?;
+    update("selected", &["default"])
+        .send()
+        .await?
+        .error_for_status()?;
+    assert_eq!(
+        read_other("dashboards").send().await?.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    Ok(())
+}
+
+async fn check_guest_access(client: &Client, base: &str, admin: &str, viewer: &str) -> Result<()> {
+    let url = |path: &str| format!("{base}/api/v1/{path}");
+    let get = |path: &str| client.get(url(path));
+    let set = |cookie: &str, enabled: bool| {
+        client
+            .put(url("settings/guest-access"))
+            .header(header::ORIGIN, base)
+            .header(header::COOKIE, cookie)
+            .json(&json!({"enabled":enabled}))
+    };
+
+    assert_eq!(
+        get("auth/me").send().await?.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        set(viewer, true).send().await?.status(),
+        StatusCode::FORBIDDEN
+    );
+    set(admin, true).send().await?.error_for_status()?;
+    let me = get("auth/me").send().await?.error_for_status()?;
+    assert!(me.headers().get(header::SET_COOKIE).is_none());
+    let me = me.json::<Value>().await?;
+    assert!(me["user"].is_null());
+    assert_eq!(me["guest"], true);
+    assert_eq!(me["tenants"][0]["name"], "default");
+    assert_eq!(me["tenants"][0]["signals"]["rum"], false);
+    assert_eq!(
+        get("auth/me")
+            .header(header::COOKIE, admin)
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<Value>()
+            .await?["user"]["role"],
+        "admin"
+    );
+    assert_eq!(
+        get("auth/me")
+            .header("x-rush-tenant", "frontend-other")
+            .send()
+            .await?
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let features = get("features")
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<Value>()
+        .await?;
+    assert!(features.get("guest_access").is_none());
+    assert_eq!(features["max_time_range_secs"], 7 * 86400);
+    assert_eq!(
+        features["rum"], false,
+        "RUM is disabled on the default tenant"
+    );
+    for path in ["settings/log-views", "services", "funnels", "deploys"] {
+        get(path).send().await?.error_for_status()?;
+    }
+    check_guest_respond(client, base, admin).await?;
+    for signal in ["logs", "spans"] {
+        let result = client
+            .post(url("query/execute"))
+            .header(header::ORIGIN, base)
+            .json(
+                &json!({"version":"v1","signal":signal,"operation":"explore",
+                "time_range":{"from":"2026-01-01T00:00:00Z","to":"2026-01-01T01:00:00Z"},
+                "filters":[], "options":{"include_rows":true,"include_summary":false}}),
+            )
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<Value>()
+            .await?;
+        assert!(result["data"]["rows"].is_array(), "{signal}");
+    }
+    for visibility in ["private", "tenant", "global"] {
+        let dash = client
+            .post(url("dashboards"))
+            .header(header::ORIGIN, base)
+            .header(header::COOKIE, admin)
+            .json(&json!({"name":format!("Test {visibility}"), "visibility":visibility}))
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<Value>()
+            .await?;
+        let id = dash["id"].as_str().context("dashboard id")?;
+        let path = format!("dashboards/{id}");
+        let list = get("dashboards")
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<Value>()
+            .await?;
+        let listed = list["dashboards"]
+            .as_array()
+            .context("list")?
+            .iter()
+            .any(|item| item["id"] == id);
+        assert_eq!(listed, visibility != "private");
+        assert_eq!(
+            get(&path).send().await?.status(),
+            if listed {
+                StatusCode::OK
+            } else {
+                StatusCode::NOT_FOUND
+            }
+        );
+        for method in [reqwest::Method::PUT, reqwest::Method::DELETE] {
+            assert_eq!(
+                client
+                    .request(method, url(&path))
+                    .header(header::ORIGIN, base)
+                    .json(&dash)
+                    .send()
+                    .await?
+                    .status(),
+                StatusCode::FORBIDDEN
+            );
+        }
+    }
+    for path in ["users", "saved-queries", "tenants", "auth/sessions"] {
+        assert_eq!(
+            get(path).send().await?.status(),
+            StatusCode::FORBIDDEN,
+            "{path}"
+        );
+    }
+    for path in ["dashboards", "saved-queries", "query/export", "logs/export"] {
+        assert_eq!(
+            client
+                .post(url(path))
+                .header(header::ORIGIN, base)
+                .json(&json!({"name":"denied"}))
+                .send()
+                .await?
+                .status(),
+            StatusCode::FORBIDDEN,
+            "{path}"
+        );
+    }
+    assert_eq!(set("", false).send().await?.status(), StatusCode::FORBIDDEN);
+    let end = time::OffsetDateTime::now_utc().unix_timestamp();
+    client.post(url("query/metric-previews")).header(header::ORIGIN,base)
+        .json(&json!({"names":["demo.cpu"],"time_range":{"from":(end-60).to_string(),"to":end.to_string()}}))
+        .send().await?.error_for_status()?;
+    check_guest_tenants(client, base, admin, viewer).await?;
+    set(admin, false).send().await?.error_for_status()?;
+    for path in ["auth/me", "dashboards"] {
+        assert_eq!(
+            get(path).send().await?.status(),
+            StatusCode::UNAUTHORIZED,
+            "{path}"
+        );
+    }
+    Ok(())
+}
+
 // Reuse the isolated server, sessions and two tenants from the delivery test.
 async fn check_frontend_reads(
     client: &Client,
@@ -1386,6 +1879,30 @@ async fn session_cookie_delivery_preserves_general_ingest_isolation() -> Result<
         "disable isolated tenant RUM signal failed"
     );
     assert_eq!(viewer_request().send().await?.status(), StatusCode::OK);
+    check_guest_access(&client, &base, &cookie, &viewer_cookie).await?;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let count = probe
+            .post(&clickhouse)
+            .body(
+                "SELECT count() FROM observability.audit_events WHERE action = 'settings.update'
+             AND resource_id = 'guest_access' AND outcome = 'success'
+             AND JSONExtractBool(changes, 'before', 'guest_access') != JSONExtractBool(changes, 'after', 'guest_access')",
+            )
+            .send()
+            .await?
+            .error_for_status()?
+            .text()
+            .await?;
+        if count.trim() == "2" {
+            break;
+        }
+        anyhow::ensure!(
+            Instant::now() < deadline,
+            "missing guest policy audit events"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
     check_frontend_reads(&client, &base, &clickhouse, &cookie, &viewer_cookie).await?;
     anyhow::ensure!(
         rum_signal(true).send().await?.status().is_success(),

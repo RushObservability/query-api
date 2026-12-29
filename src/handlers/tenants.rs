@@ -54,7 +54,7 @@ impl Default for SignalFlags {
 }
 
 impl SignalFlags {
-    fn from_disabled(disabled: &[String]) -> Self {
+    pub(super) fn from_disabled(disabled: &[String]) -> Self {
         let enabled = |key: &str| !disabled.iter().any(|s| s == key);
         Self {
             logs: enabled("logs"),
