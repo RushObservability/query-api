@@ -3,7 +3,8 @@
 //! before spending tokens on a deeper investigation. Defaults to the last few
 //! minutes; `from`/`to` describe an earlier incident window instead.
 
-use crate::timestamps::{TimestampExt, UTC_NANOS};
+use crate::storage::queries::insights::log_patterns_sql;
+use crate::timestamps::TimestampExt;
 use axum::{
     Json,
     extract::{Extension, Query, State},
@@ -16,15 +17,13 @@ use time::OffsetDateTime;
 
 use crate::AppState;
 use crate::TenantContext;
-use crate::handlers::services::LOG_BODY_TEMPLATE;
+
 use crate::handlers::users::require_principal;
 use crate::models::anomaly::{AnomalyEventWithRule, AnomalyRule};
 
 const DEFAULT_MINUTES: u64 = 15;
 const MAX_MINUTES: u64 = 1440;
 /// A template needs this many occurrences in the window to count as repeated.
-const MIN_PATTERN_COUNT: u64 = 3;
-const MAX_PATTERNS: u64 = 50;
 
 #[derive(Debug, Deserialize)]
 pub struct InsightsParams {
@@ -141,34 +140,6 @@ fn anomalies_in_window(
 /// `YYYY-MM-DD HH:MM:SS`, the format of config `created_at` columns.
 fn config_time(t: OffsetDateTime) -> String {
     t.clickhouse_seconds()
-}
-
-fn log_patterns_sql(escaped_tenant: &str, from: OffsetDateTime, to: OffsetDateTime) -> String {
-    // Formatted from parsed times, so safe to inline.
-    let (from, to) = (
-        from.format(UTC_NANOS).expect("valid timestamp format"),
-        to.format(UTC_NANOS).expect("valid timestamp format"),
-    );
-    format!(
-        "SELECT ServiceName AS service, SeverityText AS severity, \
-            {LOG_BODY_TEMPLATE} AS template, \
-            argMax(Body, Timestamp) AS example, \
-            count() AS count, \
-            toString(max(Timestamp)) AS last_seen \
-         FROM logs \
-         PREWHERE tenant_id = '{escaped_tenant}' \
-            AND TimestampDate >= toDate(parseDateTime64BestEffort('{from}', 9)) \
-            AND TimestampDate <= toDate(parseDateTime64BestEffort('{to}', 9)) \
-            AND TimestampTime >= toDateTime(parseDateTime64BestEffort('{from}', 9)) \
-            AND TimestampTime <= toDateTime(parseDateTime64BestEffort('{to}', 9)) \
-            AND Timestamp >= parseDateTime64BestEffort('{from}', 9) \
-            AND Timestamp <= parseDateTime64BestEffort('{to}', 9) \
-         WHERE SeverityText IN ('ERROR', 'WARN', 'FATAL') \
-         GROUP BY service, severity, template \
-         HAVING count >= {MIN_PATTERN_COUNT} \
-         ORDER BY count DESC \
-         LIMIT {MAX_PATTERNS}"
-    )
 }
 
 pub async fn get_insights(

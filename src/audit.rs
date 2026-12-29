@@ -19,6 +19,7 @@
 
 mod storage;
 
+use crate::storage::queries::audit as audit_sql;
 use crate::timestamps::TimestampExt;
 use clickhouse::Client;
 use hmac::{Hmac, Mac};
@@ -897,18 +898,13 @@ impl AuditLogger {
     async fn anchor_previous_chains(&self) -> anyhow::Result<()> {
         let tails = self
             .ch
-            .query(
-                "SELECT chain_id, s AS seq, h AS hash, t AS timestamp FROM (\
-                 SELECT chain_id, max(seq) AS s, argMax(hash, seq) AS h, \
-                 argMax(toUnixTimestamp64Nano(timestamp), seq) AS t \
-                 FROM audit_events WHERE chain_id != ? GROUP BY chain_id) ORDER BY chain_id",
-            )
+            .query(audit_sql::CHAIN_TAILS)
             .bind(&self.chain_id)
             .fetch_all::<ChainTail>()
             .await?;
         let chain_starts = self
             .ch
-            .query("SELECT changes FROM audit_events WHERE action = ?")
+            .query(audit_sql::ANCHOR_CHANGES)
             .bind(CHAIN_START_ACTION)
             .fetch_all::<String>()
             .await?;
@@ -942,9 +938,7 @@ impl AuditLogger {
             segment_id: String,
         }
         match ch
-            .query(
-                "SELECT seq, hash, key_id, segment_id FROM audit_events WHERE chain_id = ? ORDER BY seq DESC LIMIT 1",
-            )
+            .query(audit_sql::CHAIN_TAIL)
             .bind(chain_id)
             .fetch_one::<Tail>()
             .await
@@ -972,7 +966,7 @@ impl AuditLogger {
         struct KeyRow {
             key_id: String,
         }
-        ch.query("SELECT DISTINCT key_id FROM audit_events")
+        ch.query(audit_sql::REQUIRED_KEYS)
             .fetch_all::<KeyRow>()
             .await
             .map(|rows| rows.into_iter().map(|row| row.key_id).collect())
@@ -989,10 +983,9 @@ impl AuditLogger {
         current_key_id: &str,
         required_key_ids: &[String],
     ) -> anyhow::Result<()> {
-        const SELECT_ROW: &str = "SELECT id, seq, chain_id, ts AS timestamp, tenant_id, actor_id, actor_name, actor_type, action, resource_type, resource_id, outcome, ip_address, user_agent, request_id, changes, description, metadata, key_id, segment_id, prev_hash, hash FROM (SELECT *, toUnixTimestamp64Nano(timestamp) AS ts FROM audit_events WHERE key_id = ?) ORDER BY seq DESC LIMIT 1";
         for key_id in required_key_ids {
             let row = ch
-                .query(SELECT_ROW)
+                .query(audit_sql::ROW_BY_KEY)
                 .bind(key_id)
                 .fetch_one::<AuditRow>()
                 .await
@@ -1029,9 +1022,7 @@ impl AuditLogger {
             // holds several rows per sequence.
             let delivered = self
                 .ch
-                .query(
-                    "SELECT count() FROM audit_events WHERE chain_id = ? AND seq = ? AND hash = ?",
-                )
+                .query(audit_sql::CONTAINS_ROW)
                 .bind(&row.chain_id)
                 .bind(row.seq)
                 .bind(&row.hash)
@@ -1092,7 +1083,7 @@ impl AuditLogger {
         }
         if let Some(moved) = self
             .ch
-            .query("SELECT chain_id, seq FROM audit_events WHERE id = ? AND chain_id != '' LIMIT 1")
+            .query(audit_sql::LEGACY_CHAIN)
             .bind(&legacy.id)
             .fetch_optional::<Moved>()
             .await?
@@ -1333,7 +1324,7 @@ impl AuditLogger {
                 }
                 if let Some(existing) = self
                     .ch
-                    .query("SELECT hash FROM audit_events WHERE chain_id = ? AND seq = ? LIMIT 1")
+                    .query(audit_sql::HASH_AT_SEQ)
                     .bind(&row.chain_id)
                     .bind(row.seq)
                     .fetch_optional::<Existing>()

@@ -7,7 +7,7 @@ reject_pattern() {
   local description="$1"
   local pattern="$2"
   local matches
-  if matches=$(rg -n -U "$pattern" src/handlers); then
+  if matches=$(rg -n -U "$pattern" src/handlers src/storage/clickhouse/queries); then
     printf 'Unsafe public error pattern: %s\n%s\n' "$description" "$matches" >&2
     failures=1
   fi

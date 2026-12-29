@@ -25,7 +25,7 @@ required_tests=(
   startup_rejects_insecure_tenant_reads_before_running_migrations
 )
 for test_name in "${required_tests[@]}"; do
-  if ! rg -q --fixed-strings "$test_name" src; then
+  if ! rg -q --fixed-strings "$test_name" src tests/storage_backend.rs; then
     echo "missing adversarial security regression: $test_name" >&2
     failed=1
   fi

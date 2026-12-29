@@ -1,4 +1,5 @@
 //! Built-in, tenant-scoped CPU profiling. No integration or license gate.
+use crate::storage::TelemetryRead;
 use crate::timestamps::{TimestampExt, parse_rfc3339};
 use crate::{
     AppState, TenantContext,
@@ -425,7 +426,11 @@ pub async fn series(
     Query(q): Query<ProfileQuery>,
 ) -> Result<impl IntoResponse, Error> {
     q.validate()?;
-    let rows = crate::tenant_query(&state.ch, "SELECT DISTINCT service_name AS service, service_version AS version, pod, profile_type FROM profile_samples WHERE tenant_id = ? AND timestamp >= fromUnixTimestamp64Milli(?) AND timestamp < fromUnixTimestamp64Milli(?) ORDER BY service, version, pod, profile_type LIMIT 2001", &tenant.tenant_id).bind(&tenant.tenant_id).bind(q.from).bind(q.to).fetch_all::<ProfileSeries>().await.map_err(|e| crate::api_error::internal_legacy("profiles.series", e))?;
+    let rows = state
+        .ch
+        .profile_series(&tenant.tenant_id, &q)
+        .await
+        .map_err(|e| crate::api_error::internal_legacy("profiles.series", e))?;
     let truncated = rows.len() > 2000;
     Ok(Json(
         serde_json::json!({"series": rows.into_iter().take(2000).collect::<Vec<_>>(), "truncated": truncated}),
@@ -446,22 +451,9 @@ pub async fn query(
     if q.service.is_empty() {
         return Err(invalid("select a service to query profiles"));
     }
-    let sql = "SELECT frames, sum(toFloat64(cpu_nanoseconds)) / 1e9 AS cpu_seconds FROM profile_samples FINAL WHERE tenant_id = ? AND timestamp >= fromUnixTimestamp64Milli(?) AND timestamp < fromUnixTimestamp64Milli(?) AND service_name = ? AND profile_type = ? AND (? = '' OR service_version = ?) AND (? = '' OR pod = ?) AND (? = '' OR trace_id = ?) AND (? = '' OR span_id = ?) GROUP BY frames ORDER BY cpu_seconds DESC LIMIT 2001";
-    let stacks = crate::tenant_query(&state.ch, sql, &tenant.tenant_id)
-        .bind(&tenant.tenant_id)
-        .bind(q.from)
-        .bind(q.to)
-        .bind(&q.service)
-        .bind(&q.profile_type)
-        .bind(&q.version)
-        .bind(&q.version)
-        .bind(&q.pod)
-        .bind(&q.pod)
-        .bind(q.trace_id.to_lowercase())
-        .bind(q.trace_id.to_lowercase())
-        .bind(q.span_id.to_lowercase())
-        .bind(q.span_id.to_lowercase())
-        .fetch_all::<StackResult>()
+    let stacks = state
+        .ch
+        .profile_stacks(&tenant.tenant_id, &q)
         .await
         .map_err(|e| crate::api_error::internal_legacy("profiles.query", e))?;
     if stacks.len() > MAX_STACKS {
