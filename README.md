@@ -235,13 +235,16 @@ finds plain Rush tables on any replica, or if the option is off and
 
 ### Requirements
 
-- ClickHouse 26.8 or later. The replicated tables also work on 26.3, but the
-  startup check of `CLICKHOUSE_READ_USER` needs `system.grants.is_wildcard`,
-  which 26.3 and 26.6 do not have.
+- ClickHouse 26.8 or later. The startup check of `CLICKHOUSE_READ_USER` needs
+  `system.grants.is_wildcard`, which 26.3 and 26.6 do not have.
 - One shard, ClickHouse Keeper, and the macros `{cluster}`, `{shard}` and
   `{replica}` on every replica. `{cluster}` names a cluster in `remote_servers`
   that lists all replicas.
 - `distributed_ddl` and `keeper_map_path_prefix` are configured.
+- If several ClickHouse clusters share one Keeper, each one has its own Keeper
+  root, or its own `{cluster}` value and `keeper_map_path_prefix`. Otherwise
+  they join the same databases. Tools can give each cluster the same name, for
+  example `main`.
 - `CLICKHOUSE_DATABASE` is `observability`.
 - If the user `default` has a password, the cluster in `remote_servers` has a
   `<secret>`, or a `<user>` and `<password>` for each replica. Without them, no

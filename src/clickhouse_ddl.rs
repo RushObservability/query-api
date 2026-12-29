@@ -88,10 +88,12 @@ fn prepare(replicated: bool, sql: &str) -> Cow<'_, str> {
     Cow::Borrowed(sql)
 }
 
+/// The path has the cluster name, so that two clusters that share one Keeper do
+/// not join the same database.
 fn create_database(name: &str) -> String {
     format!(
         "CREATE DATABASE IF NOT EXISTS {name} ON CLUSTER '{{cluster}}' \
-         ENGINE = Replicated('/clickhouse/databases/{name}', '{{shard}}', '{{replica}}')"
+         ENGINE = Replicated('/clickhouse/databases/{{cluster}}/{name}', '{{shard}}', '{{replica}}')"
     )
 }
 
@@ -151,7 +153,7 @@ mod tests {
         assert_eq!(
             prepare(true, "CREATE DATABASE IF NOT EXISTS observability"),
             "CREATE DATABASE IF NOT EXISTS observability ON CLUSTER '{cluster}' \
-             ENGINE = Replicated('/clickhouse/databases/observability', '{shard}', '{replica}')"
+             ENGINE = Replicated('/clickhouse/databases/{cluster}/observability', '{shard}', '{replica}')"
         );
         assert_eq!(
             prepare(

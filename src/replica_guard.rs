@@ -22,8 +22,8 @@ use crate::self_metrics::SelfMetrics;
 
 /// The migrations use this fixed name.
 const TELEMETRY_DATABASE: &str = "observability";
-/// Oldest ClickHouse release that the replicated setup is tested on.
-const MIN_VERSION: (u32, u32) = (26, 3);
+/// `reader_grants` needs `system.grants.is_wildcard`, which 26.3 and 26.6 lack.
+const MIN_VERSION: (u32, u32) = (26, 8);
 const AUTHENTICATION_FAILED: u32 = 516;
 const REGISTRATION_TIMEOUT: Duration = Duration::from_secs(30);
 const CHECK_INTERVAL: Duration = Duration::from_secs(60);
@@ -468,11 +468,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn supported_versions_start_at_the_tested_lts() {
-        for version in ["26.3.86.10", "26.10.4.207", "27.1.1.1"] {
+    fn supported_versions_start_at_the_first_with_wildcard_grants() {
+        for version in ["26.8.79.8", "26.10.4.207", "27.1.1.1"] {
             assert!(is_supported_version(version), "{version}");
         }
-        for version in ["26.2.9.1", "25.8.1.1", "", "head"] {
+        for version in ["26.3.86.10", "26.6.1.1193", "25.8.1.1", "", "head"] {
             assert!(!is_supported_version(version), "{version}");
         }
     }
