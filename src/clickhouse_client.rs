@@ -60,6 +60,19 @@ pub fn connect(url: &str) -> anyhow::Result<Client> {
     Ok(Client::with_http_client(http).with_url(url))
 }
 
+/// The ClickHouse error code of a rejected statement, if the server sent one.
+pub(crate) fn error_code(error: &clickhouse::error::Error) -> Option<u32> {
+    let clickhouse::error::Error::BadResponse(reason) = error else {
+        return None;
+    };
+    reason
+        .strip_prefix("Code: ")?
+        .split(|c: char| !c.is_ascii_digit())
+        .next()?
+        .parse()
+        .ok()
+}
+
 /// ClickHouse async-insert buffer settings for ingest inserts, from
 /// `RUSH_CLICKHOUSE_ASYNC_INSERT_BUSY_TIMEOUT_MS` (default 500) and
 /// `RUSH_CLICKHOUSE_ASYNC_INSERT_MAX_DATA_SIZE` (default 64 MiB); 0 keeps

@@ -178,6 +178,48 @@ fn ngram_index_switch(value: Option<&str>) -> Option<bool> {
 const PROFILE_SAMPLE_TYPE_UPGRADE: &str =
     "ADD COLUMN IF NOT EXISTS profile_type LowCardinality(String) DEFAULT 'cpu' AFTER pod";
 
+/// Persist original insert coordinates so slim list rows can lazy-load full
+/// attributes after background part merges. Metadata-only.
+const LOG_BLOCK_COLUMNS_DDL: &str = "ALTER TABLE observability.logs MODIFY SETTING \
+     enable_block_number_column = 1, enable_block_offset_column = 1";
+
+/// ClickHouse's BAD_ARGUMENTS error code.
+const BAD_ARGUMENTS: u32 = 36;
+
+fn log_block_columns_enabled(engine_full: &str) -> bool {
+    ["enable_block_number_column", "enable_block_offset_column"]
+        .iter()
+        .all(|setting| engine_full.contains(&format!("{setting} = 1")))
+}
+
+/// Turn on the block columns for log tables created before they existed.
+/// Current ClickHouse patches reject this ALTER, even when the table already has
+/// both settings, so it runs only when one is missing. A rejection is not fatal:
+/// log details then use the lookup that does not need block coordinates.
+async fn ensure_log_block_columns(client: &Client) -> anyhow::Result<()> {
+    let engine_full = client
+        .query(
+            "SELECT engine_full FROM system.tables \
+             WHERE database = 'observability' AND name = 'logs'",
+        )
+        .fetch_one::<String>()
+        .await?;
+    if log_block_columns_enabled(&engine_full) {
+        return Ok(());
+    }
+    match client.query(LOG_BLOCK_COLUMNS_DDL).execute().await {
+        Err(error) if crate::clickhouse_client::error_code(&error) == Some(BAD_ARGUMENTS) => {
+            tracing::warn!(
+                %error,
+                "ClickHouse refused to enable block columns on observability.logs; \
+                 log details use the slower lookup"
+            );
+            Ok(())
+        }
+        result => Ok(result?),
+    }
+}
+
 /// Upgrade the pre-measurement profile schema without rebuilding stored parts.
 /// Called after audit initialization, before the writer or HTTP server starts.
 /// Existing rows already store normalized CPU nanoseconds, so they default to cpu.
@@ -569,10 +611,6 @@ ORDER BY (tenant_id, TimestampDate, TimestampTime, ServiceName, SeverityText, Ti
 TTL TimestampDate + toIntervalDay(30)
 SETTINGS index_granularity = 8192, ttl_only_drop_parts = 1,
     enable_block_number_column = 1, enable_block_offset_column = 1",
-    // Persist original insert coordinates so slim list rows can lazy-load full
-    // attributes after background part merges. Metadata-only and idempotent.
-    "ALTER TABLE observability.logs MODIFY SETTING \
-        enable_block_number_column = 1, enable_block_offset_column = 1",
     // ── Signal usage tracking (v2: multi-tenant) ──
     r"CREATE TABLE IF NOT EXISTS observability.signal_usage
 (
@@ -1158,6 +1196,8 @@ pub async fn run(
             e
         })?;
     }
+
+    ensure_log_block_columns(&client).await?;
 
     // Audit log table. Built separately from the static MIGRATIONS list because
     // its TTL is env-driven (RUSH_AUDIT_RETENTION_DAYS) and must be format!ed in.
@@ -2317,6 +2357,26 @@ mod row_policy_tests {
         assert_eq!(pod.expected_type, "String");
         assert!(pod.definition.starts_with("String MATERIALIZED"));
         assert!(fresh_schema.contains("`mat_k8s_pod` String MATERIALIZED"));
+    }
+
+    #[test]
+    fn log_block_columns_are_altered_only_when_a_setting_is_missing() {
+        let fresh_schema = MIGRATIONS
+            .iter()
+            .find(|sql| sql.starts_with("CREATE TABLE IF NOT EXISTS observability.logs"))
+            .expect("logs CREATE TABLE migration");
+        assert!(log_block_columns_enabled(fresh_schema));
+
+        let engine = "MergeTree PARTITION BY TimestampDate SETTINGS index_granularity = 8192";
+        assert!(!log_block_columns_enabled(engine));
+        assert!(!log_block_columns_enabled(&format!(
+            "{engine}, enable_block_number_column = 1"
+        )));
+        assert!(!log_block_columns_enabled(&format!(
+            "{engine}, enable_block_number_column = 1, enable_block_offset_column = 0"
+        )));
+        // Current ClickHouse patches reject the ALTER, so no install may run it blindly.
+        assert!(!MIGRATIONS.contains(&LOG_BLOCK_COLUMNS_DDL));
     }
 
     #[test]
