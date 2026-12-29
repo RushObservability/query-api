@@ -418,6 +418,63 @@ async fn check_trace_funnels(
         .context("drop-off entry span missing from trace")?;
     assert_eq!(entry["http_path"], "/charge");
     assert_eq!(entry["http_status_code"], 402);
+    let trace_path = format!("/{id}/traces");
+    let step_query = &result["step_query"];
+    // The entry span orders each list, including tied timestamps across pages.
+    let declined_id = declined["trace_id"].as_str().unwrap();
+    for (step, expected) in [
+        (
+            1usize,
+            vec![
+                "reversed",
+                "unrelated",
+                "retry",
+                "skipped",
+                "late-response",
+                "child",
+                declined_id,
+                "collision",
+            ],
+        ),
+        (2, vec!["retry", "late-response", "child", declined_id]),
+        (3, vec!["retry", "child"]),
+    ] {
+        let mut ids = Vec::new();
+        let mut next = Value::Null;
+        loop {
+            let page = post(&trace_path)
+                .json(&json!({"query":step_query,"step":step,"limit":3,"cursor":next}))
+                .send()
+                .await?
+                .error_for_status()?
+                .json::<Value>()
+                .await?;
+            let rows = page["rows"].as_array().unwrap();
+            assert!(!rows.is_empty() && rows.len() <= 3);
+            ids.extend(
+                rows.iter()
+                    .map(|row| row["trace_id"].as_str().unwrap().to_owned()),
+            );
+            assert!(ids.len() <= expected.len());
+            next = page["next_cursor"].clone();
+            if next.is_null() {
+                break;
+            }
+        }
+        assert_eq!(ids.len() as u64, result["steps"][step - 1]["count"]);
+        assert_eq!(ids, expected);
+    }
+    for body in [
+        json!({"query":step_query,"step":0}),
+        json!({"query":step_query,"step":4}),
+        // A drop-off cursor is invalid even for the same step and time window.
+        json!({"query":step_query,"step":3,"cursor":cursor}),
+    ] {
+        assert_eq!(
+            post(&trace_path).json(&body).send().await?.status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
     for body in [
         json!({"query":query,"step":1}),
         json!({"query":query,"step":4}),
@@ -429,27 +486,30 @@ async fn check_trace_funnels(
             StatusCode::BAD_REQUEST
         );
     }
-    let request = json!({"query":query,"step":2});
-    assert_eq!(
-        post(&drop_path)
-            .header("x-rush-tenant", "frontend-other")
-            .json(&request)
-            .send()
-            .await?
-            .status(),
-        StatusCode::NOT_FOUND
-    );
-    assert_eq!(
-        client
-            .post(format!("{base}/api/v1/funnels{drop_path}"))
-            .header(header::ORIGIN, base)
-            .header(header::COOKIE, viewer)
-            .json(&request)
-            .send()
-            .await?
-            .status(),
-        StatusCode::FORBIDDEN
-    );
+    let lists = [(&drop_path, query), (&trace_path, step_query)];
+    for (path, query) in lists {
+        let request = json!({"query":query,"step":2});
+        assert_eq!(
+            post(path)
+                .header("x-rush-tenant", "frontend-other")
+                .json(&request)
+                .send()
+                .await?
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            client
+                .post(format!("{base}/api/v1/funnels{path}"))
+                .header(header::ORIGIN, base)
+                .header(header::COOKIE, viewer)
+                .json(&request)
+                .send()
+                .await?
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+    }
 
     let list = async || -> Result<Value> {
         Ok(client
@@ -507,10 +567,16 @@ async fn check_trace_funnels(
     assert_eq!(saved["steps"][1]["http_path_prefix"], "/check");
     assert_eq!(list().await?["funnels"], json!([saved]));
     // A report from before the edit cannot drill into a different definition.
-    assert_eq!(
-        post(&drop_path).json(&request).send().await?.status(),
-        StatusCode::CONFLICT
-    );
+    for (path, query) in lists {
+        assert_eq!(
+            post(path)
+                .json(&json!({"query":query,"step":2}))
+                .send()
+                .await?
+                .status(),
+            StatusCode::CONFLICT
+        );
+    }
     // Only the retry trace has two distinct check events.
     let repeated = run(&id).await?;
     assert_eq!(repeated["steps"][1]["count"], 1);
