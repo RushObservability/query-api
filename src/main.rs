@@ -2969,8 +2969,7 @@ async fn main() -> anyhow::Result<()> {
             anyhow::bail!("CLICKHOUSE_READ_USER must differ from CLICKHOUSE_USER");
         }
         rush_api::probe_row_policy_support(&admin_ch).await?;
-        migrations::apply_row_policies(&admin_ch, user).await?;
-        migrations::verify_row_policies(&admin_ch, &ch, user).await?;
+        migrations::enforce_row_policies(&admin_ch, &ch, user).await?;
         rush_api::verify_read_grants(&admin_ch, &ch, user).await?;
         anyhow::Ok(())
     }

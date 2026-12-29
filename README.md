@@ -280,7 +280,8 @@ Telemetry writes never wait for other replicas.
 Every minute Rush checks all replicas that answer. It creates missing databases
 and tenant row policies again. If it cannot repair a replica, it logs an error
 and continues: tenant queries still carry their own tenant filter, and the row
-policies are a second layer. Alert on these metrics, or read
+policies are a second layer. At startup, only the server that Rush connects to
+must have every policy. Alert on these metrics, or read
 `clickhouse_replication` in `/api/v1/system/diagnostics`:
 
 | Metric | Healthy value |

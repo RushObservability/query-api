@@ -109,6 +109,7 @@ async fn rush_works_on_two_replicas_and_survives_the_loss_of_one() -> anyhow::Re
     config_writes_are_visible_on_the_other_replica(&first, &second).await?;
     equal_rows_are_kept_except_repeated_telemetry(&cluster, &first).await?;
     missing_policies_are_created_again(&cluster, &first).await?;
+    startup_continues_while_a_replica_lacks_the_read_user(&cluster).await?;
     a_replica_without_databases_gets_them_back(&cluster).await?;
     writes_continue_while_a_replica_is_down(&cluster, &first).await
 }
@@ -342,6 +343,70 @@ async fn missing_policies_are_created_again(
     assert_eq!(stray.plain_tables, ["default.config_stray"]);
     create_key(first, "during-problem").await?;
     cluster.run(2, "DROP TABLE default.config_stray SYNC").await
+}
+
+/// ClickHouse does not copy users to a rebuilt replica unless they are in
+/// Keeper. The replica then refuses every policy that names the read user.
+async fn startup_continues_while_a_replica_lacks_the_read_user(
+    cluster: &Cluster,
+) -> anyhow::Result<()> {
+    let grant = format!("GRANT SELECT ON observability.* TO {READER}");
+    cluster.run(1, &grant).await?;
+    let tables = cluster
+        .server(1)
+        .query(
+            "SELECT DISTINCT table FROM system.row_policies WHERE short_name = 'tenant_isolation'",
+        )
+        .fetch_all::<String>()
+        .await?;
+    for number in [1, 2] {
+        for table in &tables {
+            let drop = format!("DROP ROW POLICY tenant_isolation ON observability.`{table}`");
+            cluster.run(number, &drop).await?;
+        }
+    }
+    cluster.run(2, &format!("DROP USER {READER}")).await?;
+
+    let enforce = |number| async move {
+        let admin = cluster.server(number);
+        let read = cluster.server(number).with_user(READER);
+        migrations::enforce_row_policies(&admin, &read, READER).await
+    };
+    enforce(1).await?;
+    assert!(
+        enforce(2).await.is_err(),
+        "the connected server must have every policy"
+    );
+    let missing = |replicas: &[replica_guard::ReplicaHealth]| {
+        let mut missing: Vec<_> = replicas
+            .iter()
+            .map(|replica| (replica.host.clone(), replica.tables_without_policy.len()))
+            .collect();
+        missing.sort();
+        missing
+    };
+    let replicas = replica_guard::check_and_repair(&cluster.server(1), Some(READER)).await?;
+    assert_eq!(
+        missing(&replicas),
+        [
+            ("replica-1".to_string(), 0),
+            ("replica-2".to_string(), tables.len())
+        ]
+    );
+
+    cluster
+        .run(
+            2,
+            &format!("CREATE USER {READER} IDENTIFIED WITH no_password"),
+        )
+        .await?;
+    cluster.run(2, &grant).await?;
+    let replicas = replica_guard::check_and_repair(&cluster.server(1), Some(READER)).await?;
+    assert_eq!(
+        missing(&replicas),
+        [("replica-1".to_string(), 0), ("replica-2".to_string(), 0)]
+    );
+    enforce(2).await
 }
 
 /// The state of a replica that was rebuilt with an empty disk.

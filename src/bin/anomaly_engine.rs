@@ -62,8 +62,7 @@ async fn main() -> anyhow::Result<()> {
         .with_password(&read_password);
 
     rush_api::probe_row_policy_support(&write_ch).await?;
-    migrations::apply_row_policies(&write_ch, &read_user).await?;
-    migrations::verify_row_policies(&write_ch, &read_ch, &read_user).await?;
+    migrations::enforce_row_policies(&write_ch, &read_ch, &read_user).await?;
     rush_api::mark_row_policy_enforced();
 
     let config_db =

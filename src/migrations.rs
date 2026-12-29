@@ -185,6 +185,8 @@ const LOG_BLOCK_COLUMNS_DDL: &str = "ALTER TABLE observability.logs MODIFY SETTI
 
 /// ClickHouse's BAD_ARGUMENTS error code.
 const BAD_ARGUMENTS: u32 = 36;
+/// ClickHouse's TIMEOUT_EXCEEDED error code.
+const TIMEOUT_EXCEEDED: u32 = 159;
 
 fn log_block_columns_enabled(engine_full: &str) -> bool {
     ["enable_block_number_column", "enable_block_offset_column"]
@@ -1099,14 +1101,47 @@ pub async fn apply_row_policies(client: &Client, read_user: &str) -> anyhow::Res
         "applying row-level security policies ({} tables)",
         tables.len()
     );
+    let mut refused = None;
     for table in &tables {
-        let create = row_policy_sql(table, read_user, false)?;
-        crate::clickhouse_ddl::execute(client, &create).await?;
-
-        let alter = row_policy_sql(table, read_user, true)?;
-        crate::clickhouse_ddl::execute(client, &alter).await?;
+        for alter in [false, true] {
+            let sql = row_policy_sql(table, read_user, alter)?;
+            match crate::clickhouse_ddl::execute(client, &sql).await {
+                // One replica can refuse a policy that the others accept. Go on,
+                // so that the others get every policy. A timeout would repeat
+                // for each table.
+                Err(error)
+                    if crate::clickhouse_ddl::replicated()
+                        && crate::clickhouse_client::error_code(&error)
+                            .is_some_and(|code| code != TIMEOUT_EXCEEDED) =>
+                {
+                    refused.get_or_insert(error);
+                }
+                result => result?,
+            }
+        }
     }
-    Ok(())
+    refused.map_or(Ok(()), |error| Err(error.into()))
+}
+
+/// Apply the row policies at startup, then verify them on the connected server.
+///
+/// On replicated ClickHouse, applying them also fails if another replica
+/// refuses, for example a rebuilt one that lacks the read user. That must not
+/// stop Rush: the verification decides, and `replica_guard` reports and repairs
+/// the other replica.
+pub async fn enforce_row_policies(
+    admin: &Client,
+    read: &Client,
+    read_user: &str,
+) -> anyhow::Result<()> {
+    match apply_row_policies(admin, read_user).await {
+        Err(error) if crate::clickhouse_ddl::replicated() => tracing::error!(
+            %error,
+            "tenant row policies could not be created on every replica"
+        ),
+        result => result?,
+    }
+    verify_row_policies(admin, read, read_user).await
 }
 
 #[derive(clickhouse::Row, serde::Deserialize)]
