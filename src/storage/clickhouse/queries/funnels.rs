@@ -1,4 +1,7 @@
 use crate::handlers::users::{require_auth, require_write};
+use crate::models::query::TimeRange;
+use crate::models::trace::SlimEvent;
+use crate::pagination::{self, CursorPosition};
 use crate::query_builder::escape_string_literal;
 use crate::timestamps::TimestampExt;
 use crate::{AppState, TenantContext};
@@ -60,10 +63,20 @@ impl FunnelRequest {
     }
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+pub struct DropOffQuery {
+    #[serde(flatten)]
+    range: TimeRange,
+    scope: String,
+}
+
 #[derive(Debug, Deserialize)]
-pub struct RunFunnelRequest {
-    pub from: String,
-    pub to: String,
+pub struct DropOffRequest {
+    query: DropOffQuery,
+    // One-based number of the first step the trace did not reach.
+    step: usize,
+    cursor: Option<String>,
+    limit: Option<usize>,
 }
 
 #[derive(Debug, Serialize)]
@@ -87,6 +100,7 @@ pub struct FunnelResultStep {
 pub struct FunnelResult {
     pub funnel_id: String,
     pub ordered: bool,
+    pub drop_off_query: DropOffQuery,
     pub steps: Vec<FunnelResultStep>,
 }
 
@@ -120,11 +134,16 @@ fn step_condition(step: &FunnelStep) -> String {
 // Each trace advances at most once per step. Keep the earliest reachable time and
 // every reachable (time, span ID) pair so tied retries don't depend on row order.
 // At equal start times only a direct parent link proves which span came first.
-fn funnel_sql(steps: &[FunnelStep], tenant_id: &str, from: i64, to: i64) -> String {
+fn progress_sql(
+    steps: &[FunnelStep],
+    tenant_id: &str,
+    from: i64,
+    to: i64,
+    include_entry: bool,
+) -> String {
     let tenant = escape_string_literal(tenant_id);
     let mut predicates = Vec::new();
     let mut candidates = Vec::new();
-    let mut counts = Vec::new();
     for (i, step) in steps.iter().enumerate() {
         let condition = step_condition(step);
         // A status describes the response, which can follow work inside this span.
@@ -138,7 +157,6 @@ fn funnel_sql(steps: &[FunnelStep], tenant_id: &str, from: i64, to: i64) -> Stri
             "opened"
         };
         candidates.push(format!("groupArrayIf({event}, step_{i})"));
-        counts.push(format!("countIf(reached >= {})", i + 1));
     }
     let any_step = (0..steps.len())
         .map(|i| format!("step_{i}"))
@@ -147,11 +165,15 @@ fn funnel_sql(steps: &[FunnelStep], tenant_id: &str, from: i64, to: i64) -> Stri
     let first = &candidates[0];
     let rest = candidates[1..].join(", ");
     let predicates = predicates.join(",\n             ");
-    let counts = counts.join(", ");
+    // Only the trace list needs the earliest matching entry span and its metadata.
+    let entry = if include_entry {
+        ", minIf((started, span_id, service_name, span_name, http_method, http_path,
+                    http_status_code, duration_ns, status), step_0) AS entry"
+    } else {
+        ""
+    };
     format!(
-        "SELECT [{counts}] AS counts
-         FROM (
-           WITH
+        "WITH
              toUnixTimestamp64Nano(timestamp) AS started,
              (started, span_id, parent_span_id) AS opened,
              (started + duration_ns, '', '') AS closed,
@@ -161,27 +183,26 @@ fn funnel_sql(steps: &[FunnelStep], tenant_id: &str, from: i64, to: i64) -> Stri
                  arrayMin(e -> e.1, valid),
                  arrayMap(e -> (e.1, e.2), valid)
              ) AS advance
-           SELECT arrayFold(
+           SELECT trace_id, arrayFold(
                (prev, candidates) -> if(empty(prev.3), prev,
                    advance(prev.1, arrayFilter(e ->
                        e.1 > prev.2 OR
                        (e.1 = prev.2 AND notEmpty(e.3) AND e.2 != e.3 AND has(prev.3, (e.1, e.3))),
                        candidates))),
                [{rest}], advance(toUInt64(0), {first})
-           ).1 AS reached
+           ).1 AS reached{entry}
            FROM spans
            PREWHERE tenant_id = '{tenant}'
              AND timestamp >= fromUnixTimestamp64Nano({from}, 'UTC')
              AND timestamp <= fromUnixTimestamp64Nano({to}, 'UTC')
            WHERE notEmpty(trace_id) AND trace_id != '00000000000000000000000000000000'
              AND ({any_step})
-           GROUP BY trace_id
-         )"
+           GROUP BY trace_id"
     )
 }
 
 fn validate_run_range(
-    req: &RunFunnelRequest,
+    req: &TimeRange,
     max_seconds: u64,
 ) -> Result<(i64, i64), (StatusCode, String)> {
     let invalid = || {
@@ -324,20 +345,27 @@ pub async fn delete_funnel(
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
-pub async fn run_funnel(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Extension(tenant): Extension<TenantContext>,
-    Path(id): Path<String>,
-    Json(req): Json<RunFunnelRequest>,
-) -> Result<impl IntoResponse, (StatusCode, String)> {
-    require_write(&state, &headers).await?;
+struct FunnelRun {
+    steps: Vec<FunnelStep>,
+    from: i64,
+    to: i64,
+    scope: String,
+}
+
+async fn load_run(
+    state: &AppState,
+    headers: &HeaderMap,
+    tenant_id: &str,
+    id: &str,
+    range: &TimeRange,
+) -> Result<FunnelRun, (StatusCode, String)> {
+    require_write(state, headers).await?;
     let max_range = crate::query_governor::active_budget()
         .map_or(30 * 86400, |budget| budget.max_time_range_secs);
-    let (from, to) = validate_run_range(&req, max_range)?;
+    let (from, to) = validate_run_range(range, max_range)?;
     let row = state
         .config_db
-        .get_funnel(&id, &tenant.tenant_id)
+        .get_funnel(id, tenant_id)
         .await
         .map_err(|e| crate::api_error::internal_legacy("funnels", e))?
         .ok_or_else(|| (StatusCode::NOT_FOUND, "funnel not found".to_string()))?;
@@ -351,7 +379,29 @@ pub async fn run_funnel(
             "invalid stored step count",
         ));
     }
-    let sql = funnel_sql(&steps, &tenant.tenant_id, from, to);
+    let scope = pagination::query_scope(tenant_id, "funnel", id, range, &[], Some(&row.2));
+    Ok(FunnelRun {
+        steps,
+        from,
+        to,
+        scope,
+    })
+}
+
+pub async fn run_funnel(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Extension(tenant): Extension<TenantContext>,
+    Path(id): Path<String>,
+    Json(req): Json<TimeRange>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let run = load_run(&state, &headers, &tenant.tenant_id, &id, &req).await?;
+    let progress = progress_sql(&run.steps, &tenant.tenant_id, run.from, run.to, false);
+    let counts = (1..=run.steps.len())
+        .map(|i| format!("countIf(reached >= {i})"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!("SELECT [{counts}] AS counts FROM ({progress})");
     let row = crate::tenant_query(&state.ch, &sql, &tenant.tenant_id)
         .fetch_one::<FunnelCounts>()
         .await
@@ -359,8 +409,84 @@ pub async fn run_funnel(
     Ok(Json(FunnelResult {
         funnel_id: id,
         ordered: true,
-        steps: result_steps(&steps, &row.counts),
+        drop_off_query: DropOffQuery {
+            range: req,
+            scope: run.scope,
+        },
+        steps: result_steps(&run.steps, &row.counts),
     }))
+}
+
+pub async fn funnel_drop_offs(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Extension(tenant): Extension<TenantContext>,
+    Path(id): Path<String>,
+    Json(req): Json<DropOffRequest>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let tenant_id = &tenant.tenant_id;
+    let run = load_run(&state, &headers, tenant_id, &id, &req.query.range).await?;
+    if run.scope != req.query.scope {
+        return Err((
+            StatusCode::CONFLICT,
+            "Funnel changed. Refresh the report and try again.".into(),
+        ));
+    }
+    if !(2..=run.steps.len()).contains(&req.step) {
+        return Err((StatusCode::BAD_REQUEST, "invalid drop-off step".into()));
+    }
+    let limit = req.limit.unwrap_or(50).clamp(1, 100);
+    let scope = format!("{}:{}", run.scope, req.step);
+    let mut before = String::new();
+    if let Some(token) = req.cursor {
+        let invalid = (
+            StatusCode::BAD_REQUEST,
+            "invalid drop-off cursor".to_string(),
+        );
+        let pos = pagination::decode(&state.config_db, &token, "funnel", &scope)
+            .map_err(|_| invalid.clone())?;
+        let [trace_id] = pos.tie.as_slice() else {
+            return Err(invalid);
+        };
+        before = format!(
+            "AND (entry.1, trace_id) < ({}, '{}')",
+            pos.timestamp_ns,
+            escape_string_literal(trace_id)
+        );
+    }
+
+    // Later steps cannot affect membership. Page *after* folding each whole trace.
+    let progress = progress_sql(&run.steps[..req.step], tenant_id, run.from, run.to, true);
+    let sql = format!(
+        "SELECT entry.1 AS timestamp, entry.3 AS service_name, entry.4 AS span_name,
+                entry.5 AS http_method, entry.6 AS http_path, entry.7 AS http_status_code,
+                entry.8 AS duration_ns, entry.9 AS status, trace_id, entry.2 AS span_id
+         FROM ({progress})
+         WHERE reached = {} {before}
+         ORDER BY entry.1 DESC, trace_id DESC LIMIT {}",
+        req.step - 1,
+        limit + 1
+    );
+    let mut rows = crate::tenant_query(&state.ch, &sql, tenant_id)
+        .fetch_all::<SlimEvent>()
+        .await
+        .map_err(|e| crate::api_error::internal_legacy("funnels", e))?;
+    let next_cursor = (rows.len() > limit).then(|| {
+        let row = &rows[limit - 1];
+        pagination::encode(
+            &state.config_db,
+            "funnel",
+            &scope,
+            CursorPosition {
+                timestamp_ns: row.timestamp,
+                tie: vec![row.trace_id.clone()],
+            },
+        )
+    });
+    rows.truncate(limit);
+    Ok(Json(
+        serde_json::json!({ "rows": rows, "next_cursor": next_cursor }),
+    ))
 }
 
 fn result_steps(steps: &[FunnelStep], step_counts: &[u64]) -> Vec<FunnelResultStep> {
@@ -405,7 +531,7 @@ mod tests {
 
     #[test]
     fn run_range_is_capped_by_the_workload_limit() {
-        let run = |from: &str, to: &str| RunFunnelRequest {
+        let run = |from: &str, to: &str| TimeRange {
             from: from.into(),
             to: to.into(),
         };
@@ -459,7 +585,7 @@ mod tests {
             min_status_code: None,
             max_status_code: None,
         };
-        let sql = funnel_sql(&[step.clone(), step], "t?'", 1, 2);
+        let sql = progress_sql(&[step.clone(), step], "t?'", 1, 2, true);
         assert!(
             !sql.contains('?'),
             "raw ? would be a bind placeholder: {sql}"

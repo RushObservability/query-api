@@ -291,8 +291,8 @@ async fn check_trace_funnels(
             ('default','retry',6,'d','','/check',0,0),
             ('default','child',2,'a','','/charge',201,5),
             ('default','child',2,'b','a','/check',0,0),
-            ('default','declined',2,'a','','/charge',402,6),
-            ('default','declined',3,'b','','/check',0,0),
+            ('default','bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',2,'a','','/charge',402,6),
+            ('default','bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',3,'b','','/check',0,0),
             ('default','late-response',2,'a','','/charge',201,8),
             ('default','late-response',3,'b','','/check',0,0),
             ('default','reversed',4,'a','','/charge',201,5),
@@ -345,7 +345,7 @@ async fn check_trace_funnels(
             .await?;
         assert_eq!(result["ordered"], true);
         assert_eq!(result["funnel_id"], id);
-        Ok(result["steps"].clone())
+        Ok(result)
     };
     let check = json!({"label":"Check","service_name":"risk","http_path_prefix":"/check"});
     let id = create(json!([
@@ -355,13 +355,102 @@ async fn check_trace_funnels(
     ])).await?;
     let result = run(&id).await?;
     assert_eq!(
-        result,
+        result["steps"],
         json!([
             {"label":"Start","count":8,"pct_of_first":100.0,"pct_of_prev":100.0,"drop_off":0},
             {"label":"Check","count":4,"pct_of_first":50.0,"pct_of_prev":50.0,"drop_off":4},
             {"label":"Approved","count":2,"pct_of_first":25.0,"pct_of_prev":50.0,"drop_off":2}
         ])
     );
+    let query = &result["drop_off_query"];
+    let drop_path = format!("/{id}/drop-offs");
+    let lost = async |step: usize, cursor: &Value, limit: usize| -> Result<Value> {
+        Ok(post(&drop_path)
+            .json(&json!({"query":query,"step":step,"cursor":cursor,"limit":limit}))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?)
+    };
+    let missed_check = lost(2, &Value::Null, 50).await?;
+    let rows = missed_check["rows"].as_array().unwrap();
+    assert_eq!(rows.len() as u64, result["steps"][1]["drop_off"]);
+    assert_eq!(
+        rows.iter()
+            .map(|row| row["trace_id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["reversed", "unrelated", "skipped", "collision"]
+    );
+    assert!(missed_check["next_cursor"].is_null());
+
+    // Both entries start at the same nanosecond. One response ends outside the window.
+    let first = lost(3, &Value::Null, 1).await?;
+    assert_eq!(first["rows"][0]["trace_id"], "late-response");
+    let cursor = &first["next_cursor"];
+    assert!(cursor.is_string());
+    let second = lost(3, cursor, 1).await?;
+    assert!(second["next_cursor"].is_null());
+    let declined = &second["rows"][0];
+    assert_eq!(declined["trace_id"], "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+    assert_eq!(declined["service_name"], "payments");
+    assert_eq!(declined["http_status_code"], 402);
+    assert_eq!(declined["http_path"], "/charge");
+    let trace = client
+        .get(format!(
+            "{base}/api/v1/traces/{}",
+            declined["trace_id"].as_str().unwrap()
+        ))
+        .header(header::COOKIE, admin)
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<Value>()
+        .await?;
+    assert_eq!(trace["trace_id"], declined["trace_id"]);
+    assert_eq!(trace["span_count"], 2);
+    // The trace has two independent roots, which can arrive in either order.
+    let entry = trace["spans"]
+        .as_array()
+        .context("missing trace spans")?
+        .iter()
+        .find(|span| span["span_id"] == declined["span_id"])
+        .context("drop-off entry span missing from trace")?;
+    assert_eq!(entry["http_path"], "/charge");
+    assert_eq!(entry["http_status_code"], 402);
+    for body in [
+        json!({"query":query,"step":1}),
+        json!({"query":query,"step":4}),
+        json!({"query":query,"step":2,"cursor":cursor}),
+        json!({"query":query,"step":3,"cursor":"bad"}),
+    ] {
+        assert_eq!(
+            post(&drop_path).json(&body).send().await?.status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    let request = json!({"query":query,"step":2});
+    assert_eq!(
+        post(&drop_path)
+            .header("x-rush-tenant", "frontend-other")
+            .json(&request)
+            .send()
+            .await?
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        client
+            .post(format!("{base}/api/v1/funnels{drop_path}"))
+            .header(header::ORIGIN, base)
+            .header(header::COOKIE, viewer)
+            .json(&request)
+            .send()
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
     let list = async || -> Result<Value> {
         Ok(client
             .get(format!("{base}/api/v1/funnels"))
@@ -417,14 +506,19 @@ async fn check_trace_funnels(
     assert_eq!(saved["name"], "Retry");
     assert_eq!(saved["steps"][1]["http_path_prefix"], "/check");
     assert_eq!(list().await?["funnels"], json!([saved]));
+    // A report from before the edit cannot drill into a different definition.
+    assert_eq!(
+        post(&drop_path).json(&request).send().await?.status(),
+        StatusCode::CONFLICT
+    );
     // Only the retry trace has two distinct check events.
     let repeated = run(&id).await?;
-    assert_eq!(repeated[1]["count"], 1);
+    assert_eq!(repeated["steps"][1]["count"], 1);
     let empty_id = create(json!([{"label":"Missing","service_name":"absent"}, check])).await?;
     let empty = run(&empty_id).await?;
-    assert_eq!(empty[0]["count"], 0);
-    assert_eq!(empty[1]["count"], 0);
-    assert_eq!(empty[1]["pct_of_first"], 0.0);
+    assert_eq!(empty["steps"][0]["count"], 0);
+    assert_eq!(empty["steps"][1]["count"], 0);
+    assert_eq!(empty["steps"][1]["pct_of_first"], 0.0);
     Ok(())
 }
 

@@ -953,7 +953,8 @@ fn query_workload_for_request(req: &Request) -> Option<WorkloadClass> {
         || path == "/api/v1/monitors/forecast/series"
         || path == "/api/v1/monitors/autocomplete"
         || path.starts_with("/api/v1/detection/rules/") && path.ends_with("/test")
-        || path.starts_with("/api/v1/funnels/") && path.ends_with("/run")
+        || path.starts_with("/api/v1/funnels/")
+            && (path.ends_with("/run") || path.ends_with("/drop-offs"))
         || path == "/api/v1/insights"
         || path == "/api/v1/usage"
         || path.starts_with("/api/v1/usage/cardinality/")
@@ -3869,6 +3870,10 @@ async fn main() -> anyhow::Result<()> {
             "/api/v1/funnels/{id}/run",
             post(handlers::funnels::run_funnel),
         )
+        .route(
+            "/api/v1/funnels/{id}/drop-offs",
+            post(handlers::funnels::funnel_drop_offs),
+        )
         // Maintenance Windows
         .route(
             "/api/v1/maintenance-windows",
@@ -5277,6 +5282,7 @@ mod tenant_auth_tests {
     fn telemetry_reads_outside_the_query_prefixes_are_admitted() {
         for (method, path) in [
             (Method::POST, "/api/v1/funnels/f-1/run"),
+            (Method::POST, "/api/v1/funnels/f-1/drop-offs"),
             (Method::POST, "/api/v1/detection/rules/r-1/test"),
             (Method::GET, "/api/v1/insights"),
             (Method::GET, "/api/v1/usage"),
