@@ -1162,36 +1162,50 @@ impl AuditLogger {
         self.persist(ev).await;
     }
 
+    /// Persist an admission event before a privileged mutation begins.
+    /// The caller must reject the mutation if the local outbox cannot confirm it.
+    pub async fn log_required(&self, ev: AuditEvent) -> anyhow::Result<()> {
+        self.persist_required(ev).await
+    }
+
     async fn persist(&self, ev: AuditEvent) {
+        let _ = self.persist_required(ev).await;
+    }
+
+    async fn persist_required(&self, ev: AuditEvent) -> anyhow::Result<()> {
         let Ok(permit) = self.persist_slots.clone().acquire_owned().await else {
             self.mark_unconfirmed();
             tracing::error!("audit persistence queue closed before write");
-            return;
+            anyhow::bail!("audit persistence queue closed before write");
         };
         let logger = self.clone();
         let runtime = tokio::runtime::Handle::current();
         // One blocking persistence job per logger. Once accepted it retains
         // its permit and finishes the fsync + chain advance if the caller is
         // cancelled. No synchronous filesystem work runs on a runtime worker.
-        if let Err(error) = tokio::task::spawn_blocking(move || {
+        match tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            runtime.block_on(logger.log_locally(ev));
+            runtime.block_on(logger.log_locally(ev))
         })
         .await
         {
-            self.mark_unconfirmed();
-            tracing::error!(%error, "audit persistence worker failed");
+            Ok(result) => result,
+            Err(error) => {
+                self.mark_unconfirmed();
+                tracing::error!(%error, "audit persistence worker failed");
+                Err(error.into())
+            }
         }
     }
 
-    async fn log_locally(&self, ev: AuditEvent) {
+    async fn log_locally(&self, ev: AuditEvent) -> anyhow::Result<()> {
         let mut state = self.state.lock().await;
         let _spool_lock = match lock_spool_directory(&self.spool_dir).await {
             Ok(lock) => lock,
             Err(error) => {
                 self.mark_unconfirmed();
                 tracing::error!(%error, "audit outbox lock failed");
-                return;
+                return Err(error);
             }
         };
         let seq = state.last_seq + 1;
@@ -1234,7 +1248,7 @@ impl AuditLogger {
         if let Err(error) = self.persist_spool_row(&row) {
             self.mark_unconfirmed();
             tracing::error!(%error, seq, "audit outbox persistence failed; event durability unconfirmed");
-            return;
+            return Err(error);
         }
         // The chain advances after durable local persistence, not after remote
         // delivery. Every later event therefore remains ordered during a CH outage.
@@ -1243,6 +1257,7 @@ impl AuditLogger {
         state.key_id = self.current_key_id.clone();
 
         self.replay_wakeup.notify_one();
+        Ok(())
     }
 
     fn persist_spool_row(&self, row: &AuditRow) -> anyhow::Result<()> {
@@ -1805,6 +1820,14 @@ mod tests {
             "durable row is retryable"
         );
 
+        logger
+            .log_required(AuditEvent::new("test.intent", "system"))
+            .await
+            .unwrap();
+        let files = pending_files(&path).unwrap();
+        assert_eq!(files.len(), 2);
+        assert_eq!(read_spool_row(&files[1]).unwrap().0.action, "test.intent");
+
         fs::remove_dir_all(path).unwrap();
     }
 
@@ -1846,6 +1869,13 @@ mod tests {
         assert!(!logger.health().ready);
         assert_eq!(logger.health().write_failures, 1);
         assert_eq!(logger.health().unconfirmed_events, 1);
+        assert!(
+            logger
+                .log_required(AuditEvent::new("test.intent", "system"))
+                .await
+                .is_err()
+        );
+        assert!(pending_files(&path).unwrap().is_empty());
         logger.retry_pending().await.unwrap();
         assert!(
             !logger.health().ready,

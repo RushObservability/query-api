@@ -2140,6 +2140,91 @@ fn should_audit_route_denial(signal: Option<&str>) -> bool {
     signal.is_none() || signal == Some("collector")
 }
 
+/// Keep telemetry and high-volume read POSTs off the durable mutation path.
+/// New state-changing routes are admitted only after an audit intent is fsynced.
+fn requires_durable_audit_intent(method: &Method, path: &str) -> bool {
+    if !is_state_changing_method(method)
+        || ingest_signal_for_route(method, path).is_some()
+        || matches!(
+            path,
+            "/shutdown"
+                | "/api/v1/frontend/telemetry"
+                | "/api/v1/security/csp-report"
+                | "/api/v1/kubernetes/access-events/ingest"
+                | "/api/v1/kubernetes/session-chunks/ingest"
+        )
+    {
+        return false;
+    }
+    if *method != Method::POST || path.ends_with("/export") {
+        return true;
+    }
+    !matches!(
+        path,
+        "/api/v1/query"
+            | "/api/v1/query/execute"
+            | "/api/v1/query/count"
+            | "/api/v1/query/group"
+            | "/api/v1/query/timeseries"
+            | "/api/v1/query/metric-previews"
+            | "/api/v1/query/scatter"
+            | "/api/v1/logs"
+            | "/api/v1/logs/suggest"
+            | "/api/v1/logs/detail"
+            | "/api/v1/logs/context"
+            | "/api/v1/logs/count"
+            | "/api/v1/logs/histogram"
+            | "/api/v1/logs/group"
+            | "/api/v1/logs/patterns"
+            | "/api/v1/explore/search"
+            | "/api/v1/explore/diagnose"
+            | "/prom/api/v1/query"
+            | "/prom/api/v1/query_range"
+            | "/prom/api/v1/series"
+            | "/prom/api/v1/labels"
+            | "/api/v1/rum/analytics/batch"
+            | "/api/v1/rum/analytics/overview"
+            | "/api/v1/rum/analytics/breakdown"
+            | "/api/v1/traces/sampling-preview"
+            | "/api/v1/bubbleup"
+            | "/api/v1/internal/sre/context"
+            | "/api/v1/parse-query"
+            | "/api/v1/parse-promql"
+            | "/api/v1/stats"
+            | "/api/v1/rum/query"
+            | "/api/v1/rum/vitals"
+            | "/api/v1/rum/pages"
+            | "/api/v1/rum/overview"
+            | "/api/v1/rum/errors"
+            | "/api/v1/rum/sessions"
+            | "/api/v1/rum/summary"
+            | "/api/v1/rum/page-backend"
+            | "/api/v1/rum/heatmap"
+    )
+}
+
+async fn audit_mutation_intent_middleware(
+    State(state): State<AppState>,
+    matched: Option<axum::extract::MatchedPath>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if let (Some(route), Some(identity)) = (matched, req.extensions().get::<RequestIdentity>())
+        && identity.authenticated
+        && requires_durable_audit_intent(req.method(), req.uri().path())
+    {
+        let event = rush_api::audit::AuditEvent::for_request("request.mutation_intent", identity)
+            .resource("http_route", route.as_str())
+            .outcome("attempt")
+            .metadata(serde_json::json!({ "method": req.method().as_str() }).to_string())
+            .context(rush_api::audit::actor_context_from_headers(req.headers()));
+        if state.audit.log_required(event).await.is_err() {
+            return (StatusCode::SERVICE_UNAVAILABLE, "audit outbox unavailable").into_response();
+        }
+    }
+    next.run(req).await
+}
+
 async fn audit_api_key_denial(
     state: &AppState,
     headers: &axum::http::HeaderMap,
@@ -4574,6 +4659,10 @@ async fn main() -> anyhow::Result<()> {
             state.clone(),
             rush_api::dashboard_cache::middleware,
         ))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            audit_mutation_intent_middleware,
+        ))
         // The outer tenant middleware resolves credentials and rewrites
         // `/t/{tenant}` before routing. Enforce the resulting tenant policy here
         // so the CORS/security/metrics layers below still wrap rejected requests.
@@ -5012,9 +5101,9 @@ mod tenant_auth_tests {
         ingest_signal_for_route, internal_sre_route_allowed, is_explain_collector_route,
         is_state_changing_method, key_origin_allowed, presented_key_resolution,
         query_workload_for_request, request_log_path, request_origin_allowed_with_policy,
-        requires_csrf_origin, rum_key_route_denial, rum_only_query_key, rum_query_api_key,
-        run_query_policy, should_audit_rejected_key, should_audit_route_denial,
-        should_reject_for_tenant_auth, should_reject_interactive_llm,
+        requires_csrf_origin, requires_durable_audit_intent, rum_key_route_denial,
+        rum_only_query_key, rum_query_api_key, run_query_policy, should_audit_rejected_key,
+        should_audit_route_denial, should_reject_for_tenant_auth, should_reject_interactive_llm,
         trust_forwarded_origin_headers, validate_request_time_range,
     };
     use axum::body::Body;
@@ -6658,6 +6747,47 @@ mod tenant_auth_tests {
         assert!(should_audit_rejected_key(&prefix));
         assert!(!should_audit_rejected_key(&prefix));
         assert!(should_audit_rejected_key(&format!("{prefix}x")));
+    }
+
+    #[test]
+    fn durable_audit_intent_covers_mutations_without_touching_ingest_or_query_reads() {
+        for path in [
+            "/api/v1/users",
+            "/api/v1/api-keys",
+            "/api/v1/dashboards",
+            "/api/v1/notebooks",
+            "/api/v1/internal/repository-access-audit",
+            "/api/v1/logs/export",
+            "/api/v1/auth/activity",
+            "/api/v1/investigate",
+        ] {
+            assert!(requires_durable_audit_intent(&Method::POST, path), "{path}");
+        }
+        assert!(requires_durable_audit_intent(
+            &Method::PUT,
+            "/api/v1/users/123"
+        ));
+        assert!(requires_durable_audit_intent(
+            &Method::POST,
+            "/api/v1/query/saved"
+        ));
+        for path in [
+            "/v1/logs",
+            "/api/v1/rum/ingest",
+            "/api/v1/frontend/telemetry",
+            "/api/v1/query",
+            "/api/v1/logs",
+            "/prom/api/v1/query",
+        ] {
+            assert!(
+                !requires_durable_audit_intent(&Method::POST, path),
+                "{path}"
+            );
+        }
+        assert!(!requires_durable_audit_intent(
+            &Method::GET,
+            "/api/v1/users"
+        ));
     }
 
     #[test]
