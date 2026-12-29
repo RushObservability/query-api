@@ -103,8 +103,7 @@ impl From<Monitor> for MonitorResponse {
             no_data_timeframe: m.no_data_timeframe,
             auto_resolve_hours: m.auto_resolve_hours,
             message: m.message,
-            notification_channels: serde_json::from_str(&m.notification_channels)
-                .unwrap_or(serde_json::json!([])),
+            notification_channels: super::notification_channels(&m.notification_channels),
             renotify_interval: m.renotify_interval,
             tags: serde_json::from_str(&m.tags).unwrap_or(serde_json::json!([])),
             priority: m.priority,

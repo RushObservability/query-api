@@ -232,7 +232,9 @@ pub async fn get(
         read_views(&state, &setting_key(&tenant.tenant_id)).await?,
         ViewScope::Tenant,
     );
-    if super::auth::extract_session_cookie(&headers).is_some() {
+    if !crate::request_auth::is_guest_read()
+        && super::auth::extract_session_cookie(&headers).is_some()
+    {
         let caller = super::users::require_auth(&state, &headers).await?;
         let key = scoped_setting_key(&tenant.tenant_id, ViewScope::Personal, Some(&caller.0))?;
         views.extend(visible_views(

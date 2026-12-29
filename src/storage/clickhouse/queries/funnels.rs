@@ -239,7 +239,9 @@ pub async fn list_funnels(
     headers: HeaderMap,
     Extension(tenant): Extension<TenantContext>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
-    require_auth(&state, &headers).await?;
+    if !crate::request_auth::is_guest_read() {
+        require_auth(&state, &headers).await?;
+    }
     let rows = state
         .config_db
         .list_funnels(&tenant.tenant_id)

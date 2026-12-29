@@ -70,6 +70,20 @@ pub fn notebook_principal() -> Option<SessionUser> {
 
 tokio::task_local! {
     static REQUEST_SESSION_CACHE: RefCell<RequestSessionCache>;
+    static GUEST_READ: String;
+}
+
+/// Only the tenant middleware can authorize an anonymous read of a matched route.
+pub async fn with_guest_read<F: Future>(tenant: String, future: F) -> F::Output {
+    GUEST_READ.scope(tenant, future).await
+}
+
+pub(crate) fn guest_tenant() -> Option<String> {
+    GUEST_READ.try_with(Clone::clone).ok()
+}
+
+pub(crate) fn is_guest_read() -> bool {
+    GUEST_READ.try_with(|_| ()).is_ok()
 }
 
 /// Run one HTTP request with an empty authorization reuse scope.

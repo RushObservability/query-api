@@ -1711,6 +1711,88 @@ where
     }
 }
 
+// Match the router's template, never a user-controlled path prefix. Only these
+// POSTs are read operations. New routes are private until explicitly reviewed.
+fn guest_read_route(method: &Method, route: &str) -> bool {
+    let Some(path) = route.strip_prefix("/api/v1/") else {
+        return matches!(*method, Method::GET | Method::POST)
+            && matches!(
+                route,
+                "/prom/api/v1/query"
+                    | "/prom/api/v1/query_range"
+                    | "/prom/api/v1/series"
+                    | "/prom/api/v1/labels"
+                    | "/prom/api/v1/label/{name}/values"
+            );
+    };
+    match *method {
+        Method::GET => matches!(
+            path,
+            "features"
+                | "dashboards"
+                | "dashboards/{id}"
+                | "monitors"
+                | "monitors/{id}"
+                | "monitors/{id}/events"
+                | "monitors/{id}/preview"
+                | "anomaly-rules"
+                | "anomaly-rules/{id}"
+                | "anomaly-events"
+                | "anomaly-events/{event_id}"
+                | "anomaly-events/{event_id}/correlations"
+                | "slos"
+                | "slos/{id}"
+                | "slos/{id}/events"
+                | "notebooks"
+                | "notebooks/{id}"
+                | "deploys"
+                | "traces/{trace_id}"
+                | "settings/log-views"
+                | "suggest/{field}"
+                | "query/schema"
+                | "services"
+                | "services/graph"
+                | "services/signals"
+                | "services/overview"
+                | "services/time-breakdown"
+                | "services/tag-breakdown"
+                | "services/time-breakdown/timeseries"
+                | "services/latency-histogram"
+                | "services/endpoints"
+                | "services/errors"
+                | "funnels"
+                | "profiles"
+                | "profiles/series"
+                | "rum/apps"
+                | "telemetry-quality"
+                | "noise-waste"
+        ),
+        Method::POST => matches!(
+            path,
+            "explore/search"
+                | "anomaly-events/{event_id}/evidence"
+                | "query"
+                | "query/execute"
+                | "query/count"
+                | "query/group"
+                | "query/timeseries"
+                | "query/metric-previews"
+                | "query/scatter"
+                | "bubbleup"
+                | "logs"
+                | "logs/suggest"
+                | "logs/detail"
+                | "logs/context"
+                | "logs/count"
+                | "logs/histogram"
+                | "logs/group"
+                | "logs/patterns"
+                | "rum/query"
+        ),
+        _ => false,
+    }
+}
+
 fn should_reject_for_tenant_auth(
     method: &axum::http::Method,
     path: &str,
@@ -2243,6 +2325,19 @@ async fn enforce_tenant_auth_middleware(
         _ => {}
     }
 
+    // Session discovery can start without a tenant, even when default is disabled
+    // or private. Never turn a denied user or rejected key into a guest.
+    if resolution.credential == CredentialKind::Anonymous
+        && method == Method::GET
+        && path == "/api/v1/auth/me"
+    {
+        let requested = (req.headers().contains_key("x-rush-tenant") || tenant_id != "default")
+            .then_some(tenant_id.as_str());
+        return handlers::auth::guest_me(&state, requested)
+            .await
+            .into_response();
+    }
+
     if should_reject_frontend_telemetry(&method, &path, &resolution.credential) {
         // This narrow telemetry path deliberately rejects unauthenticated users
         // even when a tenant allows anonymous queries. No generic ingest grant.
@@ -2501,6 +2596,33 @@ async fn enforce_tenant_auth_middleware(
                 )
                     .into_response();
             }
+        }
+    }
+
+    // An explicit UI guest grant never changes ingest, key, or session policy.
+    if resolution.credential == CredentialKind::Anonymous && ingest_signal.is_none() {
+        let access = match handlers::settings::GuestAccess::load(&state).await {
+            Ok(access) => access,
+            Err(_) => {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "guest access policy unavailable",
+                )
+                    .into_response();
+            }
+        };
+        if access.enabled {
+            if !access.allows(&tenant_id) {
+                return (StatusCode::UNAUTHORIZED, "Sign in to access this tenant").into_response();
+            }
+            let allowed = req
+                .extensions()
+                .get::<axum::extract::MatchedPath>()
+                .is_some_and(|route| guest_read_route(&method, route.as_str()));
+            if !allowed {
+                return (StatusCode::FORBIDDEN, "Sign in to access this resource").into_response();
+            }
+            return rush_api::request_auth::with_guest_read(tenant_id, next.run(req)).await;
         }
     }
 
@@ -3920,6 +4042,10 @@ async fn main() -> anyhow::Result<()> {
                 .delete(handlers::monitors::delete_monitor),
         )
         .route(
+            "/api/v1/monitors/{id}/preview",
+            get(handlers::monitors::saved_monitor_preview),
+        )
+        .route(
             "/api/v1/monitors/{id}/events",
             get(handlers::monitors::list_monitor_events),
         )
@@ -4056,6 +4182,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/v1/license", get(handlers::license::get_license))
         // Global Explore defaults (admin-only setters, read through /features).
         .route("/api/v1/settings/explore-default", put(handlers::settings::set_explore_default))
+        .route("/api/v1/settings/guest-access", get(handlers::settings::get_guest_access).put(handlers::settings::set_guest_access))
         .route("/api/v1/settings/export-max-rows", put(handlers::settings::set_export_max_rows))
         .route(
             "/api/v1/settings/query-limits",
@@ -5997,6 +6124,35 @@ mod tenant_auth_tests {
         // Other routes keep reading start/end as seconds.
         let mut prom = range("/prom/api/v1/query_range", "1785003600000000");
         assert!(validate_request_time_range(&mut prom, 3600).await.is_err());
+    }
+
+    #[test]
+    fn guest_access_only_allows_explicit_reads() {
+        for (method, path) in [
+            (Method::GET, "/api/v1/dashboards/{id}"),
+            (Method::GET, "/api/v1/monitors/{id}/preview"),
+            (Method::POST, "/api/v1/anomaly-events/{event_id}/evidence"),
+            (Method::POST, "/api/v1/explore/search"),
+            (Method::POST, "/api/v1/logs"),
+            (Method::GET, "/prom/api/v1/query_range"),
+        ] {
+            assert!(super::guest_read_route(&method, path));
+        }
+        for (method, path) in [
+            (Method::POST, "/api/v1/dashboards"),
+            (Method::POST, "/api/v1/monitors/preview"),
+            (Method::PUT, "/api/v1/slos/{id}/maintenance-exclusions"),
+            (Method::GET, "/api/v1/channels"),
+            (Method::DELETE, "/api/v1/notebooks/{id}"),
+            (Method::PUT, "/api/v1/notebooks/{id}/cells/{cell_id}"),
+            (Method::DELETE, "/api/v1/dashboards/{id}"),
+            (Method::GET, "/api/v1/dashboards/{id}/versions"),
+            (Method::GET, "/api/v1/settings"),
+            (Method::POST, "/api/v1/logs/export"),
+            (Method::GET, "/api/v1/new-endpoint"),
+        ] {
+            assert!(!super::guest_read_route(&method, path));
+        }
     }
 
     #[test]

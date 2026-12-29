@@ -734,10 +734,49 @@ pub async fn logout(
     Ok((resp_headers, Json(serde_json::json!({ "ok": true }))))
 }
 
+/// Only names and signal flags are needed to browse. Keep the full tenant
+/// directory, IDs and authentication policies behind sign-in.
+pub async fn guest_me(
+    state: &AppState,
+    requested: Option<&str>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let access = super::settings::GuestAccess::load(state).await?;
+    let denied = || (StatusCode::UNAUTHORIZED, "not authenticated".to_string());
+    if !access.enabled || requested.is_some_and(|name| !access.allows(name)) {
+        return Err(denied());
+    }
+    let rows = state
+        .config_db
+        .list_tenants_with_policies()
+        .await
+        .map_err(|error| crate::api_error::internal_legacy("guest_access.directory", error))?;
+    let tenants: Vec<_> = rows
+        .into_iter()
+        .filter(|row| {
+            row.enabled
+                && !row.id.eq_ignore_ascii_case(crate::audit::AUDIT_TENANT)
+                && access.allows(&row.name)
+        })
+        .map(|row| {
+            serde_json::json!({
+                "name": row.name,
+                "signals": super::tenants::SignalFlags::from_disabled(&row.disabled_signals),
+            })
+        })
+        .collect();
+    if tenants.is_empty()
+        || requested.is_some_and(|name| !tenants.iter().any(|t| t["name"] == name))
+    {
+        return Err(denied());
+    }
+    Ok(Json(
+        serde_json::json!({"user": null, "guest": true, "tenants": tenants}),
+    ))
+}
+
 /// GET /api/v1/auth/me
 ///
-/// Returns the current user's info based on the `rush_session` cookie,
-/// or 401 if not authenticated.
+/// Returns the current user's info based on the `rush_session` cookie or 401.
 pub async fn me(
     State(state): State<AppState>,
     headers: HeaderMap,
