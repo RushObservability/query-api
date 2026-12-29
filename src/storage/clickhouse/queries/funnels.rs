@@ -20,9 +20,44 @@ pub struct FunnelStep {
 }
 
 #[derive(Debug, Deserialize)]
-pub struct CreateFunnelRequest {
+pub struct FunnelRequest {
     pub name: String,
     pub steps: Vec<FunnelStep>,
+}
+
+impl FunnelRequest {
+    fn validated_steps_json(&self) -> Result<String, (StatusCode, String)> {
+        if self.name.trim().is_empty() {
+            return Err((StatusCode::BAD_REQUEST, "name required".to_string()));
+        }
+        if self.name.len() > 255 {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "name must not exceed 255 characters".to_string(),
+            ));
+        }
+        if self.steps.len() < 2 {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "funnel requires at least 2 steps".to_string(),
+            ));
+        }
+        if self.steps.len() > 10 {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "funnel supports at most 10 steps".to_string(),
+            ));
+        }
+        if self.steps.iter().any(|step| {
+            matches!((step.min_status_code, step.max_status_code), (Some(min), Some(max)) if min > max)
+        }) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "minimum status cannot exceed maximum status".to_string(),
+            ));
+        }
+        serde_json::to_string(&self.steps).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -193,32 +228,10 @@ pub async fn create_funnel(
     State(state): State<AppState>,
     Extension(tenant): Extension<TenantContext>,
     headers: HeaderMap,
-    Json(req): Json<CreateFunnelRequest>,
+    Json(req): Json<FunnelRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
     let caller = require_write(&state, &headers).await?;
-    if req.name.trim().is_empty() {
-        return Err((StatusCode::BAD_REQUEST, "name required".to_string()));
-    }
-    if req.name.len() > 255 {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "name must not exceed 255 characters".to_string(),
-        ));
-    }
-    if req.steps.len() < 2 {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "funnel requires at least 2 steps".to_string(),
-        ));
-    }
-    if req.steps.len() > 10 {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "funnel supports at most 10 steps".to_string(),
-        ));
-    }
-    let steps_json =
-        serde_json::to_string(&req.steps).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let steps_json = req.validated_steps_json()?;
     let id = uuid::Uuid::new_v4().to_string();
     state
         .config_db
@@ -243,6 +256,43 @@ pub async fn create_funnel(
         StatusCode::CREATED,
         Json(serde_json::json!({ "id": id, "ok": true })),
     ))
+}
+
+pub async fn update_funnel(
+    State(state): State<AppState>,
+    Extension(tenant): Extension<TenantContext>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<FunnelRequest>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let caller = require_write(&state, &headers).await?;
+    let steps_json = req.validated_steps_json()?;
+    let created_at = state
+        .config_db
+        .update_funnel(&id, &tenant.tenant_id, &req.name, &steps_json)
+        .await
+        .map_err(|e| crate::api_error::internal_legacy("funnels", e))?
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "funnel not found".to_string()))?;
+    state
+        .audit
+        .log(
+            crate::audit::AuditEvent::new("funnel.update", "user")
+                .actor(caller.0.clone(), caller.1.clone())
+                .tenant(tenant.tenant_id.clone())
+                .resource("funnel", id.clone())
+                .outcome("success")
+                .changes(
+                    serde_json::json!({ "name": req.name, "steps": req.steps.len() }).to_string(),
+                )
+                .context(crate::audit::actor_context_from_headers(&headers)),
+        )
+        .await;
+    Ok(Json(FunnelResponse {
+        id,
+        name: req.name,
+        steps: req.steps,
+        created_at,
+    }))
 }
 
 pub async fn delete_funnel(
@@ -377,7 +427,7 @@ mod tests {
     }
 
     #[test]
-    fn funnel_create_and_delete_write_audit_events() {
+    fn funnel_mutations_write_audit_events() {
         let source = include_str!("funnels.rs");
         let handler = |name: &str| {
             source
@@ -391,6 +441,9 @@ mod tests {
         };
         let create = handler("create_funnel");
         assert!(create.contains("AuditEvent::new(\"funnel.create\", \"user\")"));
+        let update = handler("update_funnel");
+        assert!(update.contains("AuditEvent::new(\"funnel.update\", \"user\")"));
+        assert!(update.find("funnel not found").unwrap() < update.find("funnel.update").unwrap());
         let delete = handler("delete_funnel");
         assert!(delete.contains("AuditEvent::new(\"funnel.delete\", \"user\")"));
         // Only a delete that removed a funnel is audited as a success.
