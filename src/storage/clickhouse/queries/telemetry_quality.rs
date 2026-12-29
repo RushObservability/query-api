@@ -20,7 +20,8 @@ use crate::instrumentation_score::{
 use crate::query_builder::escape_string_literal;
 use crate::{AppState, TenantContext};
 
-const SAMPLE_LIMIT: usize = 1_000;
+pub(crate) const SAMPLE_LIMIT: usize = 1_000;
+const MAX_SAMPLE_SPLITS: usize = 8;
 const MAX_FINDINGS: usize = 200;
 const MAX_SERVICES: usize = 500;
 const SOURCES: [&str; 7] = [
@@ -406,12 +407,62 @@ fn sample_sql(table: &str, tenant: &str, from: OffsetDateTime, to: OffsetDateTim
     )
 }
 
-async fn read_sample(
+pub(crate) async fn read_sample<T: clickhouse::RowOwned + clickhouse::RowRead>(
     client: &clickhouse::Client,
-    sql: &str,
+    table: &str,
     tenant: &str,
-) -> Result<Vec<Sample>, clickhouse::error::Error> {
-    read_bounded::<Sample>(client, sql, tenant).await
+    from: OffsetDateTime,
+    to: OffsetDateTime,
+    sql: fn(&str, &str, OffsetDateTime, OffsetDateTime) -> String,
+) -> Result<Vec<T>, clickhouse::error::Error> {
+    let sample = sample_windows(from, to, |start, end| {
+        let query = sql(table, tenant, start, end);
+        async move { read_bounded(client, &query, tenant).await }
+    });
+    tokio::time::timeout(Duration::from_secs(3), sample)
+        .await
+        .map_err(|_| clickhouse::error::Error::TimedOut)?
+}
+
+async fn sample_windows<T, F>(
+    from: OffsetDateTime,
+    to: OffsetDateTime,
+    mut read: impl FnMut(OffsetDateTime, OffsetDateTime) -> F,
+) -> Result<Vec<T>, clickhouse::error::Error>
+where
+    F: Future<Output = Result<Vec<T>, clickhouse::error::Error>>,
+{
+    use clickhouse::error::Error;
+
+    // ClickHouse can reject the estimated range before LIMIT takes effect.
+    let mut windows = vec![(from, to)];
+    let mut rows = Vec::new();
+    let mut splits = 0;
+    while let Some((start, end)) = windows.pop() {
+        match read(start, end).await {
+            Ok(batch) => {
+                rows.extend(batch.into_iter().take(SAMPLE_LIMIT + 1 - rows.len()));
+                // Keep the extra row so a partial scan can never look exhaustive.
+                if rows.len() > SAMPLE_LIMIT {
+                    break;
+                }
+            }
+            // TOO_MANY_ROWS or TOO_MANY_BYTES. Other failures must stay visible.
+            Err(Error::BadResponse(reason))
+                if splits < MAX_SAMPLE_SPLITS
+                    && start < end
+                    && (reason.starts_with("Code: 158.") || reason.starts_with("Code: 307.")) =>
+            {
+                // Both SQL bounds are inclusive. Try the newest half first.
+                splits += 1;
+                let mid = start + (end - start) / 2;
+                windows.push((start, mid));
+                windows.push((mid + time::Duration::NANOSECOND, end));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(rows)
 }
 
 pub(crate) async fn read_bounded<T: clickhouse::RowOwned + clickhouse::RowRead>(
@@ -485,11 +536,8 @@ pub(crate) async fn analyze(
     let mut sources = Vec::new();
     // Sequential small reads avoid multiplying a single page's CH concurrency.
     for table in SOURCES {
-        let sql = sample_sql(table, tenant, from, to);
-        let result =
-            tokio::time::timeout(Duration::from_secs(3), read_sample(ch, &sql, tenant)).await;
-        match result {
-            Ok(Ok(mut rows)) => {
+        match read_sample::<Sample>(ch, table, tenant, from, to, sample_sql).await {
+            Ok(mut rows) => {
                 let capped = rows.len() > SAMPLE_LIMIT;
                 rows.truncate(SAMPLE_LIMIT);
                 sources.push(QualitySource {
@@ -1002,7 +1050,7 @@ fn evaluate(
         to: to.to_rfc3339(),
         minutes,
         sample_limit_per_source: SAMPLE_LIMIT,
-        sampling: "Bounded storage-order samples, not random or exhaustive. Percentages describe sampled records only. Historical spans without retained resource attributes are not evaluated for resource checks. Rush sample score v1 uses high=3, medium=2, low=1: 100 × passing weight / evaluated weight, rounded to nearest integer. Unknown checks are excluded. This is a partial Rush assessment, not the Instrumentation Score standard.".into(),
+        sampling: "Samples follow storage order within each time window. Large sources are sampled in smaller windows, newest first. Samples are neither random nor exhaustive. Percentages describe sampled records only. Historical spans without retained resource attributes are not evaluated for resource checks. Rush sample score v1 uses high=3, medium=2, low=1: 100 × passing weight / evaluated weight, rounded to nearest integer. Unknown checks are excluded. This is a partial Rush assessment, not the Instrumentation Score standard.".into(),
         partial: !inventory_available
             || sources.iter().any(|s| s.status == "unavailable")
             || omitted_findings > 0
@@ -1206,6 +1254,80 @@ pub(crate) mod tests {
         assert!(r.partial);
         assert_eq!(r.services[0].status, "unknown");
     }
+    #[tokio::test]
+    async fn split_samples_cover_both_inclusive_bounds_once_newest_first() {
+        let from = OffsetDateTime::UNIX_EPOCH;
+        let to = from + time::Duration::nanoseconds(3);
+        let rows = sample_windows(from, to, |start, end| async move {
+            if (start, end) == (from, to) {
+                return Err(clickhouse::error::Error::BadResponse(
+                    "Code: 158. Too many rows".into(),
+                ));
+            }
+            Ok((start.unix_timestamp_nanos()..=end.unix_timestamp_nanos()).collect())
+        })
+        .await
+        .unwrap();
+        assert_eq!(rows, [2, 3, 0, 1]);
+    }
+
+    #[tokio::test]
+    async fn split_samples_stop_only_with_proof_of_capping() {
+        let from = OffsetDateTime::UNIX_EPOCH;
+        let to = from + time::Duration::HOUR;
+        for count in [SAMPLE_LIMIT, SAMPLE_LIMIT + 1] {
+            let rows = sample_windows(from, to, |start, end| async move {
+                if (start, end) == (from, to) {
+                    return Err(clickhouse::error::Error::BadResponse(
+                        "Code: 307. Too many bytes".into(),
+                    ));
+                }
+                if end == to {
+                    return Ok(vec![1; count]);
+                }
+                assert_eq!(count, SAMPLE_LIMIT);
+                Ok(vec![2; 5])
+            })
+            .await
+            .unwrap();
+            assert_eq!(rows.len(), SAMPLE_LIMIT + 1);
+            assert_eq!(
+                rows[SAMPLE_LIMIT],
+                if count == SAMPLE_LIMIT { 2 } else { 1 }
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn split_samples_propagate_failures_and_bound_retries() {
+        use clickhouse::error::Error;
+        let from = OffsetDateTime::UNIX_EPOCH;
+        let to = from + time::Duration::DAY;
+        let mut attempts = 0;
+        let result = sample_windows(from, to, |_, _| {
+            attempts += 1;
+            std::future::ready(Err::<Vec<()>, _>(Error::BadResponse(
+                "Code: 158. Too many rows".into(),
+            )))
+        })
+        .await;
+        assert!(result.is_err());
+        assert_eq!(attempts, MAX_SAMPLE_SPLITS + 1);
+
+        let mut calls = 0;
+        let result = sample_windows(from, to, |_, _| {
+            calls += 1;
+            std::future::ready(match calls {
+                1 => Err(Error::BadResponse("Code: 158. Too many rows".into())),
+                2 => Ok(vec![1]),
+                3 => Err(Error::BadResponse("Code: 497. Access denied".into())),
+                _ => panic!("unexpected retry"),
+            })
+        })
+        .await;
+        assert!(matches!(result, Err(Error::BadResponse(reason)) if reason.contains("497")));
+    }
+
     #[test]
     fn queries_are_scoped_bounded_and_do_not_read_log_bodies() {
         let now = OffsetDateTime::now_utc();
@@ -1362,10 +1484,13 @@ pub(crate) mod tests {
         let tenant = std::env::var("RUSH_TEST_TENANT").unwrap_or("default".into());
         let to = OffsetDateTime::now_utc();
         for table in SOURCES {
-            let rows = read_sample(
+            let rows = read_sample::<Sample>(
                 &client,
-                &sample_sql(table, &tenant, to - time::Duration::hours(24), to),
+                table,
                 &tenant,
+                to - time::Duration::hours(24),
+                to,
+                sample_sql,
             )
             .await
             .unwrap_or_else(|e| panic!("{table}: {e}"));
