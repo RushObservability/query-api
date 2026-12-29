@@ -27,6 +27,7 @@ const MIN_VERSION: (u32, u32) = (26, 8);
 const AUTHENTICATION_FAILED: u32 = 516;
 const REGISTRATION_TIMEOUT: Duration = Duration::from_secs(30);
 const CHECK_INTERVAL: Duration = Duration::from_secs(60);
+const CONFIG_COPY_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Stop startup if the server setup and the replication option do not match.
 pub(crate) async fn preflight(client: &Client, replicated: bool) -> anyhow::Result<()> {
@@ -208,6 +209,86 @@ pub(crate) async fn create_databases(client: &Client) -> anyhow::Result<()> {
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
+}
+
+/// Wait until every replica that answers has all rows of the config tables.
+///
+/// A rebuilt replica has the tables before it has the rows. Startup would read
+/// them as empty there and write the first-run defaults, for example the
+/// initial administrator password, over the real configuration. The retention
+/// engine would delete data by the default limits. False means that a replica
+/// still lacks rows, also if the replica that has them is down.
+pub(crate) async fn wait_for_complete_config(client: &Client) -> anyhow::Result<bool> {
+    let started = Instant::now();
+    // Other Rush processes keep writing, so the tables are seldom all idle at
+    // the same time. One that was complete once has every row from before.
+    let mut complete = BTreeSet::new();
+    loop {
+        let timed_out = started.elapsed() > CONFIG_COPY_TIMEOUT;
+        match incomplete_config_tables(client, &mut complete).await {
+            Ok(missing) if missing.is_empty() => return Ok(true),
+            Ok(missing) if timed_out => {
+                tracing::warn!(
+                    tables = missing.join(", "),
+                    "a ClickHouse replica does not have all config rows yet"
+                );
+                return Ok(false);
+            }
+            // A replica that stops during the query makes it fail once.
+            Err(error) if timed_out => return Err(error),
+            _ => {}
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+/// Config tables that were not complete yet, as `host: table`. Adds the ones
+/// that are complete now to `complete`.
+async fn incomplete_config_tables(
+    client: &Client,
+    complete: &mut BTreeSet<(String, String)>,
+) -> anyhow::Result<Vec<String>> {
+    let hosts = on_all_replicas(
+        client,
+        "SELECT hostName() FROM clusterAllReplicas('{cluster}', system.one)",
+    )
+    .fetch_all::<String>()
+    .await
+    .map_err(explain_replica_error)?;
+    // An empty log and a log with one entry both have the index 0. They differ
+    // in the rows that some replica has.
+    let tables = on_all_replicas(
+        client,
+        "SELECT hostName() AS host, table, \
+                NOT is_readonly AND queue_size = 0 AND (log_pointer > log_max_index \
+                    OR (log_max_index = 0 AND table GLOBAL NOT IN ( \
+                        SELECT table FROM clusterAllReplicas('{cluster}', system.parts) \
+                        WHERE database = ? AND active))) AS complete \
+         FROM clusterAllReplicas('{cluster}', system.replicas) WHERE database = ?",
+    )
+    .bind(CONFIG_DATABASE)
+    .bind(CONFIG_DATABASE)
+    .fetch_all::<(String, String, bool)>()
+    .await
+    .map_err(explain_replica_error)?;
+
+    let names: BTreeSet<_> = tables.iter().map(|(_, table, _)| table.clone()).collect();
+    ensure!(!names.is_empty(), "no replica has the config tables");
+    complete.extend(
+        tables
+            .into_iter()
+            .filter(|(_, _, complete)| *complete)
+            .map(|(host, table, _)| (host, table)),
+    );
+    let mut missing = Vec::new();
+    for host in hosts {
+        for name in &names {
+            if !complete.contains(&(host.clone(), name.clone())) {
+                missing.push(format!("{host}: {name}"));
+            }
+        }
+    }
+    Ok(missing)
 }
 
 /// What the last check found on one replica. All lists are empty on a healthy

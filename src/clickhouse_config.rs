@@ -2934,6 +2934,7 @@ pub struct ConfigDb {
     /// Dedicated key for one-way session bearer storage. The raw bearer exists
     /// only in the issuing response/cookie and is never sent to ClickHouse.
     session_hmac_secret: Vec<u8>,
+    may_write_defaults: tokio::sync::OnceCell<bool>,
 }
 
 #[derive(Debug, Clone, clickhouse::Row, serde::Deserialize)]
@@ -3142,6 +3143,7 @@ impl ConfigDb {
             session_policy,
             session_policy_cache: tokio::sync::Mutex::new(None),
             session_hmac_secret,
+            may_write_defaults: tokio::sync::OnceCell::new(),
         };
         db.run_migrations().await?;
         db.initialize_sso_claim_store().await?;
@@ -4301,7 +4303,47 @@ impl ConfigDb {
 
     // ── Tenant operations ─────────────────────────────────────────────────────
 
+    /// Whether every ClickHouse replica that answers has all config rows. Waits
+    /// for a short time. Always true when replication is off.
+    pub(crate) async fn config_is_complete(&self) -> bool {
+        if !crate::clickhouse_ddl::replicated() {
+            return true;
+        }
+        crate::replica_guard::wait_for_complete_config(self.client.raw())
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, "the config of the ClickHouse replicas could not be checked");
+                false
+            })
+    }
+
+    /// Whether startup may write config that depends on what it finds, such as
+    /// defaults for missing rows.
+    ///
+    /// False on replicated ClickHouse while a replica lacks config rows, because
+    /// the missing config can exist on another replica. Startup continues
+    /// without these writes then, and the next one makes them if necessary.
+    pub async fn may_write_defaults(&self) -> bool {
+        *self
+            .may_write_defaults
+            .get_or_init(|| async {
+                let complete = self.config_is_complete().await;
+                if !complete {
+                    tracing::warn!(
+                        "default config was not written, because a ClickHouse replica can lack \
+                         config that exists on another one. If this is a new installation, \
+                         restart Rush when all replicas are ready"
+                    );
+                }
+                complete
+            })
+            .await
+    }
+
     pub async fn ensure_default_tenant(&self) -> anyhow::Result<bool> {
+        if !self.may_write_defaults().await {
+            return Ok(false);
+        }
         let existing = self.get_tenant("default").await?;
         if existing.is_none() {
             let ver = Self::next_version();
@@ -4341,6 +4383,9 @@ impl ConfigDb {
     /// with the explicit reject in `resolve_tenant_from_headers`. `auth_required=1`
     /// for good measure. Mirrors `ensure_default_tenant`.
     pub async fn ensure_audit_tenant(&self) -> anyhow::Result<()> {
+        if !self.may_write_defaults().await {
+            return Ok(());
+        }
         let existing = self.get_tenant(crate::audit::AUDIT_TENANT).await?;
         if existing.is_none() {
             let ver = Self::next_version();
@@ -5002,7 +5047,7 @@ impl ConfigDb {
         metrics_days: i32,
         apm_days: i32,
     ) -> anyhow::Result<()> {
-        if self.get_global_retention().await?.is_none() {
+        if self.may_write_defaults().await && self.get_global_retention().await?.is_none() {
             self.set_global_retention(default_days, logs_days, metrics_days, apm_days)
                 .await?;
         }
@@ -5106,6 +5151,9 @@ impl ConfigDb {
     /// The fixed row id makes concurrent startup by multiple API replicas
     /// converge on one ReplacingMergeTree row instead of one admin per replica.
     pub async fn ensure_default_admin(&self) -> anyhow::Result<Option<String>> {
+        if !self.may_write_defaults().await {
+            return Ok(None);
+        }
         #[derive(clickhouse::Row, serde::Deserialize)]
         struct Count {
             n: u64,
@@ -6299,6 +6347,9 @@ impl ConfigDb {
     // ── Group operations ───────────────────────────────────────────────────────
 
     pub async fn ensure_default_groups(&self) -> anyhow::Result<()> {
+        if !self.may_write_defaults().await {
+            return Ok(());
+        }
         // Upsert admins group
         let ver = Self::next_version();
         let now = Self::now_str();
@@ -6857,6 +6908,13 @@ impl ConfigDb {
     pub async fn reconcile_active_sso_provider(
         &self,
     ) -> anyhow::Result<SsoActiveProviderReconciliation> {
+        if !self.may_write_defaults().await {
+            return Ok(SsoActiveProviderReconciliation {
+                active_provider_id: None,
+                ambiguous_provider_ids: Vec::new(),
+                changed: false,
+            });
+        }
         if let Some(provider_id) = self.stored_active_sso_provider_id().await? {
             if provider_id.is_empty() {
                 return Ok(SsoActiveProviderReconciliation {
@@ -7008,6 +7066,9 @@ impl ConfigDb {
             } else {
                 legacy.push(row.id);
             }
+        }
+        if !self.may_write_defaults().await {
+            return Ok(Vec::new());
         }
         Ok(legacy)
     }
@@ -7474,7 +7535,7 @@ impl ConfigDb {
         key_hash: &str,
         prefix: &str,
     ) -> anyhow::Result<Option<String>> {
-        if self.resolve_api_key(key_hash).await?.is_some() {
+        if !self.may_write_defaults().await || self.resolve_api_key(key_hash).await?.is_some() {
             return Ok(None);
         }
 
@@ -9379,7 +9440,9 @@ impl ConfigDb {
     /// Channels that still hold a plaintext secret field, as (tenant_id, id).
     /// Empty until `RUSH_CONFIG_ENCRYPTION_KEY` is set.
     pub async fn legacy_plaintext_channel_ids(&self) -> anyhow::Result<Vec<(String, String)>> {
-        if !std::env::var("RUSH_CONFIG_ENCRYPTION_KEY").is_ok_and(|value| !value.is_empty()) {
+        if !std::env::var("RUSH_CONFIG_ENCRYPTION_KEY").is_ok_and(|value| !value.is_empty())
+            || !self.may_write_defaults().await
+        {
             return Ok(Vec::new());
         }
         #[derive(clickhouse::Row, serde::Deserialize)]
@@ -11923,6 +11986,9 @@ impl ConfigDb {
     }
 
     pub async fn ensure_default_detection_rules(&self) -> anyhow::Result<()> {
+        if !self.may_write_defaults().await {
+            return Ok(());
+        }
         tracing::info!("SIEM: checking default detection rules");
 
         let defaults = default_detection_rules();
@@ -13081,6 +13147,7 @@ pub(crate) mod session_tenant_regressions {
             session_policy: SessionPolicy::new(3600, 86400, 300).unwrap(),
             session_policy_cache: tokio::sync::Mutex::new(None),
             session_hmac_secret: vec![42; 32],
+            may_write_defaults: tokio::sync::OnceCell::new(),
         }
     }
 

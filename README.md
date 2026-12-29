@@ -241,10 +241,9 @@ finds plain Rush tables on any replica, or if the option is off and
   `{replica}` on every replica. `{cluster}` names a cluster in `remote_servers`
   that lists all replicas.
 - `distributed_ddl` and `keeper_map_path_prefix` are configured.
-- If several ClickHouse clusters share one Keeper, each one has its own Keeper
-  root, or its own `{cluster}` value and `keeper_map_path_prefix`. Otherwise
-  they join the same databases. Tools can give each cluster the same name, for
-  example `main`.
+- If several ClickHouse clusters share one Keeper, each one has its own `<root>`
+  in the `<zookeeper>` section. Otherwise they can share databases, users and
+  leases. A different `{cluster}` value separates only the databases.
 - `CLICKHOUSE_DATABASE` is `observability`.
 - If the user `default` has a password, the cluster in `remote_servers` has a
   `<secret>`, or a `<user>` and `<password>` for each replica. Without them, no
@@ -277,6 +276,16 @@ any replica. While a replica is down, writes do not wait:
   still up.
 
 Telemetry writes never wait for other replicas.
+
+At startup, Rush writes missing defaults, such as the initial administrator, and
+updates old SSO and secret formats. It does so only if every replica that
+answers has all config rows, because the config can exist on another replica.
+Otherwise it waits up to 15 seconds, logs a warning and starts without these
+writes. On a new installation, restart Rush when all replicas are ready. The
+retention settings also wait until every replica has the config.
+
+With `RUSH_SSO_ONLY`, startup still stops if the server that Rush reaches does
+not have the break-glass user yet.
 
 ### Checks and metrics
 
@@ -311,9 +320,24 @@ SYSTEM DROP REPLICA 'replica-2';
 
 Then start the empty server and create `CLICKHOUSE_READ_USER` on it, unless
 users are in Keeper. Rush creates its databases and row policies there within a
-minute, and ClickHouse copies the data. Keep the server out of the load balancer
-until its row count matches the other replicas. If it is killed during this
+minute, and ClickHouse copies the data. If the server is killed during this
 copy, start again with an empty disk.
+
+Keep a new or rebuilt server out of the load balancer until it has the data.
+Until then it answers with missing data, and a config edit that reaches it can
+write old values back. Compare it with the other replicas:
+
+```sql
+SELECT database, hostName() AS host, count() AS tables, sum(is_readonly) AS read_only,
+       sum(queue_size) AS queue
+FROM clusterAllReplicas('{cluster}', system.replicas)
+WHERE database IN ('rush_config', 'observability')
+GROUP BY database, host ORDER BY database, host;
+```
+
+The server is ready when it has the same number of `tables` as the others,
+`read_only` is `0`, and its `queue` is `0` for `rush_config` and as short as on
+the others for `observability`.
 
 ## Part of Rush
 

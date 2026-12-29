@@ -111,6 +111,7 @@ async fn rush_works_on_two_replicas_and_survives_the_loss_of_one() -> anyhow::Re
     missing_policies_are_created_again(&cluster, &first).await?;
     startup_continues_while_a_replica_lacks_the_read_user(&cluster).await?;
     a_replica_without_databases_gets_them_back(&cluster).await?;
+    defaults_do_not_replace_config_that_a_replica_lacks(&cluster, &first).await?;
     writes_continue_while_a_replica_is_down(&cluster, &first).await
 }
 
@@ -150,6 +151,14 @@ async fn startup_rejects_data_that_is_not_replicated(cluster: &Cluster) -> anyho
     cluster
         .run(2, "DROP TABLE default.config_tenants SYNC")
         .await?;
+    cluster.run(1, "DROP TABLE observability.logs SYNC").await?;
+
+    // A database that is not Replicated stops startup on its own.
+    let error = format!("{:#}", cluster.migrate().await.unwrap_err());
+    assert!(
+        error.contains("replica-1: observability (Atomic)"),
+        "{error}"
+    );
     cluster.run(1, "DROP DATABASE observability SYNC").await
 }
 
@@ -445,6 +454,90 @@ async fn a_replica_without_databases_gets_them_back(cluster: &Cluster) -> anyhow
             && cluster.count(2, users).await? == expected)
     })
     .await
+}
+
+/// A rebuilt replica has the tables before the rows. A Rush process that starts
+/// then must not treat it as a new installation.
+async fn defaults_do_not_replace_config_that_a_replica_lacks(
+    cluster: &Cluster,
+    first: &ConfigDb,
+) -> anyhow::Result<()> {
+    // The replica does not know yet that it lacks rows. Its queue is empty.
+    const RETENTION: &str = "rush_config.config_global_retention";
+    let rows = format!("SELECT count() FROM {RETENTION}");
+    assert_eq!(cluster.count(1, &rows).await?, 0);
+    cluster
+        .run(
+            2,
+            &format!("SYSTEM STOP PULLING REPLICATION LOG {RETENTION}"),
+        )
+        .await?;
+    first.set_global_retention(7, 7, 7, 7).await?;
+
+    let behind = cluster.open(2).await?;
+    assert!(behind.get_global_retention().await?.is_none());
+    assert!(!behind.may_write_defaults().await);
+    behind.ensure_global_retention(365, 365, 365, 365).await?;
+    assert_eq!(cluster.count(1, &rows).await?, 1, "defaults were written");
+    cluster
+        .run(
+            2,
+            &format!("SYSTEM START PULLING REPLICATION LOG {RETENTION}"),
+        )
+        .await?;
+
+    // The replica knows the rows but does not have them. Startup must not turn
+    // SSO off because the active provider looks deleted.
+    const PROVIDERS: &str = "rush_config.config_sso_providers";
+    cluster
+        .run(2, &format!("SYSTEM STOP FETCHES {PROVIDERS}"))
+        .await?;
+    first
+        .upsert_sso_provider(
+            "idp",
+            "IdP",
+            "oidc",
+            true,
+            "client",
+            "",
+            "https://idp.test",
+            "openid",
+            "groups",
+            "email",
+            "",
+            "",
+            false,
+            "",
+            "",
+            "",
+            "",
+            "",
+        )
+        .await?;
+    let behind = cluster.open(2).await?;
+    eventually("the active provider on the other replica", || async {
+        Ok(behind.active_sso_provider_id().await?.as_deref() == Some("idp"))
+    })
+    .await?;
+    assert!(behind.get_sso_provider("idp").await?.is_none());
+    assert!(!behind.reconcile_active_sso_provider().await?.changed);
+    assert_eq!(
+        first.active_sso_provider_id().await?.as_deref(),
+        Some("idp")
+    );
+    cluster
+        .run(2, &format!("SYSTEM START FETCHES {PROVIDERS}"))
+        .await?;
+
+    let complete = cluster.open(2).await?;
+    assert!(complete.may_write_defaults().await);
+    complete.ensure_global_retention(365, 365, 365, 365).await?;
+    let stored = complete.get_global_retention().await?.unwrap();
+    assert_eq!(stored.default_days, 7);
+    let reconciled = complete.reconcile_active_sso_provider().await?;
+    assert_eq!(reconciled.active_provider_id.as_deref(), Some("idp"));
+    first.delete_sso_provider("idp").await?;
+    Ok(())
 }
 
 async fn writes_continue_while_a_replica_is_down(

@@ -3340,7 +3340,7 @@ async fn main() -> anyhow::Result<()> {
     // An older development install may have persisted the bootstrap override.
     // Check both settings even for a disabled default tenant, without changing
     // an administrator's explicit choices on upgrade.
-    if production && !default_tenant_created {
+    if production && !default_tenant_created && config_db.may_write_defaults().await {
         let (_, _, _, query_auth, _) = config_db
             .get_tenant("default")
             .await?
