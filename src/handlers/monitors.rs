@@ -406,6 +406,50 @@ pub async fn preview_monitor(
     Json(req): Json<PreviewMonitorRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
     require_principal_write(&state, &headers).await?;
+    run_preview(&state, &tenant, req).await
+}
+
+#[derive(serde::Deserialize)]
+pub struct SavedPreviewQuery {
+    lookback_secs: i64,
+}
+
+// Read-only callers may chart the stored rule but cannot supply a draft query.
+pub async fn saved_monitor_preview(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Extension(tenant): Extension<TenantContext>,
+    Path(id): Path<String>,
+    Query(params): Query<SavedPreviewQuery>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    require_principal(&state, &headers).await?;
+    let monitor = state
+        .config_db
+        .get_monitor(&id, &tenant.tenant_id)
+        .await
+        .map_err(|e| crate::api_error::internal_legacy("monitors", e))?
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "monitor not found".to_string()))?;
+    let m = MonitorResponse::from(monitor);
+    let req = PreviewMonitorRequest {
+        monitor_type: m.monitor_type,
+        query_config: m.query_config,
+        eval_window_secs: m.eval_window_secs,
+        lookback_secs: params.lookback_secs,
+        group_by: m.group_by,
+        critical: m.critical,
+        critical_recovery: m.critical_recovery,
+        warning: m.warning,
+        warning_recovery: m.warning_recovery,
+        comparator: m.comparator,
+    };
+    run_preview(&state, &tenant, req).await
+}
+
+async fn run_preview(
+    state: &AppState,
+    tenant: &TenantContext,
+    req: PreviewMonitorRequest,
+) -> Result<Json<monitor_engine::PreviewResult>, (StatusCode, String)> {
     if !(60..=604_800).contains(&req.eval_window_secs) {
         return Err((
             StatusCode::BAD_REQUEST,

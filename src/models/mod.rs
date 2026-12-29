@@ -19,3 +19,11 @@ pub mod service_link;
 pub mod slo;
 pub mod slo_maintenance;
 pub mod trace;
+
+// Notification routing belongs to signed-in users, even for guest-visible rules.
+fn notification_channels(raw: &str) -> serde_json::Value {
+    if crate::request_auth::is_guest_read() {
+        return serde_json::json!([]);
+    }
+    serde_json::from_str(raw).unwrap_or_else(|_| serde_json::json!([]))
+}

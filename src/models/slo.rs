@@ -125,8 +125,7 @@ impl From<Slo> for SloResponse {
             error_filters,
             total_filters,
             eval_interval_secs: s.eval_interval_secs,
-            notification_channel_ids: serde_json::from_str(&s.notification_channel_ids)
-                .unwrap_or(serde_json::json!([])),
+            notification_channel_ids: super::notification_channels(&s.notification_channel_ids),
             state: s.state,
             error_budget_remaining: s.error_budget_remaining,
             error_count: s.error_count,

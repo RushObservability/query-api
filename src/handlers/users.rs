@@ -106,6 +106,16 @@ pub(crate) async fn require_principal(
     state: &AppState,
     headers: &HeaderMap,
 ) -> Result<(String, String, String, String, String), (StatusCode, String)> {
+    if let Some(tenant) = crate::request_auth::guest_tenant() {
+        // No account id or session. Guests cannot own personal resources.
+        return Ok((
+            String::new(),
+            "guest".into(),
+            "Guest".into(),
+            tenant,
+            "viewer".into(),
+        ));
+    }
     if let Some(principal) = crate::request_auth::notebook_principal() {
         return Ok(principal);
     }

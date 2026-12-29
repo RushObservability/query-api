@@ -377,6 +377,7 @@ pub async fn get_features(State(state): State<AppState>, headers: HeaderMap) -> 
             "sre_agent_tenant_access",
             "export_max_rows",
             EXPLORE_DEFAULT,
+            GUEST_ACCESS,
             "deploy_markers_enabled",
             "rum_enabled",
         ])
@@ -420,7 +421,23 @@ pub async fn get_features(State(state): State<AppState>, headers: HeaderMap) -> 
     let deploy_markers_enabled = setting("deploy_markers_enabled") != Some("false");
     let rum_enabled = setting("rum_enabled") != Some("false");
 
+    if let Some(tenant) = crate::request_auth::guest_tenant() {
+        let rum_enabled = rum_enabled
+            && state
+                .config_db
+                .tenant_signal_enabled(&tenant, "rum")
+                .await
+                .unwrap_or(false);
+        return Json(serde_json::json!({
+            "explore_default": explore_view(setting(EXPLORE_DEFAULT)).unwrap_or("apm"),
+            "deploy_markers": deploy_markers_enabled,
+            "max_time_range_secs": state.query_governor.config().interactive.max_time_range_secs,
+            "rum": rum_enabled,
+        }));
+    }
+
     Json(serde_json::json!({
+        "guest_access": GuestAccess::from_setting(setting(GUEST_ACCESS)).is_ok_and(|access| access.enabled),
         "argocd": argocd_enabled,
         "fluxcd": fluxcd_enabled,
         "kubernetes": kubernetes_enabled,
@@ -935,6 +952,168 @@ pub async fn set_deploy_markers_setting(
         .await;
 
     Ok(Json(serde_json::json!({ "enabled": enabled })))
+}
+
+const GUEST_ACCESS: &str = "guest_access";
+
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum GuestTenantMode {
+    All,
+    Selected,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct GuestAccess {
+    #[serde(rename = "guest_access")]
+    pub enabled: bool,
+    tenant_mode: GuestTenantMode,
+    allowed_tenants: Vec<String>,
+}
+
+impl GuestAccess {
+    fn from_setting(value: Option<&str>) -> serde_json::Result<Self> {
+        match value {
+            // The original boolean setting only granted the default tenant.
+            None | Some("true" | "false") => Ok(Self {
+                enabled: value == Some("true"),
+                tenant_mode: GuestTenantMode::Selected,
+                allowed_tenants: vec!["default".to_string()],
+            }),
+            Some(raw) => serde_json::from_str(raw),
+        }
+    }
+
+    pub async fn load(state: &AppState) -> Result<Self, (StatusCode, String)> {
+        let value = state
+            .config_db
+            .get_setting(GUEST_ACCESS)
+            .await
+            .map_err(|error| crate::api_error::internal_legacy("guest_access.read", error))?;
+        Self::from_setting(value.as_deref())
+            .map_err(|error| crate::api_error::internal_legacy("guest_access.parse", error))
+    }
+
+    pub fn allows(&self, tenant: &str) -> bool {
+        self.enabled
+            && !tenant.eq_ignore_ascii_case(crate::audit::AUDIT_TENANT)
+            && (self.tenant_mode == GuestTenantMode::All
+                || self.allowed_tenants.iter().any(|name| name == tenant))
+    }
+}
+
+#[test]
+fn guest_policy_preserves_legacy_scope_and_rejects_bad_data() {
+    assert!(!GuestAccess::from_setting(None).unwrap().allows("default"));
+    assert!(
+        !GuestAccess::from_setting(Some("false"))
+            .unwrap()
+            .allows("default")
+    );
+    let legacy = GuestAccess::from_setting(Some("true")).unwrap();
+    assert!(legacy.allows("default"));
+    assert!(!legacy.allows("other"));
+    assert!(
+        GuestAccess::from_setting(Some(r#"{"guest_access":true,"tenant_mode":"all"}"#)).is_err()
+    );
+}
+
+pub async fn get_guest_access(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<GuestAccess>, (StatusCode, String)> {
+    require_admin(&state, &headers).await?;
+    GuestAccess::load(&state).await.map(Json)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GuestAccessUpdate {
+    enabled: bool,
+    tenant_mode: Option<GuestTenantMode>,
+    allowed_tenants: Option<Vec<String>>,
+}
+
+pub async fn set_guest_access(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<GuestAccessUpdate>,
+) -> Result<Json<GuestAccess>, (StatusCode, String)> {
+    let caller = require_admin(&state, &headers).await?;
+    let before = GuestAccess::load(&state).await?;
+    let event = crate::audit::AuditEvent::new("settings.update", "user")
+        .actor(caller.0, caller.1)
+        .tenant(caller.3)
+        .resource("setting", GUEST_ACCESS)
+        .context(crate::audit::actor_context_from_headers(&headers));
+    let mut after = GuestAccess {
+        enabled: body.enabled,
+        tenant_mode: before.tenant_mode,
+        allowed_tenants: before.allowed_tenants.clone(),
+    };
+    // A toggle-only request keeps the saved scope, including from an older client.
+    let valid = match (body.tenant_mode, body.allowed_tenants) {
+        (None, None) => true,
+        (Some(GuestTenantMode::All), Some(names)) if names.is_empty() => {
+            after.tenant_mode = GuestTenantMode::All;
+            after.allowed_tenants.clear();
+            true
+        }
+        (Some(GuestTenantMode::Selected), Some(mut names)) if !names.is_empty() => {
+            names.sort();
+            names.dedup();
+            let tenants = state.config_db.list_tenants().await.map_err(|error| {
+                crate::api_error::internal_legacy("guest_access.tenants", error)
+            })?;
+            after.tenant_mode = GuestTenantMode::Selected;
+            after.allowed_tenants = names;
+            after.allowed_tenants.iter().all(|name| {
+                tenants.iter().any(|(id, tenant, enabled, _, _)| {
+                    *enabled
+                        && tenant == name
+                        && !id.eq_ignore_ascii_case(crate::audit::AUDIT_TENANT)
+                        && !tenant.eq_ignore_ascii_case(crate::audit::AUDIT_TENANT)
+                })
+            })
+        }
+        _ => false,
+    };
+    if !valid {
+        state
+            .audit
+            .log(
+                event.outcome("failure").changes(
+                    serde_json::json!({
+                        "key": GUEST_ACCESS, "reason": "invalid_tenant_selection"
+                    })
+                    .to_string(),
+                ),
+            )
+            .await;
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Choose all tenants or select at least one enabled tenant.".into(),
+        ));
+    }
+    let event = event.changes(
+        serde_json::json!({
+            "key": GUEST_ACCESS, "before": before, "after": after
+        })
+        .to_string(),
+    );
+    // Persist the switch and scope in one version so a partial save cannot broaden access.
+    let value = serde_json::to_string(&after)
+        .map_err(|error| crate::api_error::internal_legacy("guest_access.encode", error))?;
+    if let Err(error) = state.config_db.set_setting(GUEST_ACCESS, &value).await {
+        state.audit.log(event.outcome("failure")).await;
+        return Err(crate::api_error::internal_legacy(
+            "guest_access.write",
+            error,
+        ));
+    }
+    state.audit.log(event.outcome("success")).await;
+    Ok(Json(after))
 }
 
 const EXPLORE_DEFAULT: &str = "explore_default";
