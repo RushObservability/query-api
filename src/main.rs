@@ -4202,7 +4202,8 @@ async fn main() -> anyhow::Result<()> {
         // Feature flags (public — no auth)
         .route("/api/v1/features", get(handlers::settings::get_features))
         .route("/api/v1/license", get(handlers::license::get_license))
-        // Export row cap (admin-only setter; value also exposed via /features)
+        // Global Explore defaults (admin-only setters, read through /features).
+        .route("/api/v1/settings/explore-default", put(handlers::settings::set_explore_default))
         .route("/api/v1/settings/export-max-rows", put(handlers::settings::set_export_max_rows))
         .route(
             "/api/v1/settings/query-limits",
