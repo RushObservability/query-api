@@ -958,6 +958,68 @@ async fn session_cookie_delivery_preserves_general_ingest_isolation() -> Result<
             .status(),
         StatusCode::FORBIDDEN
     );
+    let set_default = |session: &str, value: &str| {
+        client
+            .put(format!("{base}/api/v1/settings/explore-default"))
+            .header(header::ORIGIN, &base)
+            .header(header::COOKIE, session)
+            .json(&json!({"value":value}))
+    };
+    let feature_flags = |session: &str| {
+        client
+            .get(format!("{base}/api/v1/features"))
+            .header(header::COOKIE, session)
+    };
+    assert_eq!(
+        feature_flags(&viewer_cookie)
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<Value>()
+            .await?["explore_default"],
+        "apm"
+    );
+    assert_eq!(
+        set_default(&viewer_cookie, "logs").send().await?.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        set_default(&cookie, "invalid").send().await?.status(),
+        StatusCode::BAD_REQUEST
+    );
+    for view in ["rum", "apm", "logs"] {
+        let result = set_default(&cookie, view)
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<Value>()
+            .await?;
+        assert_eq!(result["explore_default"], view);
+        let flags = feature_flags(&cookie)
+            .header("x-rush-tenant", "frontend-other")
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<Value>()
+            .await?;
+        assert_eq!(flags["explore_default"], view);
+    }
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let count = probe.post(&clickhouse).body(
+            "SELECT count() FROM observability.audit_events WHERE action = 'settings.update'
+             AND resource_id = 'explore_default' AND outcome = 'success'
+             AND JSONExtractString(changes, 'before') = 'apm' AND JSONExtractString(changes, 'after') = 'logs'"
+        ).send().await?.error_for_status()?.text().await?;
+        if count.trim() == "1" {
+            break;
+        }
+        anyhow::ensure!(
+            Instant::now() < deadline,
+            "missing Explore default audit event"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
     let rum_setting = |enabled: bool| {
         client
             .put(format!("{base}/api/v1/settings/rum"))
@@ -973,6 +1035,10 @@ async fn session_cookie_delivery_preserves_general_ingest_isolation() -> Result<
         viewer_request().send().await?.status(),
         StatusCode::FORBIDDEN
     );
+    assert_eq!(
+        set_default(&cookie, "rum").send().await?.status(),
+        StatusCode::BAD_REQUEST
+    );
     let features = client
         .get(format!("{base}/api/v1/features"))
         .header(header::COOKIE, &viewer_cookie)
@@ -982,6 +1048,7 @@ async fn session_cookie_delivery_preserves_general_ingest_isolation() -> Result<
         .json::<Value>()
         .await?;
     assert_eq!(features["rum"], false);
+    assert_eq!(features["explore_default"], "logs");
     assert_eq!(features["export_max_rows"], 1000);
     anyhow::ensure!(
         rum_setting(true).send().await?.status().is_success(),
