@@ -9,6 +9,8 @@ health and tenant isolation are checked on every readiness request.
 Sign in as an administrator and open `/api/v1/system/diagnostics` on the same
 origin to see authentication, audit and engine state. The response lists up to
 100 enabled tenants with anonymous access and reports when it truncates the list.
+With `RUSH_CLICKHOUSE_REPLICATION=true`, `clickhouse_replication` shows for each
+ClickHouse replica which Rush databases and tenant row policies are missing.
 The Capacity page still uses the admin session at `/api/v1/system/metrics`.
 
 ## Before upgrading production

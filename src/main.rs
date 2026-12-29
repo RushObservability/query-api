@@ -2933,6 +2933,7 @@ async fn main() -> anyhow::Result<()> {
         .with_setting("async_insert", &async_insert)
         .with_setting("wait_for_async_insert", &wait_for_async_insert)
         .with_compression(clickhouse::Compression::Lz4);
+    let admin_ch = rush_api::replicated_write::unconfirmed_writes(admin_ch);
 
     // Tenant reads use a distinct SELECT-only principal. Startup is fail-closed:
     // custom-setting support, every strict policy, and read-principal behavior
@@ -3001,6 +3002,7 @@ async fn main() -> anyhow::Result<()> {
     let self_metrics: std::sync::Arc<rush_api::self_metrics::SelfMetrics> =
         std::sync::Arc::new(rush_api::self_metrics::SelfMetrics::new());
     config_db.attach_metrics(self_metrics.clone());
+    rush_api::replica_guard::spawn(admin_ch.clone(), read_user.clone(), self_metrics.clone());
     let query_governor_config = QueryGovernorConfig::at_startup(
         config_db
             .get_setting(QUERY_LIMITS_SETTING_KEY)
@@ -3450,7 +3452,7 @@ async fn main() -> anyhow::Result<()> {
     } else {
         Some(
             rush_api::leader::LeaderElection::from_env(
-                config_db.client.clone(),
+                config_db.client.raw().clone(),
                 &instance_id,
                 self_metrics.clone(),
                 Some(shutdown_controller.clone()),
@@ -3588,7 +3590,11 @@ async fn main() -> anyhow::Result<()> {
         .fold(admin_ch.clone(), |ch, (name, value)| {
             ch.with_setting(name, value)
         });
-    let writer = ChWriter::new(ingest_ch, buffer).with_metrics(self_metrics.clone());
+    let writer = ChWriter::new(
+        rush_api::replicated_write::telemetry_ingest(ingest_ch),
+        buffer,
+    )
+    .with_metrics(self_metrics.clone());
     let replayer_handle = if drain_only || run_replayer {
         Some(writer.clone().spawn_replayer(shutdown_controller.clone()))
     } else {

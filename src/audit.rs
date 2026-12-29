@@ -1135,9 +1135,15 @@ impl AuditLogger {
             .clone()
             .with_setting("async_insert", "0")
             .with_setting("wait_for_async_insert", "1");
-        let mut insert = durable.insert::<AuditRow>("audit_events").await?;
-        insert.write(row).await?;
-        insert.end().await?;
+        // The outbox repeats a row until it is confirmed. The hash names the row,
+        // so replicated ClickHouse stores a repeat once.
+        crate::replicated_write::insert_rows::<AuditRow>(
+            &durable,
+            "audit_events",
+            Some(&row.hash),
+            std::slice::from_ref(row),
+        )
+        .await?;
         Ok(())
     }
 

@@ -408,7 +408,7 @@ impl LeaderElection {
                  acquired_at DateTime64(3, 'UTC')\
              ) ENGINE = KeeperMap('engine_leases') PRIMARY KEY name"
         );
-        self.client.query(&ddl).execute().await.map_err(|error| {
+        crate::clickhouse_ddl::execute(&self.client, &ddl).await.map_err(|error| {
             anyhow::anyhow!(
                 "engine leader lease table could not be created; configure ClickHouse Keeper and keeper_map_path_prefix (required for production and multiple replicas): {error}"
             )

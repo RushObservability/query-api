@@ -4,6 +4,7 @@ use crate::{
     audit::{AuditEvent, AuditLogger},
     clickhouse_config::ConfigDb,
     handlers::telemetry_quality::{QualityFinding, QualityResponse},
+    replicated_write::insert_rows,
 };
 use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
@@ -355,42 +356,39 @@ async fn persist(
     crate::leader::ensure_leader()?;
     let updated_at = OffsetDateTime::now_utc().unix_millis().max(0) as u64;
     if !updates.is_empty() {
-        let mut insert = db
-            .client
-            .insert::<HistoryRow<'_>>("config_quality_history")
-            .await?;
-        for history in &updates {
-            crate::leader::ensure_leader()?;
-            insert
-                .write(&HistoryRow {
+        let rows = updates
+            .iter()
+            .map(|history| {
+                Ok(HistoryRow {
                     tenant_id: tenant,
                     id: &history.id,
                     payload: serde_json::to_string(history)?,
                     updated_at,
                 })
-                .await?;
-        }
+            })
+            .collect::<serde_json::Result<Vec<_>>>()?;
         crate::leader::ensure_leader()?;
-        insert.end().await?;
+        insert_rows::<HistoryRow<'_>>(db.client.raw(), "config_quality_history", None, &rows)
+            .await?;
         audit.log(AuditEvent::new("telemetry_quality.history_update", "system").actor("telemetry-quality", "Telemetry quality engine")
             .tenant(tenant).resource("telemetry_quality", tenant).outcome("success")
             .changes(serde_json::json!({"updated": updates.len(), "opened": updates.iter().filter(|h| h.changes.last().is_some_and(|c| c.at == report.evaluated_at && c.kind == "opened")).count(), "resolved": updates.iter().filter(|h| h.status == "resolved").count()}).to_string())).await;
     }
     report.scheduled_at = Some(report.evaluated_at.clone());
     crate::leader::ensure_leader()?;
-    let mut insert = db
-        .client
-        .insert::<SnapshotRow<'_>>("config_quality_snapshots")
-        .await?;
-    insert
-        .write(&SnapshotRow {
-            tenant_id: tenant,
-            ruleset: RULESET,
-            payload: serde_json::to_string(&report)?,
-            updated_at,
-        })
-        .await?;
-    insert.end().await?;
+    let snapshot = SnapshotRow {
+        tenant_id: tenant,
+        ruleset: RULESET,
+        payload: serde_json::to_string(&report)?,
+        updated_at,
+    };
+    insert_rows::<SnapshotRow<'_>>(
+        db.client.raw(),
+        "config_quality_snapshots",
+        None,
+        std::slice::from_ref(&snapshot),
+    )
+    .await?;
     audit.log(AuditEvent::new("telemetry_quality.scan", "system").actor("telemetry-quality", "Telemetry quality engine")
         .tenant(tenant).resource("telemetry_quality", tenant).outcome("success")
         .changes(serde_json::json!({"ruleset": RULESET, "minutes": report.minutes, "findings": report.finding_count, "partial": report.partial}).to_string())).await;

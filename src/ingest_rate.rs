@@ -39,15 +39,14 @@ impl IngestRate {
             // ConfigDb permits local coordination only in single-replica development.
             return Ok(Self::default());
         }
-        let store = db.client.clone();
-        store
-            .query(
-                "CREATE TABLE IF NOT EXISTS config_ingest_rate_blocks (
+        let store = db.client.raw().clone();
+        crate::clickhouse_ddl::execute(
+            &store,
+            "CREATE TABLE IF NOT EXISTS config_ingest_rate_blocks (
                 slot String, minute Int64
              ) ENGINE = KeeperMap('ingest_rate_blocks') PRIMARY KEY slot",
-            )
-            .execute()
-            .await?;
+        )
+        .await?;
         let engine = store.query("SELECT engine FROM system.tables WHERE database = currentDatabase() AND name = 'config_ingest_rate_blocks'")
             .fetch_one::<String>().await?;
         anyhow::ensure!(

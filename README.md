@@ -153,6 +153,7 @@ to API-key source networks and `RUSH_TRUSTED_PROXY_CIDRS`.
 | `RUSH_WORKER_METRICS_ADDR` | `127.0.0.1:9090` | `address:port` of the unauthenticated `/metrics` listener in drain workers and the anomaly engine, such as `[::]:9090`; follows the same address rules, and an empty value disables it |
 | `CLICKHOUSE_URL` | `http://localhost:8123` | database endpoint |
 | `CLICKHOUSE_DATABASE` | `observability` | created on first run |
+| `RUSH_CLICKHOUSE_REPLICATION` | `false` | create all tables as replicated tables, for a ClickHouse cluster with more than one replica. Decide before the first start. See [Replicated ClickHouse](#replicated-clickhouse) |
 | `CLICKHOUSE_USER` / `CLICKHOUSE_PASSWORD` | `default` / empty | migration, configuration, and write identity |
 | `CLICKHOUSE_READ_USER` / `CLICKHOUSE_READ_PASSWORD` | _(required)_ | distinct identity protected by tenant row policies; grant it SELECT on the telemetry tables only, startup fails if it can read `audit_events` |
 | `RUSH_ALLOW_INSECURE_TENANT_READS` | `false` | explicit single-tenant development override; never enable in production |
@@ -217,6 +218,98 @@ to API-key source networks and `RUSH_TRUSTED_PROXY_CIDRS`.
 | `RUSH_SHUTDOWN_TOKEN` | _(empty)_ | when set, every `POST /shutdown` caller, loopback included, must send it in `X-Rush-Shutdown-Token`; set it when a same-pod proxy forwards outside traffic from loopback |
 | `RUSH_RUNTIME_METRICS_INTERVAL_SECS` | `15` | process/runtime metric sampling interval |
 | `RUST_LOG` | _(unset)_ | tracing filter, for example `rush_api=info` |
+
+## Replicated ClickHouse
+
+By default, Rush creates its tables on one ClickHouse server. If `CLICKHOUSE_URL`
+points to a load balancer in front of several replicas, set
+`RUSH_CLICKHOUSE_REPLICATION=true` for the API, the drain workers and the
+anomaly engine. Rush then creates `Replicated` databases and
+`Replicated*MergeTree` tables, and keeps its `config_*` tables in the database
+`rush_config` instead of `default`.
+
+Rush does not convert existing tables. Set the option before the first start,
+on an empty cluster. Startup stops with an error that names the problem if it
+finds plain Rush tables on any replica, or if the option is off and
+`rush_config` exists.
+
+### Requirements
+
+- ClickHouse 26.8 or later. The replicated tables also work on 26.3, but the
+  startup check of `CLICKHOUSE_READ_USER` needs `system.grants.is_wildcard`,
+  which 26.3 and 26.6 do not have.
+- One shard, ClickHouse Keeper, and the macros `{cluster}`, `{shard}` and
+  `{replica}` on every replica. `{cluster}` names a cluster in `remote_servers`
+  that lists all replicas.
+- `distributed_ddl` and `keeper_map_path_prefix` are configured.
+- `CLICKHOUSE_DATABASE` is `observability`.
+- If the user `default` has a password, the cluster in `remote_servers` has a
+  `<secret>`, or a `<user>` and `<password>` for each replica. Without them, no
+  replica can read the state of the others, and startup stops.
+- `CLICKHOUSE_USER` and `CLICKHOUSE_READ_USER` exist on every replica with the
+  same grants.
+
+Store users and row policies in Keeper, so that a new replica has them at once:
+
+```xml
+<user_directories replace="replace">
+    <users_xml><path>users.xml</path></users_xml>
+    <replicated><zookeeper_path>/clickhouse/access</zookeeper_path></replicated>
+</user_directories>
+```
+
+### When a replica is down
+
+Rush starts and keeps working. Config and audit writes normally wait until every
+replica has the row, so a login or a revoked key counts on the next request to
+any replica. While a replica is down, writes do not wait:
+
+- After a crash, ClickHouse needs about 30 seconds to notice. In that time one
+  config write in 10 seconds takes 3 seconds longer, and a Rush start takes up
+  to 30 seconds longer.
+- A replica that returns can answer with old config data until it has the
+  missed rows. A session or key that was revoked in the meantime can work on
+  that replica for this short time.
+- With three or more replicas, the same applies between the replicas that are
+  still up.
+
+Telemetry writes never wait for other replicas.
+
+### Checks and metrics
+
+Every minute Rush checks all replicas that answer. It creates missing databases
+and tenant row policies again. If it cannot repair a replica, it logs an error
+and continues: tenant queries still carry their own tenant filter, and the row
+policies are a second layer. Alert on these metrics, or read
+`clickhouse_replication` in `/api/v1/system/diagnostics`:
+
+| Metric | Healthy value |
+|---|---|
+| `rush_clickhouse_replicas_without_row_policies` | `0` |
+| `rush_clickhouse_replicas_without_databases` | `0` |
+| `rush_clickhouse_plain_tables` | `0` |
+| `rush_clickhouse_replicas_active` | equal to `rush_clickhouse_replicas_registered` |
+| `rush_clickhouse_replica_check_failures_total` | does not increase |
+| `rush_clickhouse_quorum_fallbacks_total` | does not increase |
+
+### Replace or remove a replica
+
+A replica that is gone stays registered, and Rush waits for it in vain. After
+the server is stopped for good, or before you start it again with an empty
+disk, run these statements on another replica. Use the values of its
+`{replica}` and `{shard}` macros:
+
+```sql
+SYSTEM DROP DATABASE REPLICA 'replica-2' FROM SHARD '1' FROM DATABASE observability;
+SYSTEM DROP DATABASE REPLICA 'replica-2' FROM SHARD '1' FROM DATABASE rush_config;
+SYSTEM DROP REPLICA 'replica-2';
+```
+
+Then start the empty server and create `CLICKHOUSE_READ_USER` on it, unless
+users are in Keeper. Rush creates its databases and row policies there within a
+minute, and ClickHouse copies the data. Keep the server out of the load balancer
+until its row count matches the other replicas. If it is killed during this
+copy, start again with an empty disk.
 
 ## Part of Rush
 

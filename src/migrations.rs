@@ -207,7 +207,7 @@ async fn ensure_log_block_columns(client: &Client) -> anyhow::Result<()> {
     if log_block_columns_enabled(&engine_full) {
         return Ok(());
     }
-    match client.query(LOG_BLOCK_COLUMNS_DDL).execute().await {
+    match crate::clickhouse_ddl::execute(client, LOG_BLOCK_COLUMNS_DDL).await {
         Err(error) if crate::clickhouse_client::error_code(&error) == Some(BAD_ARGUMENTS) => {
             tracing::warn!(
                 %error,
@@ -231,12 +231,11 @@ pub async fn upgrade_profile_sample_type(client: &Client, database: &str) -> any
     if exists > 0 {
         return Ok(false);
     }
-    client
-        .query(&format!(
-            "ALTER TABLE `{database}`.profile_samples {PROFILE_SAMPLE_TYPE_UPGRADE}"
-        ))
-        .execute()
-        .await?;
+    crate::clickhouse_ddl::execute(
+        client,
+        &format!("ALTER TABLE `{database}`.profile_samples {PROFILE_SAMPLE_TYPE_UPGRADE}"),
+    )
+    .await?;
     tracing::info!(
         database,
         "upgraded profile_samples: added profile_type with legacy CPU default"
@@ -1102,10 +1101,10 @@ pub async fn apply_row_policies(client: &Client, read_user: &str) -> anyhow::Res
     );
     for table in &tables {
         let create = row_policy_sql(table, read_user, false)?;
-        client.query(&create).execute().await?;
+        crate::clickhouse_ddl::execute(client, &create).await?;
 
         let alter = row_policy_sql(table, read_user, true)?;
-        client.query(&alter).execute().await?;
+        crate::clickhouse_ddl::execute(client, &alter).await?;
     }
     Ok(())
 }
@@ -1118,6 +1117,13 @@ struct ShowPolicyRow {
 #[derive(clickhouse::Row, serde::Deserialize)]
 struct IsolationProbeRow {
     leaked: u64,
+}
+
+/// Whether a policy limits rows to the tenant setting and rejects an empty one.
+pub(crate) fn is_strict_policy(filter: &str) -> bool {
+    filter.contains("tenant_id = getSetting('rush_tenant_id')")
+        && filter.contains("notEmpty(getSetting('rush_tenant_id'))")
+        && !filter.contains("getSetting('rush_tenant_id') = ''")
 }
 
 /// Verify policy definition and behavior through the SELECT-only application
@@ -1136,15 +1142,7 @@ pub async fn verify_row_policies(
         let show =
             format!("SHOW CREATE ROW POLICY tenant_isolation ON observability.{table_identifier}");
         let ddl = admin.query(&show).fetch_one::<ShowPolicyRow>().await?;
-        if !ddl
-            .statement
-            .contains("tenant_id = getSetting('rush_tenant_id')")
-            || !ddl
-                .statement
-                .contains("notEmpty(getSetting('rush_tenant_id'))")
-            || ddl.statement.contains("getSetting('rush_tenant_id') = ''")
-            || !ddl.statement.contains(read_user)
-        {
+        if !is_strict_policy(&ddl.statement) || !ddl.statement.contains(read_user) {
             anyhow::bail!(
                 "row policy on observability.{table} is missing, permissive, or targets the wrong user"
             );
@@ -1183,7 +1181,14 @@ pub async fn run(
         .with_user(user)
         .with_password(password);
 
+    let replicated = crate::clickhouse_ddl::init_from_env()?;
+    crate::replica_guard::preflight(&client, replicated).await?;
+    if replicated {
+        crate::replica_guard::create_databases(&client).await?;
+    }
+
     tracing::info!(
+        replicated,
         "running clickhouse migrations ({} statements)",
         MIGRATIONS.len()
     );
@@ -1191,10 +1196,12 @@ pub async fn run(
     for (i, sql) in MIGRATIONS.iter().enumerate() {
         let preview: String = sql.chars().take(80).collect();
         tracing::debug!("migration {}/{}: {}...", i + 1, MIGRATIONS.len(), preview);
-        client.query(sql).execute().await.map_err(|e| {
-            tracing::error!("migration {}/{} failed: {e}", i + 1, MIGRATIONS.len());
-            e
-        })?;
+        crate::clickhouse_ddl::execute(&client, sql)
+            .await
+            .map_err(|e| {
+                tracing::error!("migration {}/{} failed: {e}", i + 1, MIGRATIONS.len());
+                e
+            })?;
     }
 
     ensure_log_block_columns(&client).await?;
@@ -1262,17 +1269,15 @@ SETTINGS index_granularity = 8192"
     );
 
     tracing::info!(retention_days, "creating audit_events table");
-    client.query(&ddl).execute().await?;
+    crate::clickhouse_ddl::execute(client, &ddl).await?;
     // Additive migration for QAPI-SEC-11. Empty identifiers preserve the
     // canonical format and verification behavior of pre-rotation rows.
-    client
-        .query("ALTER TABLE audit_events ADD COLUMN IF NOT EXISTS key_id String DEFAULT '' AFTER metadata")
-        .execute()
-        .await?;
-    client
-        .query("ALTER TABLE audit_events ADD COLUMN IF NOT EXISTS segment_id String DEFAULT '' AFTER key_id")
-        .execute()
-        .await?;
+    crate::clickhouse_ddl::execute(
+        client,
+        "ALTER TABLE audit_events ADD COLUMN IF NOT EXISTS key_id String DEFAULT '' AFTER metadata",
+    )
+    .await?;
+    crate::clickhouse_ddl::execute(client, "ALTER TABLE audit_events ADD COLUMN IF NOT EXISTS segment_id String DEFAULT '' AFTER key_id").await?;
     Ok(())
 }
 
@@ -1287,10 +1292,11 @@ pub(crate) async fn upgrade_audit_writer_chains(client: &Client) -> anyhow::Resu
         return Ok(false);
     }
     // Empty chain_id preserves the old global chain and its signed bytes.
-    client
-        .query("ALTER TABLE audit_events ADD COLUMN IF NOT EXISTS chain_id String DEFAULT '' AFTER seq")
-        .execute()
-        .await?;
+    crate::clickhouse_ddl::execute(
+        client,
+        "ALTER TABLE audit_events ADD COLUMN IF NOT EXISTS chain_id String DEFAULT '' AFTER seq",
+    )
+    .await?;
     Ok(true)
 }
 
@@ -1569,7 +1575,7 @@ async fn apply_log_schema_optimizations(client: &Client) {
         columns = changed_columns.join(","),
         "optimizing logs columns"
     );
-    if let Err(e) = client.query(&alter_sql).execute().await {
+    if let Err(e) = crate::clickhouse_ddl::execute(client, &alter_sql).await {
         tracing::warn!(
             columns = changed_columns.join(","),
             error = %e,
@@ -1618,7 +1624,7 @@ async fn apply_log_service_projection(client: &Client) {
             projection = LOG_SERVICE_PROJECTION_NAME,
             "creating lightweight logs service projection"
         );
-        if let Err(e) = client.query(LOG_SERVICE_PROJECTION_DDL).execute().await {
+        if let Err(e) = crate::clickhouse_ddl::execute(client, LOG_SERVICE_PROJECTION_DDL).await {
             tracing::warn!(
                 projection = LOG_SERVICE_PROJECTION_NAME,
                 error = %e,
@@ -1638,7 +1644,7 @@ async fn apply_log_service_projection(client: &Client) {
         "ALTER TABLE observability.logs MATERIALIZE PROJECTION {LOG_SERVICE_PROJECTION_NAME} \
          SETTINGS mutations_sync = 1"
     );
-    if let Err(e) = client.query(&materialize).execute().await {
+    if let Err(e) = crate::clickhouse_ddl::execute(client, &materialize).await {
         tracing::warn!(
             projection = LOG_SERVICE_PROJECTION_NAME,
             error = %e,
@@ -1722,7 +1728,7 @@ async fn apply_log_attr_index_granularity(client: &Client) {
         if !index_exists(client, "logs", index.legacy).await {
             continue; // fresh install, or already upgraded
         }
-        if let Err(e) = client.query(index.ddl).execute().await {
+        if let Err(e) = crate::clickhouse_ddl::execute(client, index.ddl).await {
             tracing::warn!(index = index.name, error = %e, "failed to add logs attribute index; keeping the old one");
             continue;
         }
@@ -1730,7 +1736,7 @@ async fn apply_log_attr_index_granularity(client: &Client) {
             "ALTER TABLE observability.logs MATERIALIZE INDEX {} SETTINGS mutations_sync = 2",
             index.name
         );
-        if let Err(e) = client.query(&materialize).execute().await {
+        if let Err(e) = crate::clickhouse_ddl::execute(client, &materialize).await {
             tracing::warn!(index = index.name, error = %e, "failed to materialize logs attribute index; keeping the old one");
             continue;
         }
@@ -1743,7 +1749,7 @@ async fn apply_log_attr_index_granularity(client: &Client) {
             "ALTER TABLE observability.logs DROP INDEX IF EXISTS {}",
             index.legacy
         );
-        if let Err(e) = client.query(&drop_ddl).execute().await {
+        if let Err(e) = crate::clickhouse_ddl::execute(client, &drop_ddl).await {
             tracing::warn!(index = index.legacy, error = %e, "failed to drop granularity-1 logs attribute index");
         }
     }
@@ -1863,7 +1869,7 @@ async fn apply_skip_indexes(client: &Client) {
                         "ALTER TABLE observability.{} DROP INDEX IF EXISTS {}",
                         p.table, want_name
                     );
-                    if let Err(e) = client.query(&drop_ddl).execute().await {
+                    if let Err(e) = crate::clickhouse_ddl::execute(client, &drop_ddl).await {
                         tracing::warn!(table = p.table, index = want_name, error = %e,
                             "failed to drop stale search index — leaving it in place");
                     }
@@ -1874,7 +1880,7 @@ async fn apply_skip_indexes(client: &Client) {
         // 1. Ensure the desired index exists (create + materialize) BEFORE dropping anything.
         if !index_exists(client, p.table, want_name).await {
             tracing::info!(table = p.table, index = want_name, "creating search index");
-            if let Err(e) = client.query(want_ddl).execute().await {
+            if let Err(e) = crate::clickhouse_ddl::execute(client, want_ddl).await {
                 tracing::warn!(table = p.table, index = want_name, error = %e,
                     "failed to create search index — leaving existing indexes intact");
                 continue; // do NOT drop anything if we couldn't create the replacement
@@ -1883,7 +1889,7 @@ async fn apply_skip_indexes(client: &Client) {
                 "ALTER TABLE observability.{} MATERIALIZE INDEX {} SETTINGS mutations_sync = 2",
                 p.table, want_name
             );
-            if let Err(e) = client.query(&materialize).execute().await {
+            if let Err(e) = crate::clickhouse_ddl::execute(client, &materialize).await {
                 tracing::warn!(table = p.table, index = want_name, error = %e, "failed to materialize search index");
                 continue;
             }
@@ -1905,7 +1911,7 @@ async fn apply_skip_indexes(client: &Client) {
                     "ALTER TABLE observability.{} DROP INDEX IF EXISTS {}",
                     p.table, name
                 );
-                if let Err(e) = client.query(&drop_ddl).execute().await {
+                if let Err(e) = crate::clickhouse_ddl::execute(client, &drop_ddl).await {
                     tracing::warn!(table = p.table, index = name, error = %e, "failed to drop superseded index");
                 }
             }
@@ -1929,7 +1935,7 @@ async fn apply_skip_indexes(client: &Client) {
                         "ALTER TABLE observability.{} DROP INDEX IF EXISTS {}",
                         p.table, name
                     );
-                    if let Err(e) = client.query(&drop_ddl).execute().await {
+                    if let Err(e) = crate::clickhouse_ddl::execute(client, &drop_ddl).await {
                         tracing::warn!(table = p.table, index = name, error = %e, "failed to drop substring index");
                     }
                 }
@@ -1944,14 +1950,14 @@ async fn apply_skip_indexes(client: &Client) {
                 index = p.ngram_name,
                 "creating substring index"
             );
-            if let Err(e) = client.query(p.ngram_ddl).execute().await {
+            if let Err(e) = crate::clickhouse_ddl::execute(client, p.ngram_ddl).await {
                 tracing::warn!(table = p.table, index = p.ngram_name, error = %e, "failed to create substring index");
             } else {
                 let materialize = format!(
                     "ALTER TABLE observability.{} MATERIALIZE INDEX {} SETTINGS mutations_sync = 2",
                     p.table, p.ngram_name
                 );
-                match client.query(&materialize).execute().await {
+                match crate::clickhouse_ddl::execute(client, &materialize).await {
                     Ok(()) => {
                         ngram_ready = true;
                         ngram_materialized_now = true;
@@ -1978,7 +1984,7 @@ async fn apply_skip_indexes(client: &Client) {
                 "ALTER TABLE observability.{} MATERIALIZE INDEX {} SETTINGS mutations_sync = 2",
                 p.table, p.ngram_name
             );
-            if let Err(e) = client.query(&materialize).execute().await {
+            if let Err(e) = crate::clickhouse_ddl::execute(client, &materialize).await {
                 tracing::warn!(table = p.table, index = p.ngram_name, error = %e, "could not verify substring index materialization");
                 ngram_ready = false;
             }
@@ -1998,7 +2004,7 @@ async fn apply_skip_indexes(client: &Client) {
                     "ALTER TABLE observability.{} DROP INDEX IF EXISTS {}",
                     p.table, name
                 );
-                if let Err(e) = client.query(&drop_ddl).execute().await {
+                if let Err(e) = crate::clickhouse_ddl::execute(client, &drop_ddl).await {
                     tracing::warn!(table = p.table, index = name, error = %e, "failed to drop superseded substring index");
                 }
             }
@@ -2017,7 +2023,7 @@ async fn apply_skip_indexes(client: &Client) {
         if index_exists(client, "spans", name).await {
             tracing::info!(index = name, "dropping obsolete spans full-text index");
             let drop_ddl = format!("ALTER TABLE observability.spans DROP INDEX IF EXISTS {name}");
-            if let Err(e) = client.query(&drop_ddl).execute().await {
+            if let Err(e) = crate::clickhouse_ddl::execute(client, &drop_ddl).await {
                 tracing::warn!(index = name, error = %e, "failed to drop obsolete spans search index");
             }
         }
@@ -2052,7 +2058,7 @@ async fn ttl_matches(client: &Client, table: &str, days: u32) -> bool {
 async fn apply_retention_ttl(client: &Client, config: &RushConfig) -> anyhow::Result<()> {
     let days = config.retention.defaults.profiles_days.clamp(1, 3650);
     if !ttl_matches(client, "profile_samples", days).await {
-        client.query(&format!("ALTER TABLE observability.profile_samples MODIFY TTL toDateTime(timestamp) + INTERVAL {days} DAY DELETE SETTINGS materialize_ttl_after_modify = 0")).execute().await?;
+        crate::clickhouse_ddl::execute(client, &format!("ALTER TABLE observability.profile_samples MODIFY TTL toDateTime(timestamp) + INTERVAL {days} DAY DELETE SETTINGS materialize_ttl_after_modify = 0")).await?;
     }
     apply_retention_ttls(
         client,
@@ -2147,7 +2153,7 @@ pub async fn apply_retention_ttls(
                 continue;
             }
         };
-        if let Err(e) = client.query(&sql).execute().await {
+        if let Err(e) = crate::clickhouse_ddl::execute(client, &sql).await {
             tracing::warn!("failed to set TTL on {table}: {e}");
         }
     }
@@ -2161,14 +2167,8 @@ pub async fn apply_replay_retention_ttl(client: &Client, days: u32) -> anyhow::R
     if ttl_matches(client, "rum_replay", days).await {
         return Ok(());
     }
-    client
-        .query(&retention_ttl_sql(
-            "rum_replay",
-            "toDateTime(chunk_ts)",
-            days,
-        )?)
-        .execute()
-        .await?;
+    let sql = retention_ttl_sql("rum_replay", "toDateTime(chunk_ts)", days)?;
+    crate::clickhouse_ddl::execute(client, &sql).await?;
     Ok(())
 }
 
@@ -2264,7 +2264,7 @@ async fn apply_storage_policy(client: &Client, config: &RushConfig) {
         // Always assign the tiered policy so the cold volume is available
         let policy_sql =
             format!("ALTER TABLE observability.{table} MODIFY SETTING storage_policy = 'tiered'");
-        if let Err(e) = client.query(&policy_sql).execute().await {
+        if let Err(e) = crate::clickhouse_ddl::execute(client, &policy_sql).await {
             tracing::warn!("could not set tiered storage on {table} (non-fatal): {e}");
             continue; // no point setting TTL MOVE if the policy didn't apply
         }
@@ -2293,7 +2293,7 @@ async fn apply_storage_policy(client: &Client, config: &RushConfig) {
              {ts_expr} + INTERVAL {delete_days} DAY DELETE \
              SETTINGS materialize_ttl_after_modify = 0"
         );
-        if let Err(e) = client.query(&sql).execute().await {
+        if let Err(e) = crate::clickhouse_ddl::execute(client, &sql).await {
             tracing::warn!("could not set TTL MOVE on {table} (non-fatal): {e}");
         }
     }

@@ -1,10 +1,10 @@
+use crate::replicated_write::ConfigClient;
 use crate::timestamps::{TimestampExt, parse_clickhouse};
 use argon2::{
     Argon2,
     password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString, rand_core::OsRng},
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use clickhouse::Client;
 use dashmap::DashMap;
 use hmac::{Hmac, Mac};
 use openssl::symm::Cipher;
@@ -1988,7 +1988,7 @@ mod auth_storage_tests {
         assert!(session_validation.contains("s.user_version = u.version"));
 
         let migration = source
-            .rsplit_once("async fn run_migrations")
+            .rsplit_once("fn ddls()")
             .map(|(_, method)| method)
             .expect("config migrations must exist")
             .split("// ── Helpers")
@@ -2025,7 +2025,7 @@ mod auth_storage_tests {
         assert!(validation.contains("_ => return None"));
 
         let migration = source
-            .rsplit_once("async fn run_migrations")
+            .rsplit_once("fn ddls()")
             .map(|(_, method)| method)
             .expect("config migrations must exist")
             .split("// ── Helpers")
@@ -2912,7 +2912,7 @@ mod default_detection_rule_tests {
 
 pub struct ConfigDb {
     metrics: std::sync::OnceLock<std::sync::Arc<crate::self_metrics::SelfMetrics>>,
-    pub client: Client,
+    pub client: ConfigClient,
     tenant_flags_inflight: DashMap<String, ConfigFlight<TenantFlags>>,
     ingest_policy_inflight: DashMap<String, ConfigFlight<Option<IngestPolicy>>>,
     api_key_inflight: DashMap<String, ConfigFlight<Option<ApiKeyGrant>>>,
@@ -3118,10 +3118,15 @@ impl ConfigDb {
         )?;
         let session_policy = SessionPolicy::from_env()?;
         let session_hmac_secret = session_hmac_secret_from_env()?;
-        let client = crate::clickhouse_client::connect(url)?
+        let mut client = crate::clickhouse_client::connect(url)?
             .with_validation(false)
             .with_user(user)
             .with_password(password);
+        if crate::clickhouse_ddl::init_from_env()? {
+            crate::replicated_write::refresh_replicas(&client).await?;
+            client = client.with_database(crate::clickhouse_ddl::CONFIG_DATABASE);
+        }
+        let client = ConfigClient::new(client);
         let db = Self {
             metrics: std::sync::OnceLock::new(),
             client,
@@ -3142,14 +3147,13 @@ impl ConfigDb {
         db.initialize_sso_claim_store().await?;
         if db.sso_claim_store_mode == SsoClaimStoreMode::Keeper {
             // Reservations have no expiry and must never share the SSO cleanup job.
-            db.client
-                .query(
-                    "CREATE TABLE IF NOT EXISTS config_tenant_name_reservations (
+            crate::clickhouse_ddl::execute(
+                db.client.raw(),
+                "CREATE TABLE IF NOT EXISTS config_tenant_name_reservations (
                 normalized_name String, tenant_id String
             ) ENGINE = KeeperMap('tenant_name_reservations') PRIMARY KEY normalized_name",
-                )
-                .execute()
-                .await?;
+            )
+            .await?;
         }
         // Do this at startup so the first unknown-user login has no one-time
         // initialization cost that could become a timing signal.
@@ -3177,7 +3181,7 @@ impl ConfigDb {
                  claimed_at Int64\
              ) ENGINE = KeeperMap('sso_one_time_claims') PRIMARY KEY claim_key"
         );
-        self.client.query(&ddl).execute().await.map_err(|error| {
+        crate::clickhouse_ddl::execute(self.client.raw(), &ddl).await.map_err(|error| {
             anyhow::anyhow!(
                 "durable SSO replay store initialization failed; configure ClickHouse Keeper and keeper_map_path_prefix (required in production, including one replica): {error}"
             )
@@ -3189,8 +3193,9 @@ impl ConfigDb {
         Ok(())
     }
 
-    async fn run_migrations(&self) -> anyhow::Result<()> {
-        let ddls = vec![
+    /// Schema of the config tables, in the order that startup runs it.
+    pub(crate) fn ddls() -> Vec<&'static str> {
+        vec![
             crate::quality_engine::HISTORY_DDL,
             crate::quality_engine::SNAPSHOT_DDL,
             // ── Tenants ──────────────────────────────────────────────────────────
@@ -4091,16 +4096,17 @@ impl ConfigDb {
                 is_deleted UInt8 DEFAULT 0
             ) ENGINE = ReplacingMergeTree(version)
             ORDER BY (id)",
-        ];
+        ]
+    }
 
-        for ddl in ddls {
-            self.client
-                .query(ddl)
-                .execute()
+    async fn run_migrations(&self) -> anyhow::Result<()> {
+        let client = self.client.raw();
+        for ddl in Self::ddls() {
+            crate::clickhouse_ddl::execute(client, ddl)
                 .await
                 .map_err(|e| anyhow::anyhow!("DDL failed: {e}\nSQL: {ddl}"))?;
         }
-        crate::edition::run_migrations(&self.client).await?;
+        crate::edition::run_migrations(client).await?;
         Ok(())
     }
 
@@ -4150,6 +4156,7 @@ impl ConfigDb {
             let cleanup = format!("DELETE FROM {SSO_CLAIM_KEEPER_TABLE} WHERE expires_at <= ?");
             if let Err(error) = self
                 .client
+                .raw()
                 .query(&cleanup)
                 .with_setting("keeper_map_strict_mode", "1")
                 .bind(now)
@@ -4168,6 +4175,7 @@ impl ConfigDb {
         );
         match self
             .client
+            .raw()
             .query(&insert)
             .with_setting("keeper_map_strict_mode", "1")
             // Async insertion can batch two claims for the same key into one
@@ -4497,7 +4505,7 @@ impl ConfigDb {
             // Single-process development holds tenant_creation_lock through insert.
             return Ok(());
         }
-        let insert = self.client.query(
+        let insert = self.client.raw().query(
             "INSERT INTO config_tenant_name_reservations (normalized_name, tenant_id) VALUES (?, ?)"
         ).with_setting("keeper_map_strict_mode", "1")
             .with_setting("async_insert", "0")
@@ -13056,9 +13064,11 @@ pub(crate) mod session_tenant_regressions {
     pub(crate) fn config(mock: &Mock) -> ConfigDb {
         ConfigDb {
             metrics: std::sync::OnceLock::new(),
-            client: Client::default()
-                .with_url(mock.url())
-                .with_compression(clickhouse::Compression::None),
+            client: ConfigClient::new(
+                clickhouse::Client::default()
+                    .with_url(mock.url())
+                    .with_compression(clickhouse::Compression::None),
+            ),
             tenant_flags_inflight: DashMap::new(),
             ingest_policy_inflight: DashMap::new(),
             api_key_inflight: DashMap::new(),
@@ -13360,7 +13370,7 @@ pub(crate) mod session_tenant_regressions {
             db.tenant_access_checked("t").await.unwrap(),
             Some((true, false))
         );
-        db.client = Client::default().with_url(url);
+        db.client = ConfigClient::new(clickhouse::Client::default().with_url(url));
         let (a, b) = tokio::time::timeout(Duration::from_secs(5), async {
             tokio::join!(db.tenant_flags("t"), db.tenant_flags("t"))
         })

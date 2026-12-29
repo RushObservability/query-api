@@ -48,6 +48,7 @@ async fn main() -> anyhow::Result<()> {
         .with_database(&clickhouse_db)
         .with_user(&clickhouse_user)
         .with_password(&clickhouse_password);
+    let write_ch = rush_api::replicated_write::unconfirmed_writes(write_ch);
 
     let read_user = std::env::var("CLICKHOUSE_READ_USER")?;
     let read_password = std::env::var("CLICKHOUSE_READ_PASSWORD")?;
@@ -75,6 +76,11 @@ async fn main() -> anyhow::Result<()> {
     // The standalone worker exports the same bounded metrics as the API process.
     let self_metrics = Arc::new(rush_api::self_metrics::SelfMetrics::new());
     config_db.attach_metrics(self_metrics.clone());
+    rush_api::replica_guard::spawn(
+        write_ch.clone(),
+        Some(read_user.clone()),
+        self_metrics.clone(),
+    );
     rush_api::process_metrics::spawn(self_metrics.clone());
     let query_limits = rush_api::query_governor::QueryGovernorConfig::at_startup(
         config_db
@@ -95,7 +101,7 @@ async fn main() -> anyhow::Result<()> {
     let _metrics_server =
         rush_api::worker_metrics::spawn(self_metrics.clone(), shutdown.clone()).await?;
     let election = rush_api::leader::LeaderElection::from_env(
-        config_db.client.clone(),
+        config_db.client.raw().clone(),
         &rush_api::stats_engine::configured_instance_id(),
         self_metrics.clone(),
         Some(shutdown.clone()),

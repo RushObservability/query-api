@@ -716,17 +716,14 @@ fn sourcemap_id(row: &SourcemapRow) -> String {
 }
 
 async fn write_sourcemap(state: &AppState, row: &SourcemapRow) -> Result<(), ApiError> {
-    let mut insert = state
-        .config_db
-        .client
-        .insert::<SourcemapRow>("config_rum_sourcemaps")
-        .await
-        .map_err(internal("rum_sourcemaps"))?;
-    insert
-        .write(row)
-        .await
-        .map_err(internal("rum_sourcemaps"))?;
-    insert.end().await.map_err(internal("rum_sourcemaps"))
+    crate::replicated_write::insert_rows::<SourcemapRow>(
+        state.config_db.client.raw(),
+        "config_rum_sourcemaps",
+        None,
+        std::slice::from_ref(row),
+    )
+    .await
+    .map_err(internal("rum_sourcemaps"))
 }
 
 #[derive(Debug, Deserialize)]
