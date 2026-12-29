@@ -2826,6 +2826,8 @@ pub async fn delete_idp_group_mapping(
 
 // ── SAML Assertion Consumer Service ──
 
+pub const MAX_SAML_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+
 /// POST /auth/sso/acs -- SAML ACS endpoint.
 /// The IdP posts the SAMLResponse here after user authenticates.
 pub async fn sso_acs(
@@ -2846,7 +2848,7 @@ async fn sso_acs_inner(
     headers: HeaderMap,
     body: String,
 ) -> Result<axum::response::Response, (StatusCode, String)> {
-    if body.len() > 2 * 1024 * 1024 {
+    if body.len() > MAX_SAML_RESPONSE_BYTES {
         return Err((
             StatusCode::PAYLOAD_TOO_LARGE,
             "SAML response is too large".to_string(),

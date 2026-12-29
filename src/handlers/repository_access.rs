@@ -1,11 +1,11 @@
 use axum::{
-    Json,
+    Extension, Json,
     extract::State,
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
 };
 
-use crate::AppState;
+use crate::{AppState, TenantContext};
 
 #[derive(serde::Deserialize)]
 pub struct RepositoryAccessAudit {
@@ -35,8 +35,22 @@ fn audit_action(action: &str) -> Option<&'static str> {
     }
 }
 
+fn require_scoped_tenant(
+    event: &RepositoryAccessAudit,
+    tenant: &TenantContext,
+) -> Result<(), (StatusCode, String)> {
+    if event.tenant_id != tenant.tenant_id {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "repository audit tenant does not match request scope".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 pub async fn audit_repository_access(
     State(state): State<AppState>,
+    Extension(tenant): Extension<TenantContext>,
     headers: HeaderMap,
     Json(event): Json<RepositoryAccessAudit>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
@@ -46,6 +60,7 @@ pub async fn audit_repository_access(
             "invalid internal credential".to_string(),
         ));
     }
+    require_scoped_tenant(&event, &tenant)?;
     let Some(action) = audit_action(&event.action) else {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -76,7 +91,7 @@ pub async fn audit_repository_access(
         .log(
             crate::audit::AuditEvent::new(action, "system")
                 .actor_name("sre-agent")
-                .tenant(event.tenant_id)
+                .tenant(tenant.tenant_id)
                 .resource("repository", &event.repository)
                 .outcome(outcome)
                 .metadata(
@@ -96,7 +111,9 @@ pub async fn audit_repository_access(
 
 #[cfg(test)]
 mod tests {
-    use super::audit_action;
+    use super::{RepositoryAccessAudit, audit_action, require_scoped_tenant};
+    use crate::TenantContext;
+    use axum::http::StatusCode;
 
     #[test]
     fn action_names_are_stable() {
@@ -106,5 +123,23 @@ mod tests {
         assert_eq!(audit_action("compare"), Some("repository.compare"));
         assert_eq!(audit_action("write"), None);
         assert_eq!(audit_action(""), None);
+    }
+
+    #[test]
+    fn repository_audit_tenant_must_match_delegated_scope() {
+        let event: RepositoryAccessAudit = serde_json::from_value(serde_json::json!({
+            "tenant_id": "other-tenant", "service_name": "api", "repository": "repo", "action": "read"
+        })).unwrap();
+        let tenant = TenantContext {
+            tenant_id: "authorized-tenant".to_string(),
+        };
+        assert_eq!(
+            require_scoped_tenant(&event, &tenant).unwrap_err().0,
+            StatusCode::FORBIDDEN
+        );
+        let tenant = TenantContext {
+            tenant_id: "other-tenant".to_string(),
+        };
+        assert!(require_scoped_tenant(&event, &tenant).is_ok());
     }
 }
