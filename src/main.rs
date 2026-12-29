@@ -4488,7 +4488,11 @@ async fn main() -> anyhow::Result<()> {
         // SSO login flow (OIDC + SAML)
         .route("/auth/sso/login", get(handlers::sso::sso_login))
         .route("/auth/sso/callback", get(handlers::sso::sso_callback))
-        .route("/auth/sso/acs", post(handlers::sso::sso_acs))
+        .route(
+            "/auth/sso/acs",
+            post(handlers::sso::sso_acs)
+                .layer(DefaultBodyLimit::max(handlers::sso::MAX_SAML_RESPONSE_BYTES)),
+        )
         .route("/auth/sso/metadata", get(handlers::sso::sso_metadata))
         // SSO config admin endpoints
         .route(
@@ -5148,7 +5152,7 @@ mod tenant_auth_tests {
         for route in [
             ".route(\"/auth/sso/login\", get(handlers::sso::sso_login))",
             ".route(\"/auth/sso/callback\", get(handlers::sso::sso_callback))",
-            ".route(\"/auth/sso/acs\", post(handlers::sso::sso_acs))",
+            "post(handlers::sso::sso_acs)\n                .layer(DefaultBodyLimit::max(handlers::sso::MAX_SAML_RESPONSE_BYTES))",
             ".route(\"/auth/sso/metadata\", get(handlers::sso::sso_metadata))",
             ".route(\"/api/v1/sso/status\", get(handlers::sso::sso_status))",
             ".route(\"/api/v1/auth/login\", post(handlers::auth::login))",
