@@ -1,3 +1,6 @@
+use std::collections::BTreeSet;
+
+use anyhow::Context;
 use clickhouse::Client;
 
 use crate::config::RushConfig;
@@ -1027,6 +1030,13 @@ pub(crate) fn quote_table_identifier(value: &str) -> anyhow::Result<String> {
     Ok(format!("`{value}`"))
 }
 
+/// Rows that a tenant read may return. The row policies and the filter in each
+/// query use the same rule. An empty tenant matches nothing.
+const TENANT_RULE: &str =
+    "notEmpty(getSetting('rush_tenant_id')) AND tenant_id = getSetting('rush_tenant_id')";
+/// A tenant that does not exist, so that a read as this one must find no rows.
+const POLICY_PROBE_TENANT: &str = "__rush_policy_probe__";
+
 fn row_policy_sql(table: &str, read_user: &str, alter: bool) -> anyhow::Result<String> {
     let verb = if alter {
         "ALTER ROW POLICY"
@@ -1036,8 +1046,7 @@ fn row_policy_sql(table: &str, read_user: &str, alter: bool) -> anyhow::Result<S
     let table = quote_table_identifier(table)?;
     Ok(format!(
         "{verb} tenant_isolation ON observability.{table} \
-         FOR SELECT USING notEmpty(getSetting('rush_tenant_id')) \
-         AND tenant_id = getSetting('rush_tenant_id') TO {read_user}"
+         FOR SELECT USING {TENANT_RULE} TO {read_user}"
     ))
 }
 
@@ -1055,16 +1064,19 @@ fn is_managed_policy_table(table: &str) -> bool {
 /// `.inner_id.*` backing tables for materialized views, so their generated names
 /// must be discovered after migrations and protected before startup continues.
 pub(crate) async fn tenant_policy_tables(client: &Client) -> anyhow::Result<Vec<String>> {
-    let rows = client
-        .query(
-            "SELECT DISTINCT table FROM system.columns \
+    // A replica that is not ready yet does not have all tables.
+    let rows = crate::replica_guard::on_every_server(client, |table| {
+        format!(
+            "SELECT DISTINCT table FROM {} \
              WHERE database = 'observability' AND name = 'tenant_id' \
                AND NOT startsWith(table, 'config_') \
                AND table != 'audit_events' \
                AND NOT endsWith(table, '_mv')",
+            table("columns")
         )
-        .fetch_all::<TenantTableRow>()
-        .await?;
+    })
+    .fetch_all::<TenantTableRow>()
+    .await?;
     let missing: Vec<String> = rows
         .iter()
         .filter(|row| !is_managed_policy_table(&row.table))
@@ -1123,25 +1135,107 @@ pub async fn apply_row_policies(client: &Client, read_user: &str) -> anyhow::Res
     refused.map_or(Ok(()), |error| Err(error.into()))
 }
 
-/// Apply the row policies at startup, then verify them on the connected server.
+/// Value of `additional_table_filters` that limits every tenant table to the
+/// tenant of the query. `tables` adds to the fixed ones.
+pub(crate) fn tenant_table_filters(tables: &BTreeSet<String>) -> String {
+    let names: BTreeSet<&str> = ROW_POLICY_TABLES
+        .iter()
+        .copied()
+        .chain(tables.iter().map(String::as_str))
+        // The names come from ClickHouse. One with a quote would end the text.
+        // Startup stops for such a name, because it cannot be protected.
+        .filter(|table| quote_table_identifier(table).is_ok())
+        .collect();
+    let rule = TENANT_RULE.replace('\'', "\\'");
+    let filters: Vec<_> = names
+        .iter()
+        .map(|table| format!("'observability.{table}':'{rule}'"))
+        .collect();
+    format!("{{{}}}", filters.join(","))
+}
+
+/// Set up both protections for tenant reads at startup: the filter that Rush
+/// sends with each query, and the row policies on the server.
 ///
-/// On replicated ClickHouse, applying them also fails if another replica
-/// refuses, for example a rebuilt one that lacks the read user. That must not
-/// stop Rush: the verification decides, and `replica_guard` reports and repairs
-/// the other replica.
+/// The filter must work, or startup stops. Without replication, the policies
+/// must be correct too. On replicated ClickHouse, Rush also starts if a replica
+/// lacks policies: the filter holds there, and `replica_guard` reports and
+/// repairs the replica. False means that the policies are not verified.
 pub async fn enforce_row_policies(
     admin: &Client,
     read: &Client,
     read_user: &str,
-) -> anyhow::Result<()> {
-    match apply_row_policies(admin, read_user).await {
-        Err(error) if crate::clickhouse_ddl::replicated() => tracing::error!(
-            %error,
-            "tenant row policies could not be created on every replica"
-        ),
-        result => result?,
+) -> anyhow::Result<bool> {
+    let applied = apply_row_policies(admin, read_user).await;
+    if !crate::clickhouse_ddl::replicated() {
+        applied?;
+        verify_tenant_filter(admin, read, read_user).await?;
+        verify_row_policies(admin, read, read_user).await?;
+        return Ok(true);
     }
-    verify_row_policies(admin, read, read_user).await
+    verify_tenant_filter(admin, read, read_user).await?;
+    let verified = match applied {
+        Ok(()) => verify_row_policies(admin, read, read_user).await,
+        error => error,
+    };
+    if let Err(error) = &verified {
+        tracing::error!(
+            %error,
+            "tenant row policies are not verified on every ClickHouse replica; tenant reads are \
+             limited by the filter in each query"
+        );
+    }
+    Ok(verified.is_ok())
+}
+
+/// Verify that ClickHouse applies the filter that [`crate::tenant_query`] sends.
+async fn verify_tenant_filter(
+    admin: &Client,
+    read: &Client,
+    read_user: &str,
+) -> anyhow::Result<()> {
+    let tables = tenant_policy_tables(admin).await?;
+    crate::add_tenant_tables(&tables);
+
+    // No policy limits `system.one`, so only the filter can hide its row.
+    let unfiltered = |client: &Client| {
+        client
+            .query("SELECT count() FROM system.one")
+            .with_setting("additional_table_filters", "{'system.one':'dummy = 1'}")
+            .fetch_one::<u64>()
+    };
+    let rows = match unfiltered(read).await {
+        Err(error) if crate::replica_guard::lacks_read_user(admin, read_user, &error).await => {
+            unfiltered(admin).await
+        }
+        result => result,
+    };
+    anyhow::ensure!(
+        rows.context("the tenant filter could not be verified")? == 0,
+        "ClickHouse does not apply additional_table_filters, which limits tenant reads"
+    );
+
+    // The admin user has no policy either, so a table with rows proves that the
+    // filter names it correctly.
+    for table in &tables {
+        let table_identifier = quote_table_identifier(table)?;
+        let sql = format!(
+            "SELECT count() FROM (SELECT 1 FROM observability.{table_identifier} \
+             WHERE tenant_id != getSetting('rush_tenant_id') LIMIT 1)"
+        );
+        let leaked = match crate::tenant_query(admin, &sql, POLICY_PROBE_TENANT)
+            .fetch_one::<u64>()
+            .await
+        {
+            Err(error) if crate::replica_guard::lacks_tables(&error) => continue,
+            result => result?,
+        };
+        anyhow::ensure!(
+            leaked == 0,
+            "the tenant filter does not limit observability.{table}"
+        );
+    }
+    Ok(())
 }
 
 #[derive(clickhouse::Row, serde::Deserialize)]
@@ -1189,7 +1283,7 @@ pub async fn verify_row_policies(
         );
         let row = read
             .query(&probe)
-            .with_setting("rush_tenant_id", "__rush_policy_probe__")
+            .with_setting("rush_tenant_id", POLICY_PROBE_TENANT)
             .with_setting("max_execution_time", "10")
             .fetch_one::<IsolationProbeRow>()
             .await?;
@@ -2559,6 +2653,20 @@ mod row_policy_tests {
 
         let sql = row_policy_sql(table, "rushquery", false).unwrap();
         assert!(sql.contains("ON observability.`.inner_id.12f631ec-c195-4164-becb-584e3bf96aca`"));
+    }
+
+    #[test]
+    fn tenant_filters_use_the_policy_rule_for_every_tenant_table() {
+        let inner = ".inner_id.12f631ec-c195-4164-becb-584e3bf96aca";
+        let filters = tenant_table_filters(&[inner.to_string(), "x':'1','y".to_string()].into());
+        let rule = "notEmpty(getSetting(\\'rush_tenant_id\\')) \
+            AND tenant_id = getSetting(\\'rush_tenant_id\\')";
+        for table in ROW_POLICY_TABLES.iter().chain([&inner]) {
+            let entry = format!("'observability.{table}':'{rule}'");
+            assert!(filters.contains(&entry), "{table}: {filters}");
+        }
+        assert_eq!(filters.matches("':'").count(), ROW_POLICY_TABLES.len() + 1);
+        assert!(filters.starts_with("{'") && filters.ends_with("'}"));
     }
 
     #[test]

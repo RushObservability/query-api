@@ -686,6 +686,9 @@ mod tests {
             "mysql('host', 'db', 'table', 'u', 'p')",
             "postgresql('host', 'db', 'table', 'u', 'p')",
             "numbers(10)",
+            // These read telemetry tables without the filter of tenant_query.
+            "merge('observability', '^logs$')",
+            "clusterAllReplicas('main', 'observability', 'logs')",
         ] {
             let sql = format!("SELECT value FROM {source}");
             assert!(compile(&sql).is_err(), "accepted: {sql}");

@@ -163,7 +163,10 @@ pub async fn diagnostics(
     ))?;
     let auth = &snapshot.auth;
     let audit = state.audit.health();
-    let secure = crate::row_policy_supported() && auth.secure() && audit.ready;
+    let secure = crate::row_policy_supported()
+        && crate::replica_guard::row_policies_are_complete()
+        && auth.secure()
+        && audit.ready;
     let mut body = json!({
         "shutdown": state.shutdown.is_requested(),
         "tenant_isolation": crate::tenant_isolation_status(),

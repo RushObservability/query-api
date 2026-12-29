@@ -5,9 +5,14 @@
 //! at a server that has data.
 
 use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use clickhouse::Client;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
 use rush_api::ch_writer::{SpoolBatch, try_insert};
 use rush_api::clickhouse_config::ConfigDb;
 use rush_api::models::profile::ProfileRow;
@@ -77,6 +82,36 @@ impl Cluster {
         })
         .await
     }
+}
+
+/// A load balancer that sends each request to the other server, also requests
+/// of the same client. Returns its URL, and the count that selects the server.
+async fn load_balancer(servers: &[String; 2]) -> anyhow::Result<(String, Arc<AtomicUsize>)> {
+    let servers = servers
+        .clone()
+        .map(|url| url.trim_start_matches("http://").to_string());
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}", listener.local_addr()?);
+    let next = Arc::new(AtomicUsize::new(0));
+    let count = next.clone();
+    tokio::spawn(async move {
+        while let Ok((mut client, _)) = listener.accept().await {
+            let server = servers[count.fetch_add(1, Ordering::SeqCst) % 2].clone();
+            tokio::spawn(async move {
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    head.push(client.read_u8().await?);
+                }
+                // The server then ends the connection after one answer.
+                head.truncate(head.len() - 2);
+                head.extend(b"connection: close\r\n\r\n");
+                let mut server = TcpStream::connect(server).await?;
+                server.write_all(&head).await?;
+                tokio::io::copy_bidirectional(&mut client, &mut server).await
+            });
+        }
+    });
+    Ok((url, next))
 }
 
 async fn eventually<F, Fut>(what: &str, check: F) -> anyhow::Result<()>
@@ -370,8 +405,6 @@ async fn missing_policies_are_created_again(
 async fn startup_continues_while_a_replica_lacks_the_read_user(
     cluster: &Cluster,
 ) -> anyhow::Result<()> {
-    let grant = format!("GRANT SELECT ON observability.* TO {READER}");
-    cluster.run(1, &grant).await?;
     let tables = cluster
         .server(1)
         .query(
@@ -379,6 +412,12 @@ async fn startup_continues_while_a_replica_lacks_the_read_user(
         )
         .fetch_all::<String>()
         .await?;
+    let grants: Vec<_> = tables
+        .iter()
+        .map(|table| format!("SELECT ON observability.`{table}`"))
+        .collect();
+    let grant = format!("GRANT {} TO {READER}", grants.join(", "));
+    cluster.run(1, &grant).await?;
     for number in [1, 2] {
         for table in &tables {
             let drop = format!("DROP ROW POLICY tenant_isolation ON observability.`{table}`");
@@ -387,15 +426,34 @@ async fn startup_continues_while_a_replica_lacks_the_read_user(
     }
     cluster.run(2, &format!("DROP USER {READER}")).await?;
 
-    let enforce = |number| async move {
-        let admin = cluster.server(number);
-        let read = cluster.server(number).with_user(READER);
-        migrations::enforce_row_policies(&admin, &read, READER).await
+    let (balanced, next) = load_balancer(&cluster.urls).await?;
+    let start = |url: &str, user: &'static str| {
+        let admin = cluster.server(1).with_url(url);
+        async move {
+            let read = admin.clone().with_user(user);
+            let verified = migrations::enforce_row_policies(&admin, &read, user).await?;
+            rush_api::verify_read_grants(&admin, &read, user).await?;
+            anyhow::Ok(verified)
+        }
     };
-    enforce(1).await?;
+    let [first, second] = &cluster.urls;
+    assert!(!start(first, READER).await?);
+    assert!(!start(second, READER).await?, "this server lacks the user");
+    // Begin at each server, so that each read reaches the bad one once. The two
+    // reads of the grant check need their own round, because startup sends more
+    // requests if a read before them failed.
+    let admin = cluster.server(1).with_url(&balanced);
+    let read = admin.clone().with_user(READER);
+    for server in [0, 1] {
+        next.store(server, Ordering::SeqCst);
+        assert!(!start(&balanced, READER).await?);
+        next.store(server, Ordering::SeqCst);
+        rush_api::verify_read_grants(&admin, &read, READER).await?;
+    }
+    let error = start(first, "rush_no_such_reader").await.unwrap_err();
     assert!(
-        enforce(2).await.is_err(),
-        "the connected server must have every policy"
+        format!("{error:#}").contains("AUTHENTICATION_FAILED"),
+        "a user that no replica has is a wrong configuration: {error:#}"
     );
     let missing = |replicas: &[replica_guard::ReplicaHealth]| {
         let mut missing: Vec<_> = replicas
@@ -421,12 +479,77 @@ async fn startup_continues_while_a_replica_lacks_the_read_user(
         )
         .await?;
     cluster.run(2, &grant).await?;
+    tenant_reads_are_limited_without_row_policies(cluster).await?;
     let replicas = replica_guard::check_and_repair(&cluster.server(1), Some(READER)).await?;
     assert_eq!(
         missing(&replicas),
         [("replica-1".to_string(), 0), ("replica-2".to_string(), 0)]
     );
-    enforce(2).await
+    assert!(start(second, READER).await?);
+    assert!(start(&balanced, READER).await?);
+
+    // ClickHouse returns the rows that any policy allows.
+    for (target, unprotected) in [("logs", 1), ("*", tables.len())] {
+        let extra = format!("rush_extra ON observability.{target}");
+        cluster
+            .run(2, &format!("CREATE ROW POLICY {extra} USING 1 TO {READER}"))
+            .await?;
+        let replicas = replica_guard::check_and_repair(&cluster.server(1), Some(READER)).await?;
+        assert_eq!(
+            missing(&replicas),
+            [
+                ("replica-1".to_string(), 0),
+                ("replica-2".to_string(), unprotected)
+            ],
+            "{target}"
+        );
+        cluster.run(2, &format!("DROP ROW POLICY {extra}")).await?;
+    }
+    Ok(())
+}
+
+/// Replica 2 has the read user but no policy, so ClickHouse alone returns the
+/// rows of all tenants there.
+async fn tenant_reads_are_limited_without_row_policies(cluster: &Cluster) -> anyhow::Result<()> {
+    cluster
+        .run(
+            2,
+            "INSERT INTO observability.rum (tenant_id, SessionId, Timestamp, EventType, AppName) \
+             VALUES ('filter_a', 'a', now64(9), 'pageview', 'filter_probe'), \
+                    ('filter_b', 'b', now64(9), 'pageview', 'filter_probe')",
+        )
+        .await?;
+    // Rush reads the backing table of this view, which has a generated name.
+    let sessions = cluster
+        .server(2)
+        .query(
+            "SELECT concat('.inner_id.', toString(uuid)) FROM system.tables \
+             WHERE database = 'observability' AND name = 'rum_sessions_mv'",
+        )
+        .fetch_one::<String>()
+        .await?;
+    let read = cluster.server(2).with_user(READER);
+    for table in ["rum", &sessions] {
+        let sql = format!(
+            "SELECT DISTINCT tenant_id FROM observability.`{table}` \
+             WHERE startsWith(tenant_id, 'filter_') ORDER BY tenant_id"
+        );
+        let unfiltered = read
+            .query(&sql)
+            .with_setting("rush_tenant_id", "filter_a")
+            .fetch_all::<String>()
+            .await?;
+        assert_eq!(unfiltered, ["filter_a", "filter_b"], "{table}");
+        let filtered = rush_api::tenant_query(&read, &sql, "filter_a")
+            .fetch_all::<String>()
+            .await?;
+        assert_eq!(filtered, ["filter_a"], "{table}");
+        let no_tenant = rush_api::tenant_query(&read, &sql, "")
+            .fetch_all::<String>()
+            .await?;
+        assert!(no_tenant.is_empty(), "{table}");
+    }
+    Ok(())
 }
 
 /// The state of a replica that was rebuilt with an empty disk.

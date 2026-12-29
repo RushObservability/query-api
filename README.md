@@ -151,7 +151,7 @@ to API-key source networks and `RUSH_TRUSTED_PROXY_CIDRS`.
 | `RUSH_LISTEN_ADDR` | `127.0.0.1` (`::` in the container image) | one IP address without a port, or `localhost`; host names and lists stop startup. See [Listen address](#listen-address) |
 | `RUSH_PORT` | `8080` | API port; an invalid value stops startup |
 | `RUSH_WORKER_METRICS_ADDR` | `127.0.0.1:9090` | `address:port` of the unauthenticated `/metrics` listener in drain workers and the anomaly engine, such as `[::]:9090`; follows the same address rules, and an empty value disables it |
-| `CLICKHOUSE_URL` | `http://localhost:8123` | database endpoint |
+| `CLICKHOUSE_URL` | `http://localhost:8123` | database endpoint. An HTTP proxy in front of ClickHouse must accept request lines of 8 KB, because each tenant query carries its tenant rule |
 | `CLICKHOUSE_DATABASE` | `observability` | created on first run |
 | `RUSH_CLICKHOUSE_REPLICATION` | `false` | create all tables as replicated tables, for a ClickHouse cluster with more than one replica. Decide before the first start. See [Replicated ClickHouse](#replicated-clickhouse) |
 | `CLICKHOUSE_USER` / `CLICKHOUSE_PASSWORD` | `default` / empty | migration, configuration, and write identity |
@@ -289,12 +289,24 @@ not have the break-glass user yet.
 
 ### Checks and metrics
 
-Every minute Rush checks all replicas that answer. It creates missing databases
-and tenant row policies again. If it cannot repair a replica, it logs an error
-and continues: tenant queries still carry their own tenant filter, and the row
-policies are a second layer. At startup, only the server that Rush connects to
-must have every policy. Alert on these metrics, or read
-`clickhouse_replication` in `/api/v1/system/diagnostics`:
+Rush limits tenant reads in two ways. Each query carries the tenant rule as the
+ClickHouse setting `additional_table_filters`, so the rule holds on every
+replica. Row policies on the server enforce the same rule for every other use of
+`CLICKHOUSE_READ_USER`, such as a direct login.
+
+A replica without row policies therefore does not stop Rush, at startup or
+later. It returns only the rows of the tenant to Rush, but a direct login as the
+read user sees all tenants there. A replica without the read user does not stop
+Rush either, but tenant reads that reach it fail. At startup, the API still stops
+if the read user has an unsafe grant on a replica that answers. Rush does not
+check the grants again later, so use the same ones on a new replica.
+
+Every minute Rush checks all replicas that answer, and creates missing databases
+and row policies again. If it cannot repair a replica, it logs an error.
+`/api/v1/system/diagnostics` then lists the problem in `clickhouse_replication`,
+and shows `"secure": false` while row policies are missing or not strict, or if
+the check fails for three minutes. It does not see a policy that the read user
+has through a role. Alert on these metrics:
 
 | Metric | Healthy value |
 |---|---|

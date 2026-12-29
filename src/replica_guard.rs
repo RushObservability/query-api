@@ -25,6 +25,8 @@ const TELEMETRY_DATABASE: &str = "observability";
 /// `reader_grants` needs `system.grants.is_wildcard`, which 26.3 and 26.6 lack.
 const MIN_VERSION: (u32, u32) = (26, 8);
 const AUTHENTICATION_FAILED: u32 = 516;
+const UNKNOWN_TABLE: u32 = 60;
+const UNKNOWN_DATABASE: u32 = 81;
 const REGISTRATION_TIMEOUT: Duration = Duration::from_secs(30);
 const CHECK_INTERVAL: Duration = Duration::from_secs(60);
 const CONFIG_COPY_TIMEOUT: Duration = Duration::from_secs(15);
@@ -142,6 +144,33 @@ fn on_all_replicas(client: &Client, sql: &str) -> Query {
         .with_setting("max_execution_time", "10")
 }
 
+/// Read a table of the `system` database: from every replica that answers when
+/// replication is on, else from the server. `sql` gets a function that turns
+/// the table name into its source.
+pub(crate) fn on_every_server(
+    client: &Client,
+    sql: impl FnOnce(&dyn Fn(&str) -> String) -> String,
+) -> Query {
+    if clickhouse_ddl::replicated() {
+        on_all_replicas(
+            client,
+            &sql(&|table| format!("clusterAllReplicas('{{cluster}}', system.{table})")),
+        )
+    } else {
+        client.query(&sql(&|table| format!("system.{table}")))
+    }
+}
+
+/// Whether a statement failed because a replica does not have the tables yet.
+/// It has no rows to return then. Always false when replication is off.
+pub(crate) fn lacks_tables(error: &clickhouse::error::Error) -> bool {
+    clickhouse_ddl::replicated()
+        && matches!(
+            crate::clickhouse_client::error_code(error),
+            Some(UNKNOWN_TABLE | UNKNOWN_DATABASE)
+        )
+}
+
 fn explain_replica_error(error: clickhouse::error::Error) -> anyhow::Error {
     if crate::clickhouse_client::error_code(&error) == Some(AUTHENTICATION_FAILED) {
         return anyhow::Error::new(error).context(
@@ -167,6 +196,56 @@ async fn plain_tables(client: &Client) -> anyhow::Result<Vec<(String, String)>> 
     .fetch_all::<(String, String)>()
     .await
     .map_err(explain_replica_error)
+}
+
+/// Whether a read failed only because the server that Rush reached lacks the
+/// read user, while another replica has it. A rebuilt replica is in this state
+/// until the user is created on it. If no replica has the user, or if all have
+/// it, the configuration of Rush is wrong. A wrong password is found only when
+/// all replicas have the user; tenant reads fail until then.
+pub(crate) async fn lacks_read_user(
+    client: &Client,
+    read_user: &str,
+    error: &clickhouse::error::Error,
+) -> bool {
+    if !clickhouse_ddl::replicated()
+        || crate::clickhouse_client::error_code(error) != Some(AUTHENTICATION_FAILED)
+    {
+        return false;
+    }
+    let replicas: clickhouse::error::Result<(u64, u64)> = async {
+        let all = on_all_replicas(
+            client,
+            "SELECT uniqExact(hostName()) FROM clusterAllReplicas('{cluster}', system.one)",
+        )
+        .fetch_one::<u64>()
+        .await?;
+        let with_user = on_all_replicas(
+            client,
+            "SELECT uniqExact(hostName()) FROM clusterAllReplicas('{cluster}', system.users) \
+             WHERE name = ?",
+        )
+        .bind(read_user)
+        .fetch_one::<u64>()
+        .await?;
+        Ok((all, with_user))
+    }
+    .await;
+    match replicas {
+        Ok((all, with_user)) if 0 < with_user && with_user < all => {
+            tracing::error!(
+                read_user,
+                "CLICKHOUSE_READ_USER does not exist on every ClickHouse replica; tenant reads \
+                 fail on the ones without it"
+            );
+            true
+        }
+        Ok(_) => false,
+        Err(error) => {
+            tracing::warn!(%error, "the ClickHouse replicas could not be asked for the read user");
+            false
+        }
+    }
 }
 
 const DATABASES: [&str; 2] = [TELEMETRY_DATABASE, CONFIG_DATABASE];
@@ -305,8 +384,9 @@ pub struct ReplicaHealth {
 struct PolicyRow {
     host: String,
     table: String,
+    managed: bool,
     filter: String,
-    users: Vec<String>,
+    applies: bool,
 }
 
 async fn check(client: &Client, read_user: Option<&str>) -> anyhow::Result<Vec<ReplicaHealth>> {
@@ -333,25 +413,38 @@ async fn check(client: &Client, read_user: Option<&str>) -> anyhow::Result<Vec<R
     let mut expected = Vec::new();
     if let Some(read_user) = read_user {
         expected = migrations::tenant_policy_tables(client).await?;
+        crate::add_tenant_tables(&expected);
         let policies = on_all_replicas(
             client,
-            "SELECT hostName() AS host, table, ifNull(select_filter, '') AS filter, \
-                    apply_to_list AS users \
+            "SELECT hostName() AS host, table, short_name = 'tenant_isolation' AS managed, \
+                    ifNull(select_filter, '') AS filter, \
+                    has(apply_to_list, ?) OR (apply_to_all AND NOT has(apply_to_except, ?)) \
+                        AS applies \
              FROM clusterAllReplicas('{cluster}', system.row_policies) \
-             WHERE database = ? AND short_name = 'tenant_isolation'",
+             WHERE database = ? AND NOT is_restrictive",
         )
+        .bind(read_user)
+        .bind(read_user)
         .bind(TELEMETRY_DATABASE)
         .fetch_all::<PolicyRow>()
         .await
         .map_err(explain_replica_error)?;
-        for policy in policies {
-            if migrations::is_strict_policy(&policy.filter)
-                && policy.users.iter().any(|user| user == read_user)
-            {
-                protected
-                    .entry(policy.host)
-                    .or_default()
-                    .insert(policy.table);
+        // ClickHouse returns a row that any of the policies allows. So one more
+        // policy for the read user removes the protection. Its table is empty
+        // if it applies to the whole database.
+        let (strict, other): (Vec<_>, Vec<_>) = policies
+            .into_iter()
+            .filter(|policy| policy.applies)
+            .partition(|policy| policy.managed && migrations::is_strict_policy(&policy.filter));
+        for policy in strict {
+            protected
+                .entry(policy.host)
+                .or_default()
+                .insert(policy.table);
+        }
+        for policy in other {
+            if let Some(tables) = protected.get_mut(&policy.host) {
+                tables.retain(|table| !policy.table.is_empty() && *table != policy.table);
             }
         }
     }
@@ -447,6 +540,19 @@ pub fn status() -> Option<serde_json::Value> {
     })
 }
 
+/// Whether a recent check found every row policy on every replica that answered.
+/// Always true when replication is off, because startup checks the policies then.
+pub(crate) fn row_policies_are_complete() -> bool {
+    !clickhouse_ddl::replicated()
+        || STATUS.lock().unwrap().as_ref().is_some_and(|status| {
+            status.checked.elapsed() < 3 * CHECK_INTERVAL
+                && status
+                    .replicas
+                    .iter()
+                    .all(|replica| replica.tables_without_policy.is_empty())
+        })
+}
+
 /// Check all replicas now and then every minute. Does nothing when replication
 /// is off.
 pub fn spawn(client: Client, read_user: Option<String>, metrics: Arc<SelfMetrics>) {
@@ -525,7 +631,7 @@ async fn cycle(
             tracing::error!(
                 replica = replica.host,
                 tables = replica.tables_without_policy.join(", "),
-                "tenant row policies are missing on a ClickHouse replica"
+                "tenant row policies are missing or not strict on a ClickHouse replica"
             );
         }
         if !replica.plain_tables.is_empty() {

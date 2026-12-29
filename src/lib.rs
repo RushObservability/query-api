@@ -67,9 +67,9 @@ pub mod worker_metrics;
 use clickhouse::Client;
 use clickhouse::query::Query;
 use dashmap::DashMap;
-use std::sync::Arc;
-use std::sync::OnceLock;
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, LazyLock, OnceLock, RwLock};
 use std::time::Instant;
 
 use ch_writer::ChWriter;
@@ -102,6 +102,46 @@ pub struct RequestIdentity {
 /// 0 = not initialized (fail closed), 1 = verified/enforcing,
 /// 2 = explicit insecure development override.
 static TENANT_ISOLATION_STATE: AtomicU8 = AtomicU8::new(0);
+
+/// The tenant rule for each telemetry table, as `additional_table_filters`.
+///
+/// ClickHouse applies it to every read of these tables. It is the same rule as
+/// in the row policies, but it comes with the query, so it also holds on a
+/// replica that lacks the policies. The fixed tables are always in it.
+static TENANT_TABLE_FILTERS: LazyLock<RwLock<TenantTableFilters>> =
+    LazyLock::new(|| RwLock::new(TenantTableFilters::default()));
+
+struct TenantTableFilters {
+    /// Backing tables of views, which have generated names.
+    generated: BTreeSet<String>,
+    setting: Arc<str>,
+}
+
+impl Default for TenantTableFilters {
+    fn default() -> Self {
+        Self {
+            generated: BTreeSet::new(),
+            setting: migrations::tenant_table_filters(&BTreeSet::new()).into(),
+        }
+    }
+}
+
+impl TenantTableFilters {
+    /// Names are never removed. The list can come from a replica that does not
+    /// have all tables yet, and a filter for a missing table does nothing.
+    fn add(&mut self, tables: &[String]) {
+        let known = self.generated.len();
+        self.generated.extend(tables.iter().cloned());
+        if self.generated.len() > known {
+            self.setting = migrations::tenant_table_filters(&self.generated).into();
+        }
+    }
+}
+
+/// Limit reads of these tables to the tenant of the query, too.
+pub(crate) fn add_tenant_tables(tables: &[String]) {
+    TENANT_TABLE_FILTERS.write().unwrap().add(tables);
+}
 
 /// Per-query ClickHouse memory guardrails, read once from the environment. These
 /// are ClickHouse *server* settings attached to every read via [`tenant_query`]:
@@ -171,8 +211,24 @@ pub async fn probe_row_policy_support(ch: &Client) -> anyhow::Result<()> {
 /// Verify the tenant read principal cannot read tables outside row-policy
 /// scope, so a read-path SQL bug cannot reach config or audit data.
 /// `audit_events` has no row policy and must stay unreadable by this user.
+///
+/// On replicated ClickHouse the grants of every replica count. Rush also starts
+/// if only the server that it reaches lacks the user, because that server
+/// rejects every tenant read.
 pub async fn verify_read_grants(admin: &Client, read: &Client, user: &str) -> anyhow::Result<()> {
-    reader_grants::verify(admin, read, user).await?;
+    reader_grants::verify(admin, user).await?;
+    match read
+        .query("SELECT currentUser()")
+        .fetch_one::<String>()
+        .await
+    {
+        Ok(actual) => anyhow::ensure!(
+            actual == user,
+            "CLICKHOUSE_READ_USER does not match the authenticated ClickHouse principal"
+        ),
+        Err(error) if replica_guard::lacks_read_user(admin, user, &error).await => return Ok(()),
+        Err(error) => return Err(error.into()),
+    }
     #[derive(clickhouse::Row, serde::Deserialize)]
     #[allow(dead_code)]
     struct Probe {
@@ -183,7 +239,16 @@ pub async fn verify_read_grants(admin: &Client, read: &Client, user: &str) -> an
         .fetch_one::<Probe>()
         .await
         .map(|_| ());
-    read_grants_verdict(result)
+    match result {
+        // Each request can reach another server.
+        Err(error)
+            if replica_guard::lacks_tables(&error)
+                || replica_guard::lacks_read_user(admin, user, &error).await =>
+        {
+            Ok(())
+        }
+        result => read_grants_verdict(result),
+    }
 }
 
 fn read_grants_verdict(result: Result<(), clickhouse::error::Error>) -> anyhow::Result<()> {
@@ -206,8 +271,9 @@ fn read_grants_verdict(result: Result<(), clickhouse::error::Error>) -> anyhow::
     }
 }
 
-/// Mark row-policy enforcement verified after both policy inspection and a
-/// tenant-scoped read-principal probe succeed.
+/// Mark tenant isolation verified: ClickHouse applies the filter of each tenant
+/// query, and without replication also every row policy. On replicated
+/// ClickHouse, `replica_guard` watches the row policies.
 pub fn mark_row_policy_enforced() {
     TENANT_ISOLATION_STATE.store(1, Ordering::SeqCst);
 }
@@ -218,7 +284,7 @@ pub fn mark_insecure_tenant_read_override() {
     TENANT_ISOLATION_STATE.store(2, Ordering::SeqCst);
 }
 
-/// Returns true only after row-policy behavior was verified at startup.
+/// Returns true only after tenant isolation was verified at startup.
 pub fn row_policy_supported() -> bool {
     TENANT_ISOLATION_STATE.load(Ordering::SeqCst) == 1
 }
@@ -236,7 +302,8 @@ pub fn tenant_isolation_status() -> &'static str {
 }
 
 /// Create a ClickHouse query with the tenant setting used by ClickHouse row
-/// policies. The setting is omitted only in the explicit development override.
+/// policies, and with the same rule as a filter for this query. Both are omitted
+/// only in the explicit development override.
 pub fn tenant_query(ch: &Client, sql: &str, tenant_id: &str) -> Query {
     // Read guardrails: cap result sets so a single pathological query (PromQL over a
     // huge range, export with a wide window, etc.) cannot stream unbounded rows into
@@ -301,7 +368,9 @@ pub fn tenant_query(ch: &Client, sql: &str, tenant_id: &str) -> Query {
         // Uninitialized is intentionally fail closed: ClickHouse will reject
         // this setting when support is absent instead of silently running an
         // unscoped application query.
+        let filters = TENANT_TABLE_FILTERS.read().unwrap().setting.clone();
         q.with_setting("rush_tenant_id", tenant_id)
+            .with_setting("additional_table_filters", filters.as_ref())
     }
 }
 
@@ -370,5 +439,26 @@ mod tests {
         let missing = "Code: 60. DB::Exception: Unknown table (UNKNOWN_TABLE)";
         assert!(read_grants_verdict(Err(Error::BadResponse(missing.into()))).is_err());
         assert!(read_grants_verdict(Err(Error::TimedOut)).is_err());
+    }
+}
+
+#[cfg(test)]
+mod tenant_table_filter_tests {
+    use super::TenantTableFilters;
+
+    #[test]
+    fn a_shorter_list_does_not_remove_a_table() {
+        let inner = ".inner_id.12f631ec-c195-4164-becb-584e3bf96aca".to_string();
+        let mut filters = TenantTableFilters::default();
+        assert!(filters.setting.contains("'observability.logs':"));
+        assert!(!filters.setting.contains(&inner));
+
+        filters.add(&["logs".to_string(), inner.clone()]);
+        let complete = filters.setting.clone();
+        assert!(complete.contains(&format!("'observability.{inner}':")));
+
+        // A replica that is not ready yet knows the fixed tables only.
+        filters.add(&["logs".to_string()]);
+        assert_eq!(filters.setting, complete);
     }
 }

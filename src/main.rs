@@ -2936,8 +2936,10 @@ async fn main() -> anyhow::Result<()> {
     let admin_ch = rush_api::replicated_write::unconfirmed_writes(admin_ch);
 
     // Tenant reads use a distinct SELECT-only principal. Startup is fail-closed:
-    // custom-setting support, every strict policy, and read-principal behavior
-    // must verify before HTTP traffic is accepted. Local development may opt in
+    // custom-setting support, the tenant filter of each query, and
+    // read-principal behavior must verify before HTTP traffic is accepted. So
+    // must every strict policy, except on replicated ClickHouse, where one bad
+    // replica must not stop Rush. Local development may opt in
     // to the visibly insecure compatibility mode explicitly.
     let read_user = std::env::var("CLICKHOUSE_READ_USER")
         .ok()
@@ -2969,18 +2971,19 @@ async fn main() -> anyhow::Result<()> {
             anyhow::bail!("CLICKHOUSE_READ_USER must differ from CLICKHOUSE_USER");
         }
         rush_api::probe_row_policy_support(&admin_ch).await?;
-        migrations::enforce_row_policies(&admin_ch, &ch, user).await?;
+        let policies_verified = migrations::enforce_row_policies(&admin_ch, &ch, user).await?;
         rush_api::verify_read_grants(&admin_ch, &ch, user).await?;
-        anyhow::Ok(())
+        anyhow::Ok(policies_verified)
     }
     .await;
 
     match isolation_result {
-        Ok(()) => {
+        Ok(policies_verified) => {
             rush_api::mark_row_policy_enforced();
             tracing::info!(
                 read_user = read_user.as_deref().unwrap_or(""),
-                "ClickHouse tenant row policies verified and enforcing"
+                policies_verified,
+                "ClickHouse tenant isolation verified and enforcing"
             );
         }
         Err(error) if insecure_tenant_reads => {

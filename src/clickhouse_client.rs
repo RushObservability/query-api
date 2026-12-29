@@ -61,12 +61,16 @@ pub fn connect(url: &str) -> anyhow::Result<Client> {
 }
 
 /// The ClickHouse error code of a rejected statement, if the server sent one.
+///
+/// An `ON CLUSTER` statement can answer with the rows of the servers that
+/// succeeded first, and with the error after them.
 pub(crate) fn error_code(error: &clickhouse::error::Error) -> Option<u32> {
     let clickhouse::error::Error::BadResponse(reason) = error else {
         return None;
     };
     reason
-        .strip_prefix("Code: ")?
+        .lines()
+        .find_map(|line| line.strip_prefix("Code: "))?
         .split(|c: char| !c.is_ascii_digit())
         .next()?
         .parse()
@@ -149,5 +153,23 @@ mod async_insert_tests {
     fn non_numbers_are_rejected() {
         assert!(async_insert_buffer_settings(Some("fast"), None).is_err());
         assert!(async_insert_buffer_settings(None, Some("-1")).is_err());
+    }
+}
+
+#[cfg(test)]
+mod error_code_tests {
+    use super::error_code;
+
+    #[test]
+    fn the_code_is_found_after_the_rows_of_other_servers() {
+        let code =
+            |reason: &str| error_code(&clickhouse::error::Error::BadResponse(reason.to_string()));
+        assert_eq!(code("Code: 285. DB::Exception: Too few"), Some(285));
+        assert_eq!(
+            code("rr1\t9000\t0\t\t1\t0\nCode: 514. DB::Exception: error on [rr2:9000]"),
+            Some(514)
+        );
+        assert_eq!(code("upstream says Code: 1"), None);
+        assert_eq!(code(""), None);
     }
 }
