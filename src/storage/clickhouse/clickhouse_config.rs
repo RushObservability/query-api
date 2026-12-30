@@ -8314,11 +8314,11 @@ impl ConfigDb {
         Ok(())
     }
 
-    pub async fn consume_setup_token(
+    pub async fn active_setup_token(
         &self,
         token_hash: &str,
         purpose: &str,
-    ) -> anyhow::Result<Option<(String, String, String)>> {
+    ) -> anyhow::Result<Option<(String, String, String, String)>> {
         #[derive(clickhouse::Row, serde::Deserialize)]
         struct Row {
             provider: String,
@@ -8336,14 +8336,32 @@ impl ConfigDb {
             Err(clickhouse::error::Error::RowNotFound) => return Ok(None),
             Err(error) => return Err(error.into()),
         };
+        Ok(Some((
+            row.provider,
+            row.hostname,
+            row.created_by,
+            row.expires_at,
+        )))
+    }
+
+    pub async fn consume_setup_token(
+        &self,
+        token_hash: &str,
+        purpose: &str,
+    ) -> anyhow::Result<Option<(String, String, String)>> {
+        let Some((provider, hostname, created_by, expires_at)) =
+            self.active_setup_token(token_hash, purpose).await?
+        else {
+            return Ok(None);
+        };
         let ver = Self::next_version();
         self.client
             .query("INSERT INTO config_setup_tokens (token, purpose, created_by, expires_at, used, provider, hostname, version, is_deleted) VALUES (?, ?, ?, ?, 1, ?, ?, ?, 0)")
-            .bind(token_hash).bind(purpose).bind(&row.created_by).bind(&row.expires_at)
-            .bind(&row.provider).bind(&row.hostname).bind(ver)
+            .bind(token_hash).bind(purpose).bind(&created_by).bind(&expires_at)
+            .bind(&provider).bind(&hostname).bind(ver)
             .execute()
             .await?;
-        Ok(Some((row.provider, row.hostname, row.created_by)))
+        Ok(Some((provider, hostname, created_by)))
     }
 
     // ── Dashboard operations ───────────────────────────────────────────────────

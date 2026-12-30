@@ -14,7 +14,7 @@ async fn session(
         .get_session_user(&issued.token)
         .await
         .ok_or_else(|| anyhow::anyhow!("test session unavailable"))?;
-    let grant = issue(db, &cookie_headers(&issued.token), &caller)
+    let grant = issue(db, &cookie_headers(&issued.token), &caller, true)
         .map_err(|e| anyhow::anyhow!("{}", e.1))?;
     Ok((issued.token, caller, grant))
 }
@@ -80,7 +80,19 @@ async fn delegated_access_rechecks_sessions_roles_keys_and_private_ownership() -
     }
     db.set_user_groups(&user, std::slice::from_ref(&group))
         .await?;
-    let (_, caller, token) = session(&db, &name, &password).await?;
+    let (raw, caller, token) = session(&db, &name, &password).await?;
+    let read_only = issue(&db, &cookie_headers(&raw), &caller, false)
+        .map_err(|e| anyhow::anyhow!("{}", e.1))?;
+    assert!(
+        authorize(&db, &headers(&read_only), "default", false)
+            .await
+            .is_ok()
+    );
+    assert!(
+        authorize(&db, &headers(&read_only), "default", true)
+            .await
+            .is_err()
+    );
     let delegated = headers(&token);
     let mut missing_internal = delegated.clone();
     missing_internal.remove(crate::internal_auth::INTERNAL_TOKEN_HEADER);
@@ -176,7 +188,7 @@ async fn delegated_access_rechecks_sessions_roles_keys_and_private_ownership() -
     let principal = crate::handlers::users::api_key_principal(&grant).unwrap();
     let key_token = crate::request_auth::scope(async {
         crate::request_auth::set_api_key_grant(grant);
-        issue(&db, &HeaderMap::new(), &principal).unwrap()
+        issue(&db, &HeaderMap::new(), &principal, true).unwrap()
     })
     .await;
     let delegated = headers(&key_token);
@@ -261,8 +273,8 @@ async fn delegated_session_acts_in_the_request_tenant() -> anyhow::Result<()> {
     let (token, mut caller, default_grant) = session(&db, &name, &password).await?;
     assert_eq!(caller.3, "default");
     caller.3 = acme.clone();
-    let acme_grant =
-        issue(&db, &cookie_headers(&token), &caller).map_err(|e| anyhow::anyhow!("{}", e.1))?;
+    let acme_grant = issue(&db, &cookie_headers(&token), &caller, true)
+        .map_err(|e| anyhow::anyhow!("{}", e.1))?;
     let (principal, _) = authorize(&db, &headers(&acme_grant), &acme, false)
         .await
         .map_err(|e| anyhow::anyhow!("{}", e.1))?;

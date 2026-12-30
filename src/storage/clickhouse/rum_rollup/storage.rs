@@ -67,6 +67,20 @@ async fn apply(
     kind: Kind,
     audit: &AuditLogger,
 ) -> anyhow::Result<bool> {
+    audit
+        .log_required(
+            AuditEvent::new("schema.migration_intent", "system")
+                .resource("table", format!("{database}.rum"))
+                .outcome("attempt")
+                .changes(
+                    serde_json::json!({
+                        "migration": "rum_rollups",
+                        "projection": kind.name(),
+                    })
+                    .to_string(),
+                ),
+        )
+        .await?;
     for operation in OPERATIONS {
         let result = execute_operation(client, database, kind, operation).await;
         if matches!(&result, Ok(true) | Err(_)) {

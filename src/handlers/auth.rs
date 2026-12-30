@@ -369,6 +369,31 @@ pub async fn login(
     let ip_hash = keyed_login_identifier(b"ip", &login_rate_limit_bucket(client_ip), &secret);
     let account_hash = keyed_login_identifier(b"account", &account, &secret);
     let since = login_window_start();
+    // Bound anonymous audit writes before the durable login budgets are touched.
+    if !consume_local_login_limit(
+        &state.login_limiter,
+        format!("audit:{ip_hash}"),
+        state.login_ip_limit_per_minute,
+        Instant::now(),
+    ) {
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many login attempts, try again later".to_string(),
+        ));
+    }
+    state
+        .audit
+        .log_required(
+            crate::audit::AuditEvent::new("auth.login_intent", "anonymous")
+                .actor_name(req.username.clone())
+                .outcome("attempt")
+                .changes(serde_json::json!({ "method": "local" }).to_string())
+                .context(login_audit_context(&headers, client_ip)),
+        )
+        .await
+        .map_err(|error| {
+            public_auth_error(StatusCode::SERVICE_UNAVAILABLE, "audit_intent", error)
+        })?;
     let ip_allowed = match consume_password_ip_budget(&state, &ip_hash, &since).await {
         Ok(allowed) => allowed,
         Err(error) => {
@@ -676,6 +701,26 @@ pub async fn logout(
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
     if let Some(token) = extract_session_cookie(&headers) {
         let caller = crate::request_auth::resolve_session_user(&state, &token).await;
+        let intent = match caller.as_ref() {
+            Some((user_id, username, _, tenant_id, _)) => {
+                crate::audit::AuditEvent::new("auth.logout_intent", "user")
+                    .actor(user_id.clone(), username.clone())
+                    .tenant(tenant_id.clone())
+            }
+            None => crate::audit::AuditEvent::new("auth.logout_intent", "anonymous")
+                .actor_name("unknown or expired session"),
+        };
+        state
+            .audit
+            .log_required(
+                intent
+                    .outcome("attempt")
+                    .context(crate::audit::actor_context_from_headers(&headers)),
+            )
+            .await
+            .map_err(|error| {
+                public_auth_error(StatusCode::SERVICE_UNAVAILABLE, "audit_intent", error)
+            })?;
         if let Err(error) = state.config_db.delete_session(&token).await {
             tracing::error!(operation = "session_revoke", %error, "logout request failed");
             let event = match caller.as_ref() {
@@ -1165,6 +1210,10 @@ mod tests {
             .1;
         let login = &login[..login.find(".create_session_at_version(").expect("session")];
         assert!(login.contains("consume_password_ip_budget(&state"));
+        assert!(
+            login.find(".log_required(").expect("durable login intent")
+                < login.find("consume_password_ip_budget(&state").unwrap()
+        );
         assert!(login.contains("format!(\"account:{account_hash}\")"));
         assert!(login.contains(".record_login_account_failure(&account_hash)"));
 
@@ -1284,6 +1333,12 @@ mod tests {
             .next()
             .expect("session lookup must follow logout");
         assert!(logout.contains("if let Err(error) = state.config_db.delete_session"));
+        assert!(
+            logout
+                .find(".log_required(")
+                .expect("durable logout intent")
+                < logout.find("state.config_db.delete_session").unwrap()
+        );
         assert!(logout.contains(".outcome(\"failure\")"));
         assert!(logout.contains("session_store_unavailable"));
         assert!(logout.contains("StatusCode::SERVICE_UNAVAILABLE"));
