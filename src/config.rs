@@ -104,6 +104,257 @@ fn default_profile_days() -> u32 {
     7
 }
 
+#[derive(serde::Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct TenantRetentionRules {
+    pub rules: Vec<TenantRetentionRule>,
+    #[serde(default)]
+    pub keep_only: Vec<KeepOnly>,
+}
+
+#[derive(serde::Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TenantRetentionRule {
+    pub signal: String,
+    pub field: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    pub op: String,
+    pub value: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub and: Vec<RetentionTerm>,
+    pub retain_days: i32,
+}
+
+#[derive(serde::Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KeepOnly {
+    pub signal: String,
+    pub matches: Vec<RetentionMatch>,
+    /// Zero explicitly selects all ages at the next cleanup.
+    pub delete_others_after_days: i32,
+}
+
+#[derive(serde::Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RetentionMatch {
+    pub field: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    pub op: String,
+    pub value: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub and: Vec<RetentionTerm>,
+}
+
+#[derive(serde::Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RetentionTerm {
+    pub field: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    pub op: String,
+    pub value: String,
+}
+
+pub(crate) fn validate_retention_key(key: &str) -> Result<(), &'static str> {
+    if key.is_empty() || key.trim() != key || key.len() > 128 || key.contains(char::is_control) {
+        return Err(
+            "Enter a metadata key of 1–128 bytes without surrounding whitespace or control characters",
+        );
+    }
+    Ok(())
+}
+
+// Mutations accept only known columns or a key in an explicit attribute source.
+pub(crate) fn retention_search_field(signal: &str, field: &str) -> bool {
+    let named = match signal {
+        "logs" => matches!(
+            field,
+            "service_name"
+                | "level"
+                | "severity"
+                | "severity_text"
+                | "severity_number"
+                | "trace_id"
+                | "span_id"
+                | "scope_name"
+                | "body"
+                | "http_status_code"
+                | "status_code"
+        ),
+        "traces" => matches!(
+            field,
+            "service_name"
+                | "span_name"
+                | "trace_id"
+                | "span_id"
+                | "parent_span_id"
+                | "kind"
+                | "status"
+                | "level"
+                | "error"
+                | "duration_ns"
+                | "http_status_code"
+                | "http_method"
+                | "http_path"
+        ),
+        _ => return false,
+    };
+    if named {
+        return true;
+    }
+    let Some((scope, key)) = field.split_once('.') else {
+        return false;
+    };
+    if validate_retention_key(key).is_err() {
+        return false;
+    }
+    match (signal, scope) {
+        (_, "resource") | ("logs", "log") | ("traces", "attributes") => true,
+        ("logs", "body") => key.split('.').all(|part| {
+            !part.is_empty() && part.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+        }),
+        _ => false,
+    }
+}
+
+fn validate_match(
+    signal: &str,
+    field: &str,
+    key: Option<&str>,
+    op: &str,
+    value: &str,
+) -> Result<(), &'static str> {
+    if !matches!(
+        (signal, field),
+        (
+            "logs" | "traces",
+            "service_name" | "url" | "metadata" | "explore"
+        ) | ("metrics", "metric_name")
+    ) {
+        return Err("Unsupported signal or field");
+    }
+    if field == "metadata" {
+        validate_retention_key(key.unwrap_or_default())?;
+    } else if field == "explore" {
+        if !retention_search_field(signal, key.unwrap_or_default()) {
+            return Err("Unsupported Explore field");
+        }
+    } else if key.is_some() {
+        return Err("Unexpected key for this field");
+    }
+    let numeric = field == "explore"
+        && matches!(
+            key,
+            Some("duration_ns" | "http_status_code" | "status_code" | "severity_number" | "error")
+        );
+    if matches!(op, "gt" | "gte" | "lt" | "lte") {
+        let attribute =
+            field == "metadata" || (field == "explore" && key.is_some_and(|k| k.contains('.')));
+        if !(numeric || attribute) || !value.parse::<f64>().is_ok_and(f64::is_finite) {
+            return Err("Range comparisons require a number and a numeric field or attribute");
+        }
+    } else if !matches!(op, "eq" | "neq" | "contains" | "regex") || (field == "url" && op == "neq")
+    {
+        return Err("Unsupported operator for this field");
+    }
+    if numeric && matches!(op, "eq" | "neq") && value.parse::<u64>().is_err() {
+        return Err("Expected an unsigned number");
+    }
+    if value.is_empty()
+        || value.trim() != value
+        || value.len() > 256
+        || value.contains(char::is_control)
+    {
+        return Err(
+            "Enter a value of 1–256 bytes without surrounding whitespace or control characters",
+        );
+    }
+    if op == "regex" && regex::Regex::new(value).is_err() {
+        return Err("Invalid regular expression");
+    }
+    Ok(())
+}
+
+impl TenantRetentionRules {
+    pub fn rule_count(&self) -> usize {
+        self.rules.len() + self.keep_only.len()
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        let extra = self.rules.iter().map(|r| r.and.len()).sum::<usize>();
+        let matches = self
+            .keep_only
+            .iter()
+            .flat_map(|k| &k.matches)
+            .map(|m| 1 + m.and.len())
+            .sum::<usize>();
+        if self.rules.len() + extra + matches > 32 {
+            return Err("A tenant can have at most 32 retention conditions".into());
+        }
+        for (index, rule) in self.rules.iter().enumerate() {
+            validate_match(
+                &rule.signal,
+                &rule.field,
+                rule.key.as_deref(),
+                &rule.op,
+                &rule.value,
+            )
+            .map_err(|msg| format!("Rule {}: {msg}", index + 1))?;
+            for term in &rule.and {
+                validate_match(
+                    &rule.signal,
+                    &term.field,
+                    term.key.as_deref(),
+                    &term.op,
+                    &term.value,
+                )
+                .map_err(|msg| format!("Rule {}: {msg}", index + 1))?;
+            }
+            if !(1..=3650).contains(&rule.retain_days) {
+                return Err(format!(
+                    "Rule {}: Retention must be between 1 and 3650 days",
+                    index + 1
+                ));
+            }
+        }
+        let mut signals = std::collections::HashSet::new();
+        for keep in &self.keep_only {
+            if keep.matches.is_empty() || !signals.insert(&keep.signal) {
+                return Err("Use one Keep rule with at least one search per signal".into());
+            }
+            if !(0..=3650).contains(&keep.delete_others_after_days) {
+                return Err("The deletion period must be between 0 and 3650 days".into());
+            }
+            for condition in &keep.matches {
+                if condition.op == "neq" || condition.and.iter().any(|t| t.op == "neq") {
+                    return Err("Keep requires a positive match".into());
+                }
+                validate_match(
+                    &keep.signal,
+                    &condition.field,
+                    condition.key.as_deref(),
+                    &condition.op,
+                    &condition.value,
+                )
+                .map_err(|msg| format!("Keep rule: {msg}"))?;
+                for term in &condition.and {
+                    validate_match(
+                        &keep.signal,
+                        &term.field,
+                        term.key.as_deref(),
+                        &term.op,
+                        &term.value,
+                    )
+                    .map_err(|msg| format!("Keep rule: {msg}"))?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct MetricRetentionRule {
     /// Glob pattern on MetricName (e.g. `http_*`)

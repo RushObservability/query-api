@@ -1,3 +1,4 @@
+use crate::config::TenantRetentionRules;
 use crate::replicated_write::ConfigClient;
 use crate::timestamps::{TimestampExt, parse_clickhouse};
 use argon2::{
@@ -4977,6 +4978,77 @@ impl ConfigDb {
             .into_iter()
             .map(|r| (r.tenant_id, r.signal, r.retain_days))
             .collect())
+    }
+
+    pub async fn tenant_retention_rules(&self, id: &str) -> anyhow::Result<TenantRetentionRules> {
+        match self.get_setting(&format!("retention_rules:{id}")).await? {
+            Some(value) => Ok(serde_json::from_str(&value)?),
+            None => Ok(TenantRetentionRules::default()),
+        }
+    }
+
+    pub async fn save_tenant_retention_rules(
+        &self,
+        id: &str,
+        rules: &TenantRetentionRules,
+    ) -> anyhow::Result<()> {
+        self.set_setting(
+            &format!("retention_rules:{id}"),
+            &serde_json::to_string(rules)?,
+        )
+        .await
+    }
+
+    // ClickHouse uses RE2, which rejects some expressions Rust accepts.
+    pub async fn check_retention_regex(&self, pattern: &str) -> anyhow::Result<()> {
+        self.client
+            .query("SELECT match('', ?)")
+            .bind(pattern)
+            .fetch_one::<u8>()
+            .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn list_tenant_retention_rules(
+        &self,
+    ) -> anyhow::Result<Vec<(String, String, TenantRetentionRules)>> {
+        #[derive(clickhouse::Row, serde::Deserialize)]
+        struct Row {
+            id: String,
+            name: String,
+            value: String,
+        }
+        let rows = self
+            .client
+            .query(
+                "SELECT t.id AS id, t.name AS name, s.value AS value
+             FROM config_settings AS s FINAL
+             INNER JOIN config_tenants AS t FINAL ON s.key = concat('retention_rules:', t.id)
+             WHERE s.is_deleted = 0 AND t.is_deleted = 0 AND startsWith(s.key, 'retention_rules:')
+             ORDER BY t.id",
+            )
+            .fetch_all::<Row>()
+            .await?;
+        let mut result = Vec::new();
+        for row in rows {
+            if [&row.id, &row.name]
+                .iter()
+                .any(|v| v.is_empty() || v.eq_ignore_ascii_case(crate::audit::AUDIT_TENANT))
+            {
+                continue;
+            }
+            match serde_json::from_str::<TenantRetentionRules>(&row.value) {
+                Ok(policy) if policy.validate().is_ok() => {
+                    if policy.rule_count() > 0 {
+                        result.push((row.id, row.name, policy));
+                    }
+                }
+                _ => {
+                    tracing::error!(tenant_id = %row.id, "skipping invalid tenant retention rules")
+                }
+            }
+        }
+        Ok(result)
     }
 
     // ── Tenant ingest-signal operations ────────────────────────────────────────

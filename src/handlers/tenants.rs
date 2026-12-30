@@ -252,6 +252,22 @@ pub async fn list_tenants(
         for (id, signal, days) in overrides {
             retention.entry(id).or_default().set(&signal, days);
         }
+        for (id, _, policy) in state
+            .config_db
+            .list_tenant_retention_rules()
+            .await
+            .map_err(|err| crate::api_error::internal_legacy("listing retention rules", err))?
+        {
+            retention.entry(id).or_default().rule_count = Some(policy.rule_count());
+        }
+        match crate::retention_enforcer::latest_runs(&state.admin_ch, None).await {
+            Ok(runs) => {
+                for (id, run) in runs {
+                    retention.entry(id).or_default().last_run = Some(run);
+                }
+            }
+            Err(error) => tracing::warn!(%error, "retention run history unavailable"),
+        }
         let mut dropped = directory_dropped_counts(&state, &tenants).await;
         for tenant in &mut tenants {
             tenant.retention = Some(retention.remove(&tenant.id).unwrap_or_default());

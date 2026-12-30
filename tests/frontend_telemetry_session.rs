@@ -615,6 +615,206 @@ async fn check_frontend_reads(
     assert_eq!(other["dropped"]["logs"], 0);
     assert!(other["retention"]["logs_days"].is_null());
 
+    db.query("INSERT INTO observability.logs (tenant_id, Timestamp, LogAttributes, ResourceAttributes) VALUES
+        ('default', now(), map('kubernetes.deployment','gateway'), map('kubernetes.deployment','payments')),
+        ('frontend-other', now(), map('foreign.key','private'), map('kubernetes.deployment','unrelated')),
+        ('default', now()-INTERVAL 2 DAY, map('old.key','stale'), map('kubernetes.deployment','stale'))")
+        .execute().await?;
+    db.query(r#"INSERT INTO observability.spans (tenant_id, timestamp, attributes, resource_attributes) VALUES
+        ('default', now(), '{"kubernetes.deployment":"gateway"}', '{"kubernetes.deployment":"payments"}'),
+        ('frontend-other', now(), '{"foreign.key":"private"}', '{"kubernetes.deployment":"unrelated"}')"#)
+        .execute().await?;
+    for signal in ["logs", "traces"] {
+        let metadata = format!("tenants/default/retention-metadata?signal={signal}");
+        assert_eq!(
+            get(&metadata, viewer).send().await?.status(),
+            StatusCode::FORBIDDEN
+        );
+        let keys = read(&metadata, admin).await?;
+        let keys = keys.as_array().unwrap();
+        assert!(keys.contains(&json!("kubernetes.deployment")));
+        assert!(!keys.contains(&json!("foreign.key")) && !keys.contains(&json!("old.key")));
+        assert_eq!(
+            read(&format!("{metadata}&key=kubernetes.deployment"), admin).await?,
+            json!(["gateway", "payments"])
+        );
+        let field = if signal == "logs" {
+            "log.kubernetes.deployment"
+        } else {
+            "attributes.kubernetes.deployment"
+        };
+        assert_eq!(
+            read(&format!("{metadata}&field={field}"), admin).await?,
+            json!(["gateway"])
+        );
+        assert_eq!(
+            read(
+                &format!("{metadata}&field=resource.kubernetes.deployment"),
+                admin
+            )
+            .await?,
+            json!(["payments"])
+        );
+        for query in [
+            "field=tenant_id",
+            "field=body",
+            "field=service_name&key=foo",
+        ] {
+            assert_eq!(
+                get(&format!("{metadata}&{query}"), admin)
+                    .send()
+                    .await?
+                    .status(),
+                StatusCode::BAD_REQUEST
+            );
+        }
+        // A service outside the newest 2,000 events and the first 40 names is still suggestable.
+        let (table, ts, svc) = if signal == "logs" {
+            ("logs", "Timestamp", "ServiceName")
+        } else {
+            ("spans", "timestamp", "service_name")
+        };
+        db.query(&format!(
+            "INSERT INTO observability.{table} (tenant_id, {ts}, {svc}) VALUES
+            ('default', now() - INTERVAL 1 HOUR, 'payments'),
+            ('frontend-other', now(), 'pay-private')"
+        ))
+        .execute()
+        .await?;
+        db.query(&format!("INSERT INTO observability.{table} (tenant_id, {ts}, {svc})
+            SELECT 'default', now() - INTERVAL 5 MINUTE, concat('api-', toString(number%60)) FROM numbers(2050)")).execute().await?;
+        assert_eq!(
+            read(&format!("{metadata}&field=service_name&prefix=PaY"), admin).await?,
+            json!(["payments"])
+        );
+        assert_eq!(
+            read(
+                &format!("{metadata}&field=service_name&prefix=pay%25"),
+                admin
+            )
+            .await?,
+            json!([])
+        );
+        let other_path = format!(
+            "tenants/{}/retention-metadata?signal={signal}&key=kubernetes.deployment",
+            other["id"].as_str().unwrap()
+        );
+        assert_eq!(read(&other_path, admin).await?, json!(["unrelated"]));
+    }
+    assert_eq!(
+        get("tenants/_audit/retention-metadata?signal=logs", admin)
+            .send()
+            .await?
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        get("tenants/default/retention-metadata?signal=metrics", admin)
+            .send()
+            .await?
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    let path = "tenants/default/retention-rules";
+    let put_rules = |cookie: &str, rules: Value| {
+        client
+            .put(format!("{base}/api/v1/{path}"))
+            .header(header::ORIGIN, base)
+            .header(header::COOKIE, cookie)
+            .json(&json!({ "rules": rules }))
+    };
+    assert_eq!(
+        get(path, viewer).send().await?.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        put_rules(viewer, json!([])).send().await?.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        get("tenants/_audit/retention-rules", admin)
+            .send()
+            .await?
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    let policy = read(path, admin).await?;
+    assert_eq!(policy["limits"]["logs"], 4);
+    assert_eq!(policy["rules"], json!([]));
+    let rules = json!([
+        {"signal":"logs","field":"service_name","op":"neq","value":"payments","retain_days":3,"and":[
+            {"field":"explore","key":"http_status_code","op":"gte","value":"500"}]},
+        {"signal":"metrics","field":"metric_name","op":"regex","value":"^node_.*","retain_days":2}
+    ]);
+    put_rules(admin, rules.clone())
+        .send()
+        .await?
+        .error_for_status()?;
+    for (index, field, value) in [(0, "retain_days", json!(5)), (1, "value", json!("x{2000}"))] {
+        let mut invalid = rules.clone();
+        invalid[index][field] = value;
+        assert_eq!(
+            put_rules(admin, invalid).send().await?.status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    let mut bad_term = rules.clone();
+    bad_term[0]["and"][0] = json!({"field":"explore","key":"level","op":"regex","value":"x{2000}"});
+    assert_eq!(
+        put_rules(admin, bad_term).send().await?.status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(read(path, admin).await?["rules"], rules);
+    put_rules(admin, json!([]))
+        .send()
+        .await?
+        .error_for_status()?;
+    assert_eq!(read(path, admin).await?["rules"], json!([]));
+    assert_eq!(
+        read("tenants/default/retention", admin).await?["logs_days"],
+        4
+    );
+
+    let keep = json!([{"signal":"logs","matches":[{"field":"metadata","key":"kubernetes.deployment","op":"eq","value":"payments","and":[
+            {"field":"explore","key":"level","op":"eq","value":"error"}]}],
+        "delete_others_after_days":3}]);
+    let put_keep = |lists: Value| {
+        client
+            .put(format!("{base}/api/v1/{path}"))
+            .header(header::ORIGIN, base)
+            .header(header::COOKIE, admin)
+            .json(&json!({"rules":[], "keep_only":lists}))
+    };
+    put_keep(keep.clone()).send().await?.error_for_status()?;
+    let mixed = |signal: &str| {
+        client.put(format!("{base}/api/v1/{path}"))
+        .header(header::ORIGIN, base).header(header::COOKIE, admin)
+        .json(&json!({"rules":[{"signal":signal,"field":"service_name","op":"eq","value":"gateway","retain_days":1}], "keep_only":keep}))
+    };
+    assert_eq!(
+        mixed("logs").send().await?.status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(read(path, admin).await?["rules"], json!([]));
+    mixed("traces").send().await?.error_for_status()?;
+    assert_eq!(read(path, admin).await?["rules"][0]["signal"], "traces");
+    put_keep(keep.clone()).send().await?.error_for_status()?;
+    let mut too_long = keep.clone();
+    too_long[0]["delete_others_after_days"] = json!(5);
+    assert_eq!(
+        put_keep(too_long).send().await?.status(),
+        StatusCode::BAD_REQUEST
+    );
+    // A client unaware of keep lists must not silently strip protection.
+    assert_eq!(
+        put_rules(admin, json!([])).send().await?.status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(read(path, admin).await?["keep_only"], keep);
+    put_keep(json!([])).send().await?.error_for_status()?;
+    assert_eq!(read(path, admin).await?["keep_only"], json!([]));
+
     db.query("INSERT INTO observability.metrics_gauge (tenant_id, MetricName, ServiceName, TimeUnix, Value)
               VALUES ('default','demo.cpu','a',toDateTime64(?,9),3),
                      ('default','demo.cpu','b',toDateTime64(?,9),55),
