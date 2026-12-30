@@ -88,7 +88,7 @@ pub async fn audit_repository_access(
 
     state
         .audit
-        .log(
+        .log_required(
             crate::audit::AuditEvent::new(action, "system")
                 .actor_name("sre-agent")
                 .tenant(tenant.tenant_id)
@@ -104,7 +104,14 @@ pub async fn audit_repository_access(
                 .description("SRE agent accessed a read-only repository snapshot")
                 .context(crate::audit::actor_context_from_headers(&headers)),
         )
-        .await;
+        .await
+        .map_err(|error| {
+            tracing::error!(%error, "repository access audit could not be persisted");
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "repository access audit unavailable".to_string(),
+            )
+        })?;
 
     Ok(StatusCode::NO_CONTENT)
 }
