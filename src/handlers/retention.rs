@@ -1,12 +1,13 @@
 use axum::{
     Json,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
 };
 
 use crate::AppState;
 use crate::clickhouse_config::GlobalRetention;
+use crate::config::TenantRetentionRules;
 use crate::handlers::users::require_admin;
 
 #[derive(serde::Serialize)]
@@ -214,6 +215,10 @@ pub struct SetRetentionRequest {
 
 #[derive(Default, serde::Serialize)]
 pub struct TenantRetentionResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rule_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_run: Option<crate::retention_enforcer::LastRun>,
     pub metrics_days: Option<i32>,
     pub traces_days: Option<i32>,
     pub logs_days: Option<i32>,
@@ -228,6 +233,305 @@ impl TenantRetentionResponse {
             _ => {}
         }
     }
+}
+
+#[derive(serde::Serialize)]
+struct RetentionRulesResponse {
+    #[serde(flatten)]
+    policy: TenantRetentionRules,
+    limits: std::collections::BTreeMap<&'static str, i32>,
+    enabled: bool,
+    dry_run: bool,
+}
+
+async fn retention_tenant_name(state: &AppState, id: &str) -> Result<String, (StatusCode, String)> {
+    use crate::handlers::tenants::reject_audit_tenant;
+    reject_audit_tenant(id)?;
+    let db = &state.config_db;
+    let internal = |e| crate::api_error::internal_legacy("loading tenant retention rules", e);
+    let (_, name, ..) = db
+        .get_tenant(id)
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "tenant not found".to_string()))?;
+    reject_audit_tenant(&name)?;
+    Ok(name)
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MetadataQuery {
+    signal: String,
+    field: Option<String>,
+    key: Option<String>,
+    #[serde(default)]
+    prefix: String,
+}
+
+pub async fn tenant_retention_metadata(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(query): Query<MetadataQuery>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let caller = require_admin(&state, &headers).await?;
+    let name = retention_tenant_name(&state, &id).await?;
+    if !matches!(query.signal.as_str(), "logs" | "traces") {
+        return Err((StatusCode::BAD_REQUEST, "Select logs or traces".into()));
+    }
+    if query.prefix.len() > 256
+        || query.prefix.contains(char::is_control)
+        || (!query.prefix.is_empty() && query.field.as_deref() != Some("service_name"))
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Invalid service name prefix".into(),
+        ));
+    }
+    if let Some(field) = &query.field
+        && (query.key.is_some()
+            || !crate::config::retention_search_field(&query.signal, field)
+            || field == "body")
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Unsupported suggestion field".into(),
+        ));
+    }
+    if let Some(key) = query.key.as_ref().or(query.field.as_ref()) {
+        crate::config::validate_retention_key(key)
+            .map_err(|e| (StatusCode::BAD_REQUEST, e.into()))?;
+        let lower = key.to_ascii_lowercase();
+        if [
+            "password",
+            "secret",
+            "token",
+            "authorization",
+            "cookie",
+            "api_key",
+            "apikey",
+            "api-key",
+        ]
+        .iter()
+        .any(|s| lower.contains(s))
+        {
+            return Ok(Json(Vec::new()));
+        }
+    }
+    let items = crate::retention_enforcer::retention_metadata(
+        &state.ch,
+        &id,
+        &name,
+        &query.signal,
+        query.key.as_deref(),
+        query.field.as_deref(),
+        &query.prefix,
+    )
+    .await
+    .map_err(|e| crate::api_error::internal_legacy("reading retention metadata", e))?;
+    state.audit.log(
+        crate::audit::AuditEvent::new("tenant.retention_metadata_read", "user")
+            .actor(caller.0, caller.1)
+            .tenant(id.clone())
+            .resource("retention_rules", &id)
+            .changes(serde_json::json!({"signal":query.signal,"values":query.key.is_some() || query.field.is_some(),"count":items.len()}).to_string())
+            .context(crate::audit::actor_context_from_headers(&headers))
+    ).await;
+    Ok(Json(items))
+}
+
+async fn retention_rules(
+    state: &AppState,
+    id: &str,
+) -> Result<RetentionRulesResponse, (StatusCode, String)> {
+    retention_tenant_name(state, id).await?;
+    let db = &state.config_db;
+    let internal = |e| crate::api_error::internal_legacy("loading tenant retention rules", e);
+    let global = db
+        .get_global_retention()
+        .await
+        .map_err(internal)?
+        .unwrap_or(GlobalRetention {
+            default_days: 365,
+            logs_days: state.config.effective_logs_ttl_days() as i32,
+            metrics_days: state.config.effective_metrics_ttl_days() as i32,
+            apm_days: state.config.effective_traces_ttl_days() as i32,
+        });
+    let mut limits = std::collections::BTreeMap::from([
+        ("logs", global.effective_logs()),
+        ("metrics", global.effective_metrics()),
+        ("traces", global.effective_apm()),
+    ]);
+    for (signal, days) in db.get_tenant_retention(id).await.map_err(internal)? {
+        if let Some(limit) = limits.get_mut(signal.as_str()) {
+            *limit = (*limit).min(days);
+        }
+    }
+    let policy = db.tenant_retention_rules(id).await.map_err(internal)?;
+    Ok(RetentionRulesResponse {
+        policy,
+        limits,
+        enabled: state.config.retention.enforcer.enabled,
+        dry_run: state.config.retention.enforcer.dry_run,
+    })
+}
+
+pub async fn get_tenant_retention_rules(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    require_admin(&state, &headers).await?;
+    retention_rules(&state, &id).await.map(Json)
+}
+
+async fn save_rules(
+    state: &AppState,
+    id: &str,
+    current: &RetentionRulesResponse,
+    policy: &TenantRetentionRules,
+) -> Result<(), (StatusCode, String)> {
+    policy
+        .validate()
+        .map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
+    // Existing mixed policies keep their original behavior until an admin selects a mode.
+    for keep in &policy.keep_only {
+        if policy.rules.iter().any(|rule| rule.signal == keep.signal) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("Choose either Keep or Drop for {}", keep.signal),
+            ));
+        }
+    }
+    let check = async |label: &str, signal: &str, days: i32, op: &str, value: &str| {
+        let limit = current.limits[signal];
+        if days > limit {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("{label} exceeds the {limit}-day retention limit"),
+            ));
+        }
+        if op == "regex" {
+            state.config_db.check_retention_regex(value).await.map_err(|_| (
+                StatusCode::BAD_REQUEST, format!("{label} could not be validated by ClickHouse. Check the RE2 expression.")
+            ))?;
+        }
+        Ok(())
+    };
+    for (i, rule) in policy.rules.iter().enumerate() {
+        let label = format!("Drop rule {}", i + 1);
+        check(
+            &label,
+            &rule.signal,
+            rule.retain_days,
+            &rule.op,
+            &rule.value,
+        )
+        .await?;
+        for term in &rule.and {
+            check(
+                &label,
+                &rule.signal,
+                rule.retain_days,
+                &term.op,
+                &term.value,
+            )
+            .await?;
+        }
+    }
+    for keep in &policy.keep_only {
+        for condition in &keep.matches {
+            check(
+                "Keep rule",
+                &keep.signal,
+                keep.delete_others_after_days,
+                &condition.op,
+                &condition.value,
+            )
+            .await?;
+            for term in &condition.and {
+                check(
+                    "Keep rule",
+                    &keep.signal,
+                    keep.delete_others_after_days,
+                    &term.op,
+                    &term.value,
+                )
+                .await?;
+            }
+        }
+    }
+    state
+        .config_db
+        .save_tenant_retention_rules(id, policy)
+        .await
+        .map_err(|e| crate::api_error::internal_legacy("saving tenant retention rules", e))
+}
+
+// Filter values may include URLs with sensitive parameters.
+fn audit_summary(policy: &TenantRetentionRules) -> serde_json::Value {
+    let rules = policy
+        .rules
+        .iter()
+        .map(|r| {
+            serde_json::json!({
+                "signal": r.signal, "field": r.field, "op": r.op, "days": r.retain_days, "additional_filters": r.and.len(),
+            })
+        })
+        .collect::<Vec<_>>();
+    let keep = policy.keep_only.iter().map(|k| serde_json::json!({
+        "signal": k.signal, "delete_others_after_days": k.delete_others_after_days,
+        "matches": k.matches.iter().map(|m| serde_json::json!({"field":m.field, "op":m.op, "additional_filters": m.and.len()})).collect::<Vec<_>>(),
+    })).collect::<Vec<_>>();
+    serde_json::json!({"rules": rules, "keep_only": keep})
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetRetentionRules {
+    rules: Vec<crate::config::TenantRetentionRule>,
+    keep_only: Option<Vec<crate::config::KeepOnly>>,
+}
+
+pub async fn set_tenant_retention_rules(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(request): Json<SetRetentionRules>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let caller = require_admin(&state, &headers).await?;
+    let mut current = retention_rules(&state, &id).await?;
+    let missing_keep_list = request.keep_only.is_none() && !current.policy.keep_only.is_empty();
+    let policy = TenantRetentionRules {
+        rules: request.rules,
+        keep_only: request.keep_only.unwrap_or_default(),
+    };
+    let result = if missing_keep_list {
+        Err((
+            StatusCode::CONFLICT,
+            "This tenant has Keep rules. Reload the retention editor before saving.".to_string(),
+        ))
+    } else {
+        save_rules(&state, &id, &current, &policy).await
+    };
+    let before = audit_summary(&current.policy);
+    let after = result.is_ok().then(|| audit_summary(&policy));
+    state
+        .audit
+        .log(
+            crate::audit::AuditEvent::new("retention.update", "user")
+                .actor(caller.0, caller.1)
+                .tenant(id.clone())
+                .resource("retention_rules", &id)
+                .outcome(if result.is_ok() { "success" } else { "failure" })
+                .changes(serde_json::json!({ "before": before, "after": after }).to_string())
+                .description("tenant retention rules")
+                .context(crate::audit::actor_context_from_headers(&headers)),
+        )
+        .await;
+    result?;
+    current.policy = policy;
+    Ok(Json(current))
 }
 
 /// GET /api/v1/tenants/{id}/retention
@@ -259,6 +563,10 @@ pub async fn get_tenant_retention(
         })?;
 
     let mut resp = TenantRetentionResponse::default();
+    match crate::retention_enforcer::latest_runs(&state.admin_ch, Some(&id)).await {
+        Ok(mut runs) => resp.last_run = runs.remove(&id),
+        Err(error) => tracing::warn!(%error, "retention run history unavailable"),
+    }
     for (signal, days) in overrides {
         resp.set(&signal, days);
     }

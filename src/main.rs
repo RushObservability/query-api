@@ -951,6 +951,7 @@ fn query_workload_for_request(req: &Request) -> Option<WorkloadClass> {
         || path.starts_with("/prom/api/v1/label/")
         || path.starts_with("/api/v1/monitors/") && path.ends_with("/preview")
         || path == "/api/v1/monitors/forecast/series"
+        || path.starts_with("/api/v1/tenants/") && path.ends_with("/retention-metadata")
         || path == "/api/v1/monitors/autocomplete"
         || path.starts_with("/api/v1/detection/rules/") && path.ends_with("/test")
         || path.starts_with("/api/v1/funnels/")
@@ -3591,6 +3592,7 @@ async fn main() -> anyhow::Result<()> {
             config_db.clone(),
             self_metrics.clone(),
             election.lease(rush_api::leader::RETENTION),
+            audit.clone(),
         );
         // stats_engine is spawned after the ingest buffer is built (it emits buffer metrics).
 
@@ -4444,6 +4446,15 @@ async fn main() -> anyhow::Result<()> {
             "/api/v1/tenants/{id}/retention",
             get(handlers::retention::get_tenant_retention)
                 .put(handlers::retention::set_tenant_retention),
+        )
+        .route(
+            "/api/v1/tenants/{id}/retention-metadata",
+            get(handlers::retention::tenant_retention_metadata),
+        )
+        .route(
+            "/api/v1/tenants/{id}/retention-rules",
+            get(handlers::retention::get_tenant_retention_rules)
+                .put(handlers::retention::set_tenant_retention_rules),
         )
         .route(
             "/api/v1/tenants/{id}/retention/{signal}",
