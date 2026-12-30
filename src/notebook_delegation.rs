@@ -29,6 +29,8 @@ struct Claims {
     key_id: Option<String>,
     key_network_policy: Option<String>,
     expires: i64,
+    #[serde(default)]
+    allow_write: bool,
 }
 
 pub fn route_allowed(method: &Method, path: &str) -> bool {
@@ -52,6 +54,7 @@ pub fn issue(
     db: &ConfigDb,
     headers: &HeaderMap,
     caller: &SessionUser,
+    allow_write: bool,
 ) -> Result<String, (StatusCode, String)> {
     let (session_key, key_id, key_network_policy) = if let Some(grant) =
         crate::request_auth::api_key_grant()
@@ -68,6 +71,7 @@ pub fn issue(
         key_id,
         key_network_policy,
         expires: time::OffsetDateTime::now_utc().unix_timestamp() + TTL,
+        allow_write,
     };
     Ok(encode(db.cursor_hmac_secret(), &claims))
 }
@@ -182,6 +186,12 @@ pub async fn authorize(
         return Err(denied());
     }
     caller.3 = tenant.to_string();
+    if write && !claims.allow_write {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "notebook writes were not enabled for this investigation turn".into(),
+        ));
+    }
     if write && !crate::handlers::users::role_allows_write(&caller.4) {
         return Err((StatusCode::FORBIDDEN, "write role required".into()));
     }
@@ -207,12 +217,20 @@ mod tests {
             key_id: None,
             key_network_policy: None,
             expires: 1100,
+            allow_write: false,
         }
     }
     #[test]
     fn grants_are_signed_scoped_expiring_and_unambiguous() {
         let token = encode(b"secret", &claims());
-        assert!(decode(b"secret", &token, "a", 1000).is_ok());
+        assert!(!decode(b"secret", &token, "a", 1000).unwrap().allow_write);
+        let mut writable = claims();
+        writable.allow_write = true;
+        assert!(
+            decode(b"secret", &encode(b"secret", &writable), "a", 1000)
+                .unwrap()
+                .allow_write
+        );
         for (secret, tenant, now) in [
             (b"other".as_slice(), "a", 1000),
             (b"secret".as_slice(), "b", 1000),

@@ -203,6 +203,8 @@ pub async fn investigate(
     caller.3 = tenant.tenant_id;
     enforce_agent_access(&state, &headers, &caller, true).await?;
     let tenant = caller.3.clone();
+    let allow_notebook_writes =
+        obj.remove("allow_notebook_writes") == Some(serde_json::Value::Bool(true));
 
     // Override caller-supplied tenant/scopes with server-trusted values.
     obj.insert("tenant_id".into(), serde_json::json!(tenant));
@@ -214,7 +216,8 @@ pub async fn investigate(
         serde_json::json!(crate::notebook_delegation::issue(
             &state.config_db,
             &headers,
-            &caller
+            &caller,
+            allow_notebook_writes
         )?),
     );
 
@@ -240,6 +243,10 @@ pub async fn investigate(
                     .tenant(caller.3.clone())
                     .resource("sre_agent", "investigation")
                     .outcome("success")
+                    .changes(
+                        serde_json::json!({"notebook_writes_authorized": allow_notebook_writes})
+                            .to_string(),
+                    )
                     .description("SRE agent investigation started")
                     .context(crate::audit::actor_context_from_headers(&headers)),
             )
