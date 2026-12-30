@@ -1346,6 +1346,25 @@ async fn audit_sso_failure(
         .await;
 }
 
+async fn require_sso_intent(
+    state: &AppState,
+    headers: &HeaderMap,
+    event: crate::audit::AuditEvent,
+) -> Result<(), (StatusCode, String)> {
+    state
+        .audit
+        .log_required(event.context(crate::audit::actor_context_from_headers(headers)))
+        .await
+        .map_err(|error| {
+            public_sso_internal_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "audit_intent",
+                error,
+                "SSO is temporarily unavailable",
+            )
+        })
+}
+
 fn group_memberships_changed(current: &[String], requested: &[String]) -> bool {
     let mut current = current.to_vec();
     let mut requested = requested.to_vec();
@@ -1572,6 +1591,16 @@ async fn sso_callback_inner(
             "SSO identity token is invalid",
         )
     })?;
+    require_sso_intent(
+        &state,
+        &headers,
+        crate::audit::AuditEvent::new("auth.login_intent", "anonymous")
+            .tenant("default")
+            .resource("sso_provider", &provider_id)
+            .outcome("attempt")
+            .changes(serde_json::json!({ "method": "oidc" }).to_string()),
+    )
+    .await?;
     if !claim_sso_key_once(
         &state,
         format!("oidc:{}", transaction.state),
@@ -2344,6 +2373,17 @@ pub async fn save_sso_provider(
                 "setup session was already used".to_string(),
             ));
         }
+        require_sso_intent(
+            &state,
+            &headers,
+            crate::audit::AuditEvent::new("sso.setup_session_intent", "anonymous")
+                .actor_name("SSO setup link")
+                .tenant("default")
+                .resource("sso_provider", &id)
+                .outcome("attempt")
+                .changes(serde_json::json!({ "provider": session.provider }).to_string()),
+        )
+        .await?;
         if let Err(error) = state
             .config_db
             .revoke_sso_setup_session(&setup_key, session.issued_at + SSO_SETUP_TTL_SECS)
@@ -2989,6 +3029,17 @@ async fn sso_acs_inner(
         )
     })?;
 
+    require_sso_intent(
+        &state,
+        &headers,
+        crate::audit::AuditEvent::new("auth.login_intent", "anonymous")
+            .tenant("default")
+            .resource("sso_provider", &provider_id)
+            .outcome("attempt")
+            .changes(serde_json::json!({ "method": "saml" }).to_string()),
+    )
+    .await?;
+
     let replay_expiry = assertion
         .expires_at
         .min(transaction.issued_at + SSO_TRANSACTION_TTL_SECS);
@@ -3439,6 +3490,36 @@ pub async fn exchange_setup_token(
             "SSO setup is temporarily unavailable",
         )
     })?;
+    let active = state
+        .config_db
+        .active_setup_token(&token_hash, "sso_setup")
+        .await
+        .map_err(|error| {
+            public_sso_internal_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "setup_token_lookup",
+                error,
+                "SSO setup is temporarily unavailable",
+            )
+        })?;
+    let (provider, _, created_by, _) = active.ok_or_else(|| {
+        (
+            StatusCode::NOT_FOUND,
+            "setup token is invalid or expired".to_string(),
+        )
+    })?;
+    check_setup_link_creator(&state, &headers, &provider, &created_by).await?;
+    require_sso_intent(
+        &state,
+        &headers,
+        crate::audit::AuditEvent::new("sso.setup_token_exchange_intent", "anonymous")
+            .actor_name("SSO setup link")
+            .tenant("default")
+            .resource("sso_setup_token", "one-time")
+            .outcome("attempt")
+            .changes(serde_json::json!({ "provider": provider }).to_string()),
+    )
+    .await?;
     let consumed = state
         .config_db
         .consume_setup_token(&token_hash, "sso_setup")
@@ -3549,6 +3630,17 @@ pub async fn complete_setup_session(
             "setup session is invalid or expired".to_string(),
         )
     })?;
+    require_sso_intent(
+        &state,
+        &headers,
+        crate::audit::AuditEvent::new("sso.setup_session_intent", "anonymous")
+            .actor_name("SSO setup link")
+            .tenant("default")
+            .resource("sso_provider", &session.provider)
+            .outcome("attempt")
+            .changes(serde_json::json!({ "operation": "complete" }).to_string()),
+    )
+    .await?;
     // Clearing a browser cookie is not revocation: copied cookies would remain
     // usable until expiry. Persist a one-way session key in the TTL-backed
     // revocation ledger, then claim it in the atomic local/Keeper store.
@@ -4260,6 +4352,11 @@ mod tests {
                 body.find("callback_sso_revision(").unwrap()
                     < body.find("get_enabled_sso_provider()").unwrap()
             );
+            assert!(
+                body.find("require_sso_intent(")
+                    .expect("durable login intent")
+                    < body.find("claim_sso_key_once(").expect("replay mutation")
+            );
             assert!(body.contains(&format!(
                 "create_sso_session(&user_id, \"{protocol}\", &provider_id, &sso_revision)"
             )));
@@ -4425,6 +4522,21 @@ mod tests {
                 "{handler} must re-check the link creator"
             );
         }
+        let exchange = source
+            .split_once("pub async fn exchange_setup_token(")
+            .unwrap()
+            .1
+            .split_once("pub async fn complete_setup_session(")
+            .unwrap()
+            .0;
+        assert!(
+            exchange
+                .find("require_sso_intent(")
+                .expect("durable setup intent")
+                < exchange
+                    .find(".consume_setup_token(")
+                    .expect("token mutation")
+        );
     }
 
     #[test]

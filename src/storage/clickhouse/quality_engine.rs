@@ -355,6 +355,16 @@ async fn persist(
     let updates = reconcile(&report, previous);
     crate::leader::ensure_leader()?;
     let updated_at = OffsetDateTime::now_utc().unix_millis().max(0) as u64;
+    audit
+        .log_required(
+            AuditEvent::new("telemetry_quality.persist_intent", "system")
+                .actor("telemetry-quality", "Telemetry quality engine")
+                .tenant(tenant)
+                .resource("telemetry_quality", tenant)
+                .outcome("attempt")
+                .changes(serde_json::json!({ "ruleset": RULESET }).to_string()),
+        )
+        .await?;
     if !updates.is_empty() {
         let rows = updates
             .iter()
