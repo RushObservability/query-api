@@ -28,6 +28,9 @@ pub fn spawn_span_service_projection_maintenance(
 }
 
 async fn apply(client: &Client, database: &str, audit: &AuditLogger) -> anyhow::Result<()> {
+    audit
+        .log_required(migration_event(database, "maintenance_intent", "attempt"))
+        .await?;
     match drop_outdated_projection(client, database).await {
         Ok(true) => {
             audit

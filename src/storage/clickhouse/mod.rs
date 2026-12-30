@@ -240,6 +240,14 @@ impl Store {
         &self,
         audit: &Arc<crate::audit::AuditLogger>,
     ) -> anyhow::Result<Arc<crate::rum_rollup::RumRollups>> {
+        audit
+            .log_required(
+                crate::audit::AuditEvent::new("schema.migration_intent", "system")
+                    .resource("table", format!("{}.profile_samples", self.database))
+                    .outcome("attempt")
+                    .changes(serde_json::json!({ "migration": "profile_sample_type" }).to_string()),
+            )
+            .await?;
         // Finish the profile upgrade before buffered inserts or profile queries run.
         // The audit logger must be ready before this persistent schema change.
         if migrations::upgrade_profile_sample_type(&self.admin, &self.database)

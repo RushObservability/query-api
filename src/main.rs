@@ -3141,6 +3141,14 @@ async fn main() -> anyhow::Result<()> {
             .context("audit logger initialization failed")?,
     );
     audit.spawn_replayer();
+    audit
+        .log_required(
+            rush_api::audit::AuditEvent::new("system.bootstrap_intent", "system")
+                .resource("startup", "query-api")
+                .outcome("attempt"),
+        )
+        .await
+        .context("audit outbox unavailable before startup mutations")?;
     let rum_rollups = storage.start_maintenance(&audit).await?;
     let export_jobs = Arc::new(handlers::export::ExportJobs::from_env()?);
     export_jobs.spawn_janitor(audit.clone());

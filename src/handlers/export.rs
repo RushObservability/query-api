@@ -278,6 +278,29 @@ impl ExportJobs {
         }
     }
 
+    async fn require_intent(
+        &self,
+        tenant: &str,
+        id: &str,
+        action: &'static str,
+    ) -> anyhow::Result<()> {
+        let Some(audit) = self.audit.get() else {
+            #[cfg(test)]
+            return Ok(());
+            #[cfg(not(test))]
+            anyhow::bail!("export audit logger is not initialized");
+        };
+        audit
+            .log_required(
+                crate::audit::AuditEvent::new(action, "system")
+                    .actor_name("query-api")
+                    .tenant(tenant)
+                    .resource("export_job", id)
+                    .outcome("attempt"),
+            )
+            .await
+    }
+
     pub fn spawn_janitor(self: &Arc<Self>, audit: Arc<crate::audit::AuditLogger>) {
         let _ = self.audit.set(audit);
         let jobs = self.clone();
@@ -319,6 +342,16 @@ impl ExportJobs {
             record.state,
             ExportJobState::Queued | ExportJobState::Running
         ) && record.lease_until <= now;
+        if (expired && record.state != ExportJobState::Expired)
+            || lost
+            || matches!(
+                record.state,
+                ExportJobState::Failed | ExportJobState::Cancelled | ExportJobState::Expired
+            )
+        {
+            self.require_intent(&record.tenant_id, &record.id, "export_job.reconcile_intent")
+                .await?;
+        }
         if (expired && record.state != ExportJobState::Expired) || lost {
             if let Some(updated) = self
                 .update(&record.tenant_id, &record.id, |current| {
@@ -396,6 +429,13 @@ impl ExportJobs {
         let Some(tenant) = tenant else {
             return;
         };
+        if let Err(error) = self
+            .require_intent(&tenant, id, "export_job.failure_intent")
+            .await
+        {
+            tracing::warn!(%error, "export failure state deferred until audit outbox recovers");
+            return;
+        }
         match self
             .update(&tenant, id, |record| {
                 if record.owner == self.instance
@@ -531,6 +571,8 @@ impl ExportJobs {
             .get(id)
             .map(|job| job.tenant_id.clone())
             .ok_or_else(|| anyhow::anyhow!("export worker not owned by this process"))?;
+        self.require_intent(&tenant, id, "export_job.worker_intent")
+            .await?;
         let record = self.renew(id, &tenant, ExportJobState::Queued).await?;
         let jobs = self.clone();
         let id = id.to_string();
@@ -1170,6 +1212,41 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn export_background_mutations_require_durable_audit_intent() {
+        let source = include_str!("export.rs");
+        let reconcile = source
+            .split_once("async fn reconcile(")
+            .unwrap()
+            .1
+            .split_once("pub fn progress_callback(")
+            .unwrap()
+            .0;
+        assert!(
+            reconcile.find("self.require_intent(").unwrap() < reconcile.find(".update(").unwrap()
+        );
+        assert!(
+            reconcile.find("self.require_intent(").unwrap()
+                < reconcile.find(".store.delete_artifacts(").unwrap()
+        );
+        let worker = source
+            .split_once("pub async fn write_response(")
+            .unwrap()
+            .1
+            .split_once("async fn upload(")
+            .unwrap()
+            .0;
+        assert!(worker.find("self.require_intent(").unwrap() < worker.find("self.renew(").unwrap());
+        let failure = source
+            .split_once("pub async fn mark_failed(")
+            .unwrap()
+            .1
+            .split_once("pub fn is_cancelled(")
+            .unwrap()
+            .0;
+        assert!(failure.find(".require_intent(").unwrap() < failure.find(".update(").unwrap());
+    }
 
     #[tokio::test]
     async fn serialized_row_metrics_follow_actual_cursor_output() {
