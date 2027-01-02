@@ -2,7 +2,7 @@
 // middleware remain shared across storage engines.
 pub use crate::storage::queries::{
     bubbleup, dashboard_panels, explore, funnels, jaeger, logs, metrics, query_diagnostics, rum,
-    services, stats, suggest, telemetry_quality, usage, usage_metering,
+    services, setup, stats, suggest, telemetry_quality, usage, usage_metering,
 };
 
 pub mod alerts;

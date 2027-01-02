@@ -19,6 +19,7 @@ pub mod query;
 pub mod query_diagnostics;
 pub mod rum;
 pub mod services;
+pub mod setup;
 pub mod stats;
 pub mod suggest;
 pub mod telemetry_quality;

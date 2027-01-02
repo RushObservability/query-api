@@ -378,6 +378,26 @@ async fn audit_client_ip_middleware(
     next.run(req).await
 }
 
+// Only the configured public UI origin can supply a sign-in destination.
+// Never derive it from Host, proxy headers, or the requested redirect.
+fn login_origin_rejection(public_url: Option<&str>) -> Response {
+    let origin = public_url
+        .and_then(|raw| parse_web_origin(raw.trim()))
+        .map(|url| url.origin().ascii_serialization());
+    (
+        StatusCode::FORBIDDEN,
+        axum::Json(serde_json::json!({
+            "error": {
+                "code": "login_origin_mismatch",
+                "message": "Open Rush at its configured public address to sign in.",
+                "request_id": rush_api::api_error::current_request_id(),
+                "public_origin": origin,
+            }
+        })),
+    )
+        .into_response()
+}
+
 /// SameSite=Lax protects normal cross-site form traffic, while this Origin
 /// check covers same-site subdomain attacks and login/setup-session mutations
 /// that establish or consume ambient browser credentials.
@@ -424,6 +444,9 @@ async fn csrf_protection_middleware(
                     .context(rush_api::audit::actor_context_from_headers(req.headers())),
             )
             .await;
+        if path == "/api/v1/auth/login" {
+            return login_origin_rejection(std::env::var("RUSH_BASE_URL").ok().as_deref());
+        }
         return (
             axum::http::StatusCode::FORBIDDEN,
             "request origin is not allowed",
@@ -943,6 +966,7 @@ fn query_workload_for_request(req: &Request) -> Option<WorkloadClass> {
         || path.starts_with("/api/v1/suggest")
         || path.starts_with("/api/v1/stats")
         || path == "/api/v1/telemetry-quality"
+        || path == "/api/v1/setup/status"
         || path == "/api/v1/noise-waste"
         || path.starts_with("/api/v1/rum/")
         || path.starts_with("/prom/api/v1/query")
@@ -4230,6 +4254,7 @@ async fn main() -> anyhow::Result<()> {
         )
         .route("/api/v1/insights", get(handlers::insights::get_insights))
         .route("/api/v1/telemetry-quality", get(handlers::telemetry_quality::get_quality))
+        .route("/api/v1/setup/status", get(handlers::setup::status))
         .route("/api/v1/noise-waste", get(handlers::noise_waste::get_advisor))
         // SIEM Detection rules
         .route(
@@ -5560,6 +5585,7 @@ mod tenant_auth_tests {
             (Method::POST, "/api/v1/funnels/f-1/traces"),
             (Method::POST, "/api/v1/detection/rules/r-1/test"),
             (Method::GET, "/api/v1/insights"),
+            (Method::GET, "/api/v1/setup/status"),
             (Method::GET, "/api/v1/usage"),
             (Method::GET, "/api/v1/usage/cardinality/http_requests_total"),
             (Method::GET, "/api/v1/anomaly-events/e-1/correlations"),
@@ -6285,6 +6311,7 @@ mod tenant_auth_tests {
             (Method::PUT, "/api/v1/notebooks/{id}/cells/{cell_id}"),
             (Method::DELETE, "/api/v1/dashboards/{id}"),
             (Method::GET, "/api/v1/dashboards/{id}/versions"),
+            (Method::GET, "/api/v1/setup/status"),
             (Method::GET, "/api/v1/settings"),
             (Method::POST, "/api/v1/logs/export"),
             (Method::GET, "/api/v1/new-endpoint"),
@@ -6442,6 +6469,31 @@ mod tenant_auth_tests {
         ));
     }
 
+    #[tokio::test]
+    async fn login_rejection_only_suggests_a_valid_configured_origin() {
+        for (configured, expected) in [
+            (
+                Some("https://Rush.example.com:443/"),
+                Some("https://rush.example.com"),
+            ),
+            (Some("http://localhost:8080"), Some("http://localhost:8080")),
+            (Some("https://user:secret@rush.example.com"), None),
+            (Some("https://rush.example.com/path?token=secret"), None),
+            (Some("javascript:secret"), None),
+            (None, None),
+        ] {
+            let response = super::login_origin_rejection(configured);
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            let body = axum::body::to_bytes(response.into_body(), 2048)
+                .await
+                .unwrap();
+            let data: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(data["error"]["code"], "login_origin_mismatch");
+            assert_eq!(data["error"]["public_origin"].as_str(), expected);
+            assert!(!data.to_string().contains("secret"));
+        }
+    }
+
     #[test]
     fn csrf_production_uses_only_the_canonical_origin() {
         let mut headers = HeaderMap::new();
@@ -6468,17 +6520,20 @@ mod tenant_auth_tests {
             true,
         ));
 
-        headers.insert(
-            header::ORIGIN,
-            HeaderValue::from_static("https://attacker.example.com"),
-        );
-        assert!(!request_origin_allowed_with_policy(
-            &headers,
-            true,
-            Some("https://rush.example.com"),
-            Some(&attacker_policy),
-            true,
-        ));
+        for origin in [
+            "http://rush.example.com",
+            "https://rush.example.com:8443",
+            "https://attacker.example.com",
+        ] {
+            headers.insert(header::ORIGIN, HeaderValue::from_static(origin));
+            assert!(!request_origin_allowed_with_policy(
+                &headers,
+                true,
+                Some("https://rush.example.com"),
+                Some(&attacker_policy),
+                true,
+            ));
+        }
         assert!(!request_origin_allowed_with_policy(
             &headers, true, None, None, false,
         ));
