@@ -148,11 +148,30 @@ fn progress_sql(
     to: i64,
     include_entry: bool,
 ) -> String {
+    progress_sql_scoped(steps, tenant_id, from, to, include_entry, None)
+}
+
+pub(super) fn progress_sql_scoped(
+    steps: &[FunnelStep],
+    tenant_id: &str,
+    from: i64,
+    to: i64,
+    include_entry: bool,
+    scope: Option<(usize, &str, &str)>,
+) -> String {
     let tenant = escape_string_literal(tenant_id);
+    let scope_filter = scope
+        .map(|(_, _, filter)| format!("AND ({filter})"))
+        .unwrap_or_default();
     let mut predicates = Vec::new();
     let mut candidates = Vec::new();
     for (i, step) in steps.iter().enumerate() {
-        let condition = step_condition(step);
+        let mut condition = step_condition(step);
+        if let Some((source, filter, _)) = scope
+            && source == i
+        {
+            condition.push_str(&format!(" AND ({filter})"));
+        }
         // A status describes the response, which can follow work inside this span.
         let event = if step.min_status_code.is_some() || step.max_status_code.is_some() {
             predicates.push(format!(
@@ -211,6 +230,7 @@ fn progress_sql(
              AND timestamp >= fromUnixTimestamp64Nano({from}, 'UTC')
              AND timestamp <= fromUnixTimestamp64Nano({to}, 'UTC')
            WHERE notEmpty(trace_id) AND trace_id != '00000000000000000000000000000000'
+             {scope_filter}
              AND ({any_step})
            GROUP BY trace_id"
     )

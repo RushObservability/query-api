@@ -356,6 +356,39 @@ pub async fn list_sources(
     Ok(Json(json!({ "sources": items })))
 }
 
+fn applied_revision(status: &Value) -> &str {
+    status["lastAppliedRevision"]
+        .as_str()
+        .filter(|v| !v.is_empty())
+        .or_else(|| {
+            let latest = status.pointer("/history/0")?;
+            (latest["status"] == "deployed")
+                .then(|| latest["chartVersion"].as_str())
+                .flatten()
+        })
+        .unwrap_or("")
+}
+
+fn deployed_images(spec: &Value) -> Vec<String> {
+    let mut images = Vec::new();
+    for image in spec["images"].as_array().into_iter().flatten() {
+        if let Some(name) = image["newName"].as_str().or_else(|| image["name"].as_str()) {
+            if let Some(tag) = image["newTag"].as_str() {
+                images.push(format!("{name}:{tag}"));
+            }
+            if let Some(digest) = image["digest"].as_str() {
+                images.push(format!("{name}@{digest}"));
+            }
+        }
+    }
+    if let Some(image) = spec.pointer("/values/image")
+        && let (Some(repository), Some(tag)) = (image["repository"].as_str(), image["tag"].as_str())
+    {
+        images.push(format!("{repository}:{tag}"));
+    }
+    images
+}
+
 // ---------------------------------------------------------------------------
 // GET /api/v1/fluxcd/resources/:kind/:name  → full detail for one resource
 // ---------------------------------------------------------------------------
@@ -451,6 +484,24 @@ pub async fn get_resource(
         .unwrap_or("")
         .to_string();
 
+    let applied = applied_revision(status);
+    // The image overrides in spec describe the intended generation. Never
+    // associate them with an older revision while a reconciliation is pending.
+    let deploy_id = if ready == "True"
+        && !is_reconciling(status)
+        && obj.metadata.generation == status["observedGeneration"].as_i64()
+    {
+        crate::handlers::deployment_health::controller_marker(
+            &state,
+            &tenant.tenant_id,
+            applied,
+            &deployed_images(spec),
+        )
+        .await
+    } else {
+        None
+    };
+
     audit_read(
         &state,
         &headers,
@@ -472,7 +523,8 @@ pub async fn get_resource(
         "reconciling": is_reconciling(status),
         "source": source_ref(spec),
         "path": spec.get("path").and_then(|v| v.as_str()).unwrap_or(""),
-        "last_applied_revision": status.get("lastAppliedRevision").and_then(|v| v.as_str()).unwrap_or(""),
+        "last_applied_revision": applied,
+        "deploy_id": deploy_id,
         "last_attempted_revision": status.get("lastAttemptedRevision").and_then(|v| v.as_str()).unwrap_or(""),
         "last_reconciled_at": last_transition,
         "interval": spec.get("interval").and_then(|v| v.as_str()).unwrap_or(""),
@@ -481,4 +533,32 @@ pub async fn get_resource(
         "depends_on": depends_on,
         "conditions": conditions,
     })))
+}
+
+#[cfg(test)]
+mod deployment_tests {
+    use super::*;
+
+    #[test]
+    fn only_applied_flux_revisions_can_identify_a_release() {
+        assert_eq!(applied_revision(&json!({"lastAttemptedRevision":"v3"})), "");
+        assert_eq!(
+            applied_revision(&json!({"history":[{"status":"failed","chartVersion":"1.1.0"}]})),
+            ""
+        );
+        assert_eq!(
+            applied_revision(&json!({"history":[{"status":"deployed","chartVersion":"1.0.0"}]})),
+            "1.0.0"
+        );
+        assert_eq!(
+            deployed_images(
+                &json!({"images":[{"name":"api","newName":"example/api","newTag":"v2"}]})
+            ),
+            ["example/api:v2"]
+        );
+        assert_eq!(
+            deployed_images(&json!({"values":{"image":{"repository":"test/api","tag":"1.2.3"}}})),
+            ["test/api:1.2.3"]
+        );
+    }
 }

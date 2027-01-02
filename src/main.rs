@@ -967,6 +967,7 @@ fn query_workload_for_request(req: &Request) -> Option<WorkloadClass> {
         || path.starts_with("/api/v1/stats")
         || path == "/api/v1/telemetry-quality"
         || path == "/api/v1/setup/status"
+        || path.starts_with("/api/v1/deploys/") && path.ends_with("/health")
         || path == "/api/v1/noise-waste"
         || path.starts_with("/api/v1/rum/")
         || path.starts_with("/prom/api/v1/query")
@@ -3040,6 +3041,9 @@ async fn build_object_store_buffer(
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // kube and ClickHouse enable different rustls providers. Pick one before
+    // Kubernetes builds its first TLS client, respecting any existing default.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     dotenvy::dotenv().ok();
 
     let filter = EnvFilter::try_from_default_env()
@@ -4303,6 +4307,10 @@ async fn main() -> anyhow::Result<()> {
             post(handlers::remote_write::prom_remote_write),
         )
         // Deploy markers
+        .route(
+            "/api/v1/deploys/{id}/health",
+            get(handlers::deployment_health::get).post(handlers::deployment_health::save),
+        )
         .route(
             "/api/v1/deploys",
             get(handlers::deploys::list_deploys).post(handlers::deploys::create_deploy),
@@ -5585,6 +5593,8 @@ mod tenant_auth_tests {
             (Method::POST, "/api/v1/funnels/f-1/traces"),
             (Method::POST, "/api/v1/detection/rules/r-1/test"),
             (Method::GET, "/api/v1/insights"),
+            (Method::GET, "/api/v1/deploys/d1/health"),
+            (Method::POST, "/api/v1/deploys/d1/health"),
             (Method::GET, "/api/v1/setup/status"),
             (Method::GET, "/api/v1/usage"),
             (Method::GET, "/api/v1/usage/cardinality/http_requests_total"),
@@ -6312,6 +6322,8 @@ mod tenant_auth_tests {
             (Method::DELETE, "/api/v1/dashboards/{id}"),
             (Method::GET, "/api/v1/dashboards/{id}/versions"),
             (Method::GET, "/api/v1/setup/status"),
+            (Method::GET, "/api/v1/deploys/{id}/health"),
+            (Method::POST, "/api/v1/deploys/{id}/health"),
             (Method::GET, "/api/v1/settings"),
             (Method::POST, "/api/v1/logs/export"),
             (Method::GET, "/api/v1/new-endpoint"),

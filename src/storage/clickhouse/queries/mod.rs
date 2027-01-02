@@ -4,6 +4,7 @@ pub(crate) mod audit;
 pub mod bubbleup;
 pub(crate) mod dashboard_drafts;
 pub mod dashboard_panels;
+pub mod deployment_health;
 pub mod explore;
 pub mod funnels;
 mod health;
