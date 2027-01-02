@@ -1,8 +1,9 @@
 // The selected backend supplies these query implementations. Routes and
 // middleware remain shared across storage engines.
 pub use crate::storage::queries::{
-    bubbleup, dashboard_panels, explore, funnels, jaeger, logs, metrics, query_diagnostics, rum,
-    services, setup, stats, suggest, telemetry_quality, usage, usage_metering,
+    bubbleup, dashboard_panels, deployment_health, explore, funnels, jaeger, logs, metrics,
+    query_diagnostics, rum, services, setup, stats, suggest, telemetry_quality, usage,
+    usage_metering,
 };
 
 pub mod alerts;

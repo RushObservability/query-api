@@ -359,6 +359,27 @@ pub async fn get_application(
     let dest_namespace = jstr(&spec["destination"]["namespace"]).unwrap_or_default();
     let dest_server = jstr(&spec["destination"]["server"]).unwrap_or_default();
     let sync_revision = extract_sync_revision(sync);
+    let images: Vec<String> = status["summary"]["images"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str().map(str::to_owned))
+        .collect();
+    let deploy_id = if sync["status"] == "Synced"
+        && sync["revisions"]
+            .as_array()
+            .is_none_or(|revs| revs.len() <= 1)
+    {
+        crate::handlers::deployment_health::controller_marker(
+            &state,
+            &tenant.tenant_id,
+            &sync_revision,
+            &images,
+        )
+        .await
+    } else {
+        None
+    };
 
     audit_read(
         &state,
@@ -390,7 +411,8 @@ pub async fn get_application(
         "dest_namespace": dest_namespace,
         "dest_server": dest_server,
         "last_synced_at": jstr(jpath(status, "operationState.finishedAt")).unwrap_or_default(),
-        "images": status["summary"]["images"].as_array().map(|a| a.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>()).unwrap_or_default(),
+        "images": images,
+        "deploy_id": deploy_id,
     })))
 }
 

@@ -3907,6 +3907,10 @@ impl ConfigDb {
                 deployed_at  String DEFAULT toString(now())
             ) ENGINE = MergeTree()
             ORDER BY (service_name, deployed_at)",
+            "CREATE TABLE IF NOT EXISTS config_deploy_assessments (
+                tenant_id String, deploy_id String, id String, created_ms Int64,
+                outcome String, report String CODEC(ZSTD(3))
+            ) ENGINE = MergeTree() ORDER BY (tenant_id, deploy_id, created_ms, id)",
             // Deploy markers predate tenancy; existing rows belong to 'default'. Every
             // read filters on tenant_id (the sort key can't change on MergeTree).
             "ALTER TABLE config_deploy_markers ADD COLUMN IF NOT EXISTS tenant_id String DEFAULT 'default' FIRST",
