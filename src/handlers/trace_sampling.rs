@@ -627,7 +627,7 @@ async fn sample(
     Ok(evaluate(policy, window, coverage, &eligible))
 }
 
-fn valid_id(id: &str, width: usize) -> bool {
+pub(crate) fn valid_id(id: &str, width: usize) -> bool {
     id.len() == width
         && id.bytes().all(|byte| byte.is_ascii_hexdigit())
         && id.bytes().any(|byte| byte != b'0')
@@ -700,6 +700,39 @@ struct CompleteTrace<'a> {
     route: Option<Route<'a>>,
 }
 
+/// An orphan or disconnected cycle makes the absence of a span unreliable.
+/// Callers deduplicate spans and reject conflicting IDs first.
+pub(crate) fn trace_root<'a>(spans: impl Iterator<Item = (&'a str, &'a str)>) -> Option<&'a str> {
+    let mut root = None;
+    let mut children: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut count = 0;
+    for (id, parent) in spans {
+        count += 1;
+        if parent.is_empty() || parent == EMPTY_PARENT {
+            if root.replace(id).is_some() {
+                return None;
+            }
+        } else {
+            children.entry(parent).or_default().push(id);
+        }
+    }
+    let root = root?;
+    let mut visited = 0;
+    let mut stack = vec![root];
+    // Every non-root span has one parent, so a disconnected cycle is never
+    // visited from the root. It is detected by the size check.
+    while let Some(id) = stack.pop() {
+        visited += 1;
+        if let Some(next) = children.remove(id) {
+            stack.extend(next);
+        }
+    }
+    if visited != count {
+        return None;
+    }
+    Some(root)
+}
+
 fn complete_trace<'a>(rows: &[&'a Span], window: Window) -> Result<CompleteTrace<'a>, Exclusion> {
     let mut unique = HashMap::new();
     for &span in rows {
@@ -721,36 +754,14 @@ fn complete_trace<'a>(rows: &[&'a Span], window: Window) -> Result<CompleteTrace
     }) {
         return Err(Exclusion::Boundary);
     }
-    let mut root = None;
-    let mut children: HashMap<&str, Vec<&str>> = HashMap::new();
-    let mut error = false;
-    for span in unique.values() {
-        error |= span.error != 0;
-        if span.parent_span_id.is_empty() || span.parent_span_id == EMPTY_PARENT {
-            if root.replace(*span).is_some() {
-                return Err(Exclusion::Incomplete);
-            }
-        } else {
-            children
-                .entry(&span.parent_span_id)
-                .or_default()
-                .push(&span.span_id);
-        }
-    }
-    let root = root.ok_or(Exclusion::Incomplete)?;
-    let mut visited = 0;
-    let mut stack = vec![root.span_id.as_str()];
-    // Every non-root span has one parent, so a disconnected cycle is never
-    // visited from the root. It is detected by the size check.
-    while let Some(id) = stack.pop() {
-        visited += 1;
-        if let Some(next) = children.remove(id) {
-            stack.extend(next);
-        }
-    }
-    if visited != unique.len() {
-        return Err(Exclusion::Incomplete);
-    }
+    let root_id = trace_root(
+        unique
+            .values()
+            .map(|s| (s.span_id.as_str(), s.parent_span_id.as_str())),
+    )
+    .ok_or(Exclusion::Incomplete)?;
+    let root = unique[root_id];
+    let error = unique.values().any(|span| span.error != 0);
     Ok(CompleteTrace {
         error,
         root,
