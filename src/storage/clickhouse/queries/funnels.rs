@@ -1,3 +1,6 @@
+mod explanation;
+pub use explanation::explain;
+
 use crate::handlers::users::{require_auth, require_write};
 use crate::models::query::TimeRange;
 use crate::models::trace::SlimEvent;
@@ -159,6 +162,29 @@ pub(super) fn progress_sql_scoped(
     include_entry: bool,
     scope: Option<(usize, &str, &str)>,
 ) -> String {
+    let output = if include_entry {
+        Output::Entry
+    } else {
+        Output::Depth
+    };
+    ordered_query(steps, tenant_id, from, to, output, scope)
+}
+
+#[derive(PartialEq)]
+enum Output {
+    Depth,
+    Entry,
+    Transition,
+}
+
+fn ordered_query(
+    steps: &[FunnelStep],
+    tenant_id: &str,
+    from: i64,
+    to: i64,
+    output: Output,
+    scope: Option<(usize, &str, &str)>,
+) -> String {
     let tenant = escape_string_literal(tenant_id);
     let scope_filter = scope
         .map(|(_, _, filter)| format!("AND ({filter})"))
@@ -188,26 +214,47 @@ pub(super) fn progress_sql_scoped(
         .map(|i| format!("step_{i}"))
         .collect::<Vec<_>>()
         .join(" OR ");
-    // With only step 1, the WHERE clause already selects exactly the entrants.
-    let reached = if steps.len() == 1 {
-        "1".to_owned()
+    // A transition needs the earliest reachable source span and the first
+    // eligible next event. Use the very same fold, including ties and retries.
+    let transition = output == Output::Transition;
+    let target = transition.then(|| candidates.pop().expect("validated transition"));
+    let first = &candidates[0];
+    let progress = if candidates.len() == 1 {
+        format!("advance(toUInt64(0), {first})")
     } else {
-        let first = &candidates[0];
         let rest = candidates[1..].join(", ");
         format!(
             "arrayFold(
-               (prev, candidates) -> if(empty(prev.3), prev,
-                   advance(prev.1, arrayFilter(e ->
-                       e.1 > prev.2 OR
-                       (e.1 = prev.2 AND notEmpty(e.3) AND e.2 != e.3 AND has(prev.3, (e.1, e.3))),
-                       candidates))),
+               (prev, events) -> if(empty(prev.3), prev,
+                   advance(prev.1, eligible(prev, events))),
                [{rest}], advance(toUInt64(0), {first})
-           ).1"
+           )"
+        )
+    };
+    let (extra_id, source, projection) = if let Some(target) = target {
+        (
+            ", span_id",
+            ", arrayMin(e -> (e.1, e.4), valid).2",
+            format!(
+                "progress.1 AS reached, progress.2 AS source_ns, progress.4 AS source_id,
+                     arrayMin(e -> e.1, eligible(progress, {target})) AS target_ns"
+            ),
+        )
+    } else {
+        (
+            "",
+            "",
+            if steps.len() == 1 {
+                "1 AS reached"
+            } else {
+                "progress.1 AS reached"
+            }
+            .to_owned(),
         )
     };
     let predicates = predicates.join(",\n             ");
     // Only the trace list needs the earliest matching entry span and its metadata.
-    let entry = if include_entry {
+    let entry = if output == Output::Entry {
         ", minIf((started, span_id, service_name, span_name, http_method, http_path,
                     http_status_code, duration_ns, status), step_0) AS entry"
     } else {
@@ -216,15 +263,20 @@ pub(super) fn progress_sql_scoped(
     format!(
         "WITH
              toUnixTimestamp64Nano(timestamp) AS started,
-             (started, span_id, parent_span_id) AS opened,
-             (started + duration_ns, '', '') AS closed,
+             (started, span_id, parent_span_id{extra_id}) AS opened,
+             (started + duration_ns, '', ''{extra_id}) AS closed,
              {predicates},
+             (prev, events) -> arrayFilter(e ->
+                 e.1 > prev.2 OR
+                 (e.1 = prev.2 AND notEmpty(e.3) AND e.2 != e.3 AND has(prev.3, (e.1, e.3))),
+                 events) AS eligible,
              (depth, valid) -> (
                  depth + toUInt64(notEmpty(valid)),
                  arrayMin(e -> e.1, valid),
-                 arrayMap(e -> (e.1, e.2), valid)
-             ) AS advance
-           SELECT trace_id, {reached} AS reached{entry}
+                 arrayMap(e -> (e.1, e.2), valid){source}
+             ) AS advance,
+             {progress} AS progress
+           SELECT trace_id, {projection}{entry}
            FROM spans
            PREWHERE tenant_id = '{tenant}'
              AND timestamp >= fromUnixTimestamp64Nano({from}, 'UTC')

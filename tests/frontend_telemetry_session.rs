@@ -1179,7 +1179,27 @@ async fn check_trace_funnels(
             StatusCode::BAD_REQUEST
         );
     }
-    let lists = [(&drop_path, query), (&trace_path, step_query)];
+    // A short, recent window cannot establish a loss, even for traces with
+    // retries. Each transition must start with the previous ordered count.
+    let explain_path = format!("/{id}/explain");
+    for (step, reached) in [(2, 8), (3, 4)] {
+        let report = post(&explain_path)
+            .json(&json!({"query":query,"step":step}))
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<Value>()
+            .await?;
+        assert_eq!(report["reached"], reached);
+        assert_eq!(report["pending"], reached);
+        assert_eq!(report["stalled"], 0);
+        assert_eq!(report["associations"], json!([]));
+    }
+    let lists = [
+        (&drop_path, query),
+        (&trace_path, step_query),
+        (&explain_path, query),
+    ];
     for (path, query) in lists {
         let request = json!({"query":query,"step":2});
         assert_eq!(
